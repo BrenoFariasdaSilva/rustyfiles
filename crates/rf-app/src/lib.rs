@@ -65,6 +65,7 @@ mod last_window;
 mod launch_prefetch;
 mod logfile;
 mod layouts;
+mod layout_scopes;
 pub mod look;
 mod image_cache;
 pub mod video_thumb;
@@ -1269,6 +1270,7 @@ pub fn main() {
             }
             s
         });
+        layouts::load_scopes(cx);
         start_mark("settings loaded");
         // (an update may have written the shortcuts again: the chosen icon goes back on them)
         if !dock {

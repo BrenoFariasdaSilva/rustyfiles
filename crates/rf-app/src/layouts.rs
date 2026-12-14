@@ -119,12 +119,14 @@ impl Global for Layouts {}
 const MAX: usize = 4000;
 
 enum WriteJob {
+    Scopes(std::path::PathBuf, crate::layout_scopes::Rules),
     Layouts(std::path::PathBuf, HashMap<String, FolderLayout>),
     Columns(std::path::PathBuf, HashMap<String, crate::settings::ColumnPrefs>),
 }
 
 fn write_job(job: WriteJob) -> Result<(), String> {
     let (path, text) = match job {
+        WriteJob::Scopes(path, rules) => (path, serde_json::to_vec(&rules)),
         WriteJob::Layouts(path, map) => (path, serde_json::to_vec(&map)),
         WriteJob::Columns(path, map) => (path, serde_json::to_vec(&map)),
     };
@@ -320,6 +322,33 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    #[test]
+    fn scopes_save_in_order_without_changing_the_folder_record() {
+        use crate::layout_scopes::{Rules, Scope, Target};
+        let dir = std::env::temp_dir().join(format!("rf-scopes-{}", std::process::id()));
+        let file = dir.join("scopes.json");
+        let folder = dir.join("layouts.json");
+        let legacy = layout(SortKey::Size);
+        write_job(WriteJob::Layouts(folder.clone(), HashMap::from([("old".into(), legacy.clone())]))).unwrap();
+        let here = Target::new("volume".into(), "Media").unwrap();
+        let mut rules = Rules::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for view in [1, 2, 5] {
+            rules.apply(&here, Scope::All, view);
+            tx.send(WriteJob::Scopes(file.clone(), rules.clone())).unwrap();
+        }
+        drop(tx);
+        write_jobs(rx);
+        let saved = Rules::decode(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved.matching(&here).next().unwrap().view, 5);
+        let old: HashMap<String, FolderLayout> = serde_json::from_slice(&std::fs::read(&folder).unwrap()).unwrap();
+        assert_eq!(old["old"], legacy);
+        assert!(write_job(WriteJob::Scopes(file.join("bad"), rules)).is_err());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(folder).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     /// What an older build's layout looked like: five sort keys, no `sort_x`, unknown fields ignored.
     #[derive(Deserialize, Debug, PartialEq)]
     enum OldKey {
@@ -422,4 +451,37 @@ mod tests {
         assert_eq!(old.sort_property, None);
         assert_eq!(old.group_property, None);
     }
+}
+
+/// One ordered snapshot for every window. Never overwrite unreadable preferences.
+pub struct Scopes {
+    file: std::path::PathBuf,
+    pub rules: crate::layout_scopes::Rules,
+}
+impl Global for Scopes {}
+
+pub fn load_scopes(cx: &mut App) {
+    let work = cx.background_spawn(async {
+        let file = crate::settings::app_dir()?.join("layout-scopes.json");
+        let rules = match std::fs::read(&file) {
+            Ok(bytes) => crate::layout_scopes::Rules::decode(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(_) => return None,
+        };
+        Some(Scopes { file, rules })
+    });
+    cx.spawn(async move |cx| {
+        if let Some(scopes) = work.await {
+            let _ = cx.update(|cx| cx.set_global(scopes));
+        } else {
+            log::error!("Could not load layout scopes");
+        }
+    }).detach();
+}
+
+pub fn edit_scopes(cx: &mut App, edit: impl FnOnce(&mut crate::layout_scopes::Rules)) {
+    cx.update_global::<Scopes, _>(|s, _| {
+        edit(&mut s.rules);
+        write_later(WriteJob::Scopes(s.file.clone(), s.rules.clone()));
+    });
 }
