@@ -1356,8 +1356,7 @@ pub struct FolderView {
     folder_sizes: std::collections::HashMap<PathBuf, DirSize>,
     scope_target: Option<crate::layout_scopes::Target>,
     scope_view: Option<u8>,
-    scope_generation: u64,
-    scope_local: bool,
+    scope_pending: crate::layout_scopes::Pending,
     /// Settings → Layout → "Adaptive": decide details/grid once this folder's listing is in.
     adaptive_pending: bool,
     pending_layout_properties: Option<(Option<String>, Option<String>)>,
@@ -1749,8 +1748,7 @@ impl FolderView {
             folder_sizes: Default::default(),
             scope_target: None,
             scope_view: None,
-            scope_generation: 0,
-            scope_local: false,
+            scope_pending: Default::default(),
             adaptive_pending: false,
             pending_layout_properties: None,
             layout_seeded: false,
@@ -5237,9 +5235,8 @@ impl FolderView {
     fn resolve_scope(&mut self, cx: &mut Context<Self>) {
         self.scope_target = None;
         self.scope_view = None;
-        self.scope_local = false;
-        self.scope_generation += 1;
-        let generation = self.scope_generation;
+        self.scope_pending = Default::default();
+        let pending = self.scope_pending.clone();
         let Location::Path(path) = self.location().clone() else { return };
         let work = cx.background_spawn(async move {
             let (volume, relative) = rf_win::drives::layout_volume(&path)?;
@@ -5247,8 +5244,11 @@ impl FolderView {
         });
         cx.spawn(async move |this, cx| {
             let target = work.await;
+            if let Some(edit) = target.as_ref().and_then(|here| pending.finish(here)) {
+                let _ = cx.update(|cx| crate::layouts::edit_scopes(cx, edit));
+            }
             let _ = this.update(cx, |v, cx| {
-                if v.scope_generation == generation {
+                if v.scope_pending.current(&pending) {
                     v.scope_target = target;
                     v.refresh_scope(cx);
                     cx.notify();
@@ -5267,19 +5267,13 @@ impl FolderView {
     pub(crate) fn choose_scope(&mut self, scope: crate::layout_scopes::Scope, cx: &mut Context<Self>) {
         let Some(target) = self.scope_target(cx).cloned() else { return };
         let view = self.layout_now().view;
-        self.scope_local = false;
-        crate::layouts::edit_scopes(cx, |rules| rules.apply(&target, scope, view));
+        crate::layouts::edit_scopes(cx, crate::layout_scopes::Edit::set(&target, scope, view));
     }
 
     fn refresh_scope(&mut self, cx: &mut Context<Self>) {
-        use crate::layout_scopes::Scope;
         let Some(target) = self.scope_target(cx).cloned() else { return };
         let shared = cx.global::<crate::settings::Settings>().sync_layout;
         let rule = cx.global::<crate::layouts::Scopes>().rules.matching(&target).next().map(|r| r.view);
-        if std::mem::take(&mut self.scope_local) && !shared {
-            self.choose_scope(Scope::Folder, cx);
-            return;
-        }
         let next = if shared { None } else { rule };
         if next.is_none() && self.scope_view.is_none() { return }
         self.scope_view = next;
@@ -5314,9 +5308,14 @@ impl FolderView {
     pub fn set_layout(&mut self, m: ViewMode, style: GridStyle, cx: &mut Context<Self>) {
         self.display_layout(m, style, cx);
         if matches!(self.location(), Location::Path(_)) && !cx.global::<crate::settings::Settings>().sync_layout {
-            self.scope_local = true;
-            self.refresh_scope(cx);
-            if self.scope_target(cx).is_some() { return }
+            self.adaptive_pending = false;
+            // A resolved folder can receive a shortcut while saved rules are still loading.
+            if let Some(target) = &self.scope_target && crate::layouts::accepting_scopes(cx) {
+                let edit = crate::layout_scopes::Edit::set(target, crate::layout_scopes::Scope::Folder, self.layout_now().view);
+                crate::layouts::edit_scopes(cx, edit);
+                return;
+            }
+            self.scope_pending.choose(self.layout_now().view);
         }
         self.remember_layout(cx);
     }

@@ -1024,7 +1024,7 @@ pub(crate) fn scope_items(me: &Me, view: &FolderView, cx: &App) -> Vec<Item> {
         };
         let rule = rule.clone();
         remove.push(Item::action(label, MenuIcon::None, move |_, cx| {
-            crate::layouts::edit_scopes(cx, |rules| rules.remove(&rule));
+            crate::layouts::edit_scopes(cx, crate::layout_scopes::Edit::Remove(rule.clone()));
         }));
     }
     if !remove.is_empty() && !sync {
