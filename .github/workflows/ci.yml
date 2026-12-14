@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: ['82b48da79a835fe571bb177c83dc469f6c8b6fd2', '4d747923dabd09eca3174ff357baecf5e2c6fcc7']
+        source: ['82b48da79a835fe571bb177c83dc469f6c8b6fd2', '2d041e393e2a50a655a7b6d3e95f2749f0df3b93']
         task: [package, test]
     env:
       SOURCE_SHA: ${{ matrix.source }}
