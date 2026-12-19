@@ -187,6 +187,27 @@ pub fn save_with(path: &Path, baseline: &Table, mine: &Table) -> Saved {
         Plan::Write(t) => (t, false),
         Plan::ReplaceBroken(t) => (t, true),
     };
+    write_table(path, table, replaced)
+}
+
+/// An import can remove pins. Check exactly what was reviewed under the same
+/// lock used by ordinary saves, and never repair or replace unreadable data (#3).
+pub fn import_pins(path: &Path, expected: Option<&Value>, next: Value) -> bool {
+    let Some(_lock) = FileLock::acquire(path) else { return false };
+    let mut table = match rf_core::read_config(path) {
+        Ok(text) => match toml::from_str::<Table>(text.trim_start_matches('\u{feff}')) {
+            Ok(t) => t,
+            Err(_) => return false,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Table::new(),
+        Err(_) => return false,
+    };
+    if table.get("pinned") != expected { return false }
+    table.insert("pinned".into(), next);
+    write_table(path, table, false) == Saved::Wrote
+}
+
+fn write_table(path: &Path, table: Table, replaced: bool) -> Saved {
     let text = match toml::to_string_pretty(&table) {
         Ok(t) => t,
         Err(e) => {
@@ -401,6 +422,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.join("settings.toml")
+    }
+
+    #[test]
+    fn import_checks_the_reviewed_list_and_never_repairs_a_broken_file() {
+        let path = scratch("import-pins");
+        let pins = table("pinned = ['A']").remove("pinned").unwrap();
+        std::fs::write(&path, "future = true").unwrap();
+        assert!(super::import_pins(&path, None, pins.clone()));
+        assert!(!super::import_pins(&path, None, pins.clone()));
+        assert_eq!(table(&std::fs::read_to_string(&path).unwrap()), table("future = true\npinned = ['A']"));
+        std::fs::write(&path, "[").unwrap();
+        assert!(!super::import_pins(&path, None, pins));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
