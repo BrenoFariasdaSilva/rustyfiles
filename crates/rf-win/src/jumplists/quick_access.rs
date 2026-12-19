@@ -91,6 +91,18 @@ mod tests {
         assert!(extract(parse(&build(9, &entries)).unwrap()).is_none());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn extraction_ignores_shortcut_arguments_and_does_not_change_the_file() {
+        use super::super::{fixture, read_destlist};
+        let row = DestEntry { number: 1, pin: Some(0), path: r"C:\Work".into(), last_used: 0, uses: 0 };
+        let link = fixture::L { target: Some(r"C:\Other".into()), args: Some("ignored".into()), ..Default::default() };
+        let bytes = fixture::automatic_file(6, &[(row, Some(link))]);
+        let before = bytes.clone();
+        assert_eq!(extract(read_destlist(&bytes).unwrap().0).unwrap(), [PathBuf::from(r"C:\Work")]);
+        assert_eq!(bytes, before);
+    }
+
     #[test]
     fn rejects_remote_device_relative_and_stream_paths_before_io() {
         for bad in [r"\\server\dir", r"\\?\C:\dir", "ftp://a", "C:dir", r"C:\..\A", r"C:\A:stream", r"C:\nul.txt", r"C:\Lpt2"] {

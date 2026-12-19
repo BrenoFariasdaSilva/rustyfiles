@@ -1,7 +1,7 @@
 //! One preview for both the sidebar and Settings (#3).
 mod plan;
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 use gpui_kit::{*, component::{h_flex, v_flex}, prelude::FluentBuilder as _};
 use rf_win::jumplists::quick_access;
 use crate::{settings::{self, Settings}, settings_view::button, t, theme::Palette};
@@ -36,34 +36,43 @@ struct Import {
     final_order: Option<bool>,
     cancel: Option<FocusHandle>,
     focus_cancel: bool,
+    cancelled: Arc<AtomicBool>,
     message: String,
 }
 
-fn inspect(original: Option<Vec<PathBuf>>, manual: Option<Vec<PathBuf>>) -> Option<Preview> {
+impl Drop for Import {
+    fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
+}
+
+fn inspect(original: Option<Vec<PathBuf>>, manual: Option<Vec<PathBuf>>, cancelled: Arc<AtomicBool>) -> Option<Preview> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let stopped = || cancelled.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline;
+    if stopped() { return None }
     let source = match manual { Some(paths) => paths, None => quick_access::read()? };
     let current = match original {
         Some(paths) => paths,
         None => rf_win::KnownFolder::PINNED_DEFAULTS.into_iter().map(|k| k.unverified_path()).collect::<Option<Vec<_>>>()?,
     };
     if current.len() > quick_access::LIMIT || source.len() > quick_access::LIMIT { return None }
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let result = Preview::inspect(current, source, |path| {
-        if std::time::Instant::now() >= deadline { None } else { quick_access::identity(path) }
+        if stopped() { None } else { quick_access::identity(path) }
     });
-    (std::time::Instant::now() < deadline).then_some(result)
+    (!stopped()).then_some(result)
 }
 
 impl Import {
     fn load(&mut self, manual: Option<Vec<PathBuf>>, cx: &mut Context<Self>) {
         self.original = cx.global::<Settings>().pinned.clone();
         self.manual = manual.clone();
+        self.final_order = None;
         self.preview = Preview::default();
         self.replace = false;
         self.confirming = false;
         self.busy = true;
         self.message = t!("Klasörler okunuyor…").into();
         let old = self.original.clone();
-        let work = cx.background_spawn(async move { inspect(old, manual) });
+        let cancelled = self.cancelled.clone();
+        let work = cx.background_spawn(async move { inspect(old, manual, cancelled) });
         let timeout = cx.background_executor().timer(Duration::from_secs(12));
         cx.spawn(async move |this, cx| {
             let result = match futures::future::select(work, timeout).await {
@@ -107,9 +116,11 @@ impl Import {
     fn submit(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.done { return }
         let order = cx.global::<Settings>().preserve_pin_order;
+        if self.final_order.is_some_and(|o| o != order) { return self.fail(cx) }
         let plan = self.preview.plan(self.replace, order);
         if !plan.enabled { return }
         if self.replace && !self.confirming {
+            self.final_order = Some(order);
             self.confirming = true;
             self.focus_cancel = true;
             cx.notify();
@@ -123,7 +134,8 @@ impl Import {
         let mut reviewed = self.preview.clone();
         for row in &mut reviewed.rows { row.selected = row.eligible(); }
         let expected = old.clone();
-        let work = cx.background_spawn(async move { inspect(expected, manual) == Some(reviewed) });
+        let cancelled = self.cancelled.clone();
+        let work = cx.background_spawn(async move { inspect(expected, manual, cancelled) == Some(reviewed) });
         let timeout = cx.background_executor().timer(Duration::from_secs(12));
         cx.spawn(async move |this, cx| {
             let valid = matches!(futures::future::select(work, timeout).await, futures::future::Either::Left((true, _)));
@@ -165,6 +177,7 @@ impl Import {
     }
 
     fn fail(&mut self, cx: &mut Context<Self>) {
+        self.final_order = None;
         self.preview = Preview::default();
         self.busy = false;
         self.saving = false;
@@ -212,7 +225,7 @@ impl Render for Import {
                         .aria_toggled(row.selected.into()).child(format!("{} {label}", if row.selected { "☑" } else { "☐" }));
                     body = body.child(if row.eligible() {
                         check.tab_index(0).cursor_pointer().on_click(cx.listener(move |v,_,_,cx| {
-                            let r = &mut v.preview.rows[i];
+                            let Some(r) = v.preview.rows.get_mut(i) else { return };
                             r.selected = !r.selected;
                             cx.notify();
                         }))
