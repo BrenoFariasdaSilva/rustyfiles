@@ -79,6 +79,7 @@ mod picker;
 mod nav_touch;
 mod ui_stall;
 mod places;
+mod pin_import;
 mod settings;
 mod settings_merge;
 mod shellless;
