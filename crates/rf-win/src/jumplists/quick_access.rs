@@ -28,8 +28,15 @@ pub fn read() -> Option<Vec<PathBuf>> {
 fn drive(path: &Path) -> Option<u8> {
     let s = path.to_str()?;
     let [letter, b':', b'\\' | b'/', ..] = *s.as_bytes() else { return None };
+    if s.len() > 32767 || s[3..].split(['/', '\\']).count() > 128 { return None }
+    let reserved = |part: &str| {
+        let name = part.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        matches!(name.as_str(), "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$")
+            || ["COM", "LPT"].iter().any(|prefix| name.strip_prefix(*prefix).is_some_and(|n|
+                n.chars().count() == 1 && "0123456789¹²³".contains(n)))
+    };
     if !letter.is_ascii_alphabetic() || s[3..].split(['/', '\\']).any(|part|
-        part.ends_with(['.', ' ']) || part.contains([':', '?', '*', '<', '>', '"', '|']) || part.chars().any(char::is_control))
+        reserved(part) || part.ends_with(['.', ' ']) || part.contains([':', '?', '*', '<', '>', '"', '|']) || part.chars().any(char::is_control))
     {
         return None;
     }
@@ -86,7 +93,7 @@ mod tests {
 
     #[test]
     fn rejects_remote_device_relative_and_stream_paths_before_io() {
-        for bad in [r"\\server\dir", r"\\?\C:\dir", "ftp://a", "C:dir", r"C:\..\A", r"C:\A:stream"] {
+        for bad in [r"\\server\dir", r"\\?\C:\dir", "ftp://a", "C:dir", r"C:\..\A", r"C:\A:stream", r"C:\nul.txt", r"C:\Lpt2"] {
             assert!(drive(Path::new(bad)).is_none());
         }
         assert_eq!(drive(Path::new(r"C:\A\")), Some(b'C'));

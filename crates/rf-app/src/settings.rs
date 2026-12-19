@@ -2939,7 +2939,7 @@ impl Settings {
     /// The rule and its tests are in `settings_merge.rs`.
     pub fn save(&self) {
         // One writer at a time inside this process (saves come from several threads); other processes are kept apart by the file lock.
-        let epoch = PIN_EPOCH.lock();
+        let mut epoch = PIN_EPOCH.lock();
         let Some(p) = path() else { return };
         let mut mine = match toml::Table::try_from(self) {
             Ok(t) => t,
@@ -2950,13 +2950,17 @@ impl Settings {
         };
         // A queued snapshot from before an import may still save unrelated settings.
         if self.pin_epoch < *epoch {
+            mine.remove("pinned");
             if let Some(value) = BASELINE.lock().as_ref().and_then(|t| t.get("pinned")) {
                 mine.insert("pinned".into(), value.clone());
             }
         }
         // (the baseline moves to what we hold once the save went through or needed no write; a save that did not happen keeps it, so the
         // next one carries the same changes again)
-        crate::settings_merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
+        let saved = crate::settings_merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
+        if matches!(saved, crate::settings_merge::Saved::Wrote | crate::settings_merge::Saved::Nothing) {
+            *epoch = (*epoch).max(self.pin_epoch);
+        }
     }
 }
 
@@ -2970,20 +2974,26 @@ fn background_off_is_old_default(first_start_ms: i64, tips_done: &[String]) -> b
 }
 
 // Serialize imports with ordinary snapshots, including delayed saves (#3).
+static NEXT_PIN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn next_pin_epoch() -> u64 {
+    NEXT_PIN_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
 static PIN_EPOCH: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
 
-pub fn import_pins(expected: Option<Vec<PathBuf>>, paths: &[PathBuf]) -> Option<u64> {
+pub fn import_pins(expected: Option<Vec<PathBuf>>, paths: &[PathBuf], reserved: u64) -> Option<u64> {
     let mut epoch = PIN_EPOCH.lock();
     let mut baseline = BASELINE.lock();
     let table = baseline.as_mut()?;
     let old = expected.map(toml::Value::try_from).transpose().ok()?;
     let next = toml::Value::try_from(paths).ok()?;
-    if table.get("pinned") != old.as_ref() || !crate::settings_merge::import_pins(&path()?, old.as_ref(), next.clone()) {
+    if *epoch >= reserved || table.get("pinned") != old.as_ref() || !crate::settings_merge::import_pins(&path()?, old.as_ref(), next.clone()) {
         return None;
     }
     table.insert("pinned".into(), next);
-    *epoch += 1;
-    Some(*epoch)
+    *epoch = reserved;
+    Some(reserved)
 }
 
 static BASELINE: crate::settings_merge::BaselineCell = parking_lot::Mutex::new(None);
@@ -3068,7 +3078,10 @@ pub fn prewarm_icon_pack(cx: &mut App) {
 pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let old = cx.global::<Settings>().clone();
     let explorer_theme_before = old.windows_file_explorer_theme;
-    cx.update_global::<Settings, _>(|s, _| f(s));
+    cx.update_global::<Settings, _>(|s, _| {
+        f(s);
+        if s.pinned != old.pinned { s.pin_epoch = next_pin_epoch(); }
+    });
     let s = cx.global::<Settings>().clone();
     // (DirectLook reads both from the file: the explorer theme, and background mode for whether it shows its own tray icon)
     let directlook_reload = s.windows_file_explorer_theme != explorer_theme_before || s.run_in_background != old.run_in_background;

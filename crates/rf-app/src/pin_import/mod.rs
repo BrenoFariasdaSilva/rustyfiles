@@ -33,14 +33,24 @@ struct Import {
     busy: bool,
     saving: bool,
     done: bool,
+    final_order: Option<bool>,
+    cancel: Option<FocusHandle>,
+    focus_cancel: bool,
     message: String,
 }
 
 fn inspect(original: Option<Vec<PathBuf>>, manual: Option<Vec<PathBuf>>) -> Option<Preview> {
     let source = match manual { Some(paths) => paths, None => quick_access::read()? };
-    let current = original.unwrap_or_else(|| rf_win::known_folders().into_iter().map(|(_, p)| p).collect());
+    let current = match original {
+        Some(paths) => paths,
+        None => rf_win::KnownFolder::PINNED_DEFAULTS.into_iter().map(|k| k.unverified_path()).collect::<Option<Vec<_>>>()?,
+    };
     if current.len() > quick_access::LIMIT || source.len() > quick_access::LIMIT { return None }
-    Some(Preview::inspect(current, source, quick_access::identity))
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let result = Preview::inspect(current, source, |path| {
+        if std::time::Instant::now() >= deadline { None } else { quick_access::identity(path) }
+    });
+    (std::time::Instant::now() < deadline).then_some(result)
 }
 
 impl Import {
@@ -101,6 +111,7 @@ impl Import {
         if !plan.enabled { return }
         if self.replace && !self.confirming {
             self.confirming = true;
+            self.focus_cancel = true;
             cx.notify();
             return;
         }
@@ -127,18 +138,23 @@ impl Import {
                 true
             });
             if ready.ok() != Some(true) { return }
+            let reserved = settings::next_pin_epoch();
             let next = plan.paths.clone();
             let before = old.clone();
-            let saved = cx.background_spawn(async move { settings::import_pins(before, &next) }).await;
+            let saved = cx.background_spawn(async move { settings::import_pins(before, &next, reserved) }).await;
+            let mut applied = false;
             if let Some(epoch) = saved {
-                cx.update_global::<Settings, _>(|s, _| {
-                    if s.pinned == old { s.pinned = Some(plan.paths); }
+                applied = cx.update_global::<Settings, _>(|s, _| {
+                    if s.pin_epoch >= epoch || s.pinned != old { return false }
+                    s.pinned = Some(plan.paths);
                     s.pin_epoch = epoch;
+                    true
                 });
                 cx.update(|cx| cx.refresh_windows());
             }
             let _ = this.update(cx, |v, cx| {
-                if saved.is_none() { return v.fail(cx) }
+                if !applied { return v.fail(cx) }
+                v.final_order = Some(order);
                 v.done = true;
                 v.busy = false;
                 v.saving = false;
@@ -161,7 +177,9 @@ impl Import {
 impl Render for Import {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        let order = cx.global::<Settings>().preserve_pin_order;
+        let order = self.final_order.unwrap_or(cx.global::<Settings>().preserve_pin_order);
+        let cancel = self.cancel.get_or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
+        if std::mem::take(&mut self.focus_cancel) { window.focus(&cancel, cx); }
         let plan = self.preview.plan(self.replace, order);
         let view = cx.entity().downgrade();
         let action = |id: &'static str, label: &'static str, run: fn(&mut Self, &mut Context<Self>)| {
@@ -226,10 +244,13 @@ impl Render for Import {
         }
         let mut footer = h_flex().gap_2();
         if !self.saving {
-            footer = footer.child(button("cancel", &p, if self.done { t!("Kapat") } else { t!("İptal") }, |w,_| w.remove_window()));
+            footer = footer.child(div().id("cancel").track_focus(&cancel).role(Role::Button).px_4().py_2()
+                .cursor_pointer().bg(p.hover).child(if self.done { t!("Kapat") } else { t!("İptal") })
+                .on_click(|_,w,_| w.remove_window()));
         }
         if !self.done && !self.busy && plan.enabled {
             let label = if self.confirming { t!("Sabitlenenleri değiştir") } else if self.replace { t!("Kaldırılacakları incele…") } else { t!("Klasörleri ekle") };
+            if self.confirming { footer = footer.child(div().flex_1()); }
             footer = footer.child(action(if self.confirming { "replace" } else { "review" }, label, Self::submit));
         }
         v_flex().size_full().p_4().gap_3().bg(p.card_bg).text_color(p.text).text_sm().child(body).child(footer)
