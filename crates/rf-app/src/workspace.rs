@@ -7503,7 +7503,17 @@ impl Workspace {
                 .id("sb-pin-header")
                 .flex_shrink_0()
                 .rounded(theme::RADIUS_SM)
-                .child(pin_header)
+                .flex().items_center()
+                .child(div().flex_1().min_w_0().child(pin_header))
+                .child(div().id("pin-options").role(Role::Button).aria_label(t!("Sabitlenen klasörleri içe aktar…"))
+                    .tab_index(0).cursor_pointer().px_1().child("…")
+                    .on_click(|_, window, cx| crate::pin_import::open(window, cx)))
+                .on_mouse_down(MouseButton::Right, |_, window, cx| {
+                    use crate::fluent_menu::{Item, Menu, MenuIcon};
+                    cx.stop_propagation();
+                    let items = vec![Item::action(t!("Sabitlenen klasörleri içe aktar…"), MenuIcon::Lucide(L::Pin), crate::pin_import::open)];
+                    crate::fluent_menu::show_context(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+                })
                 // with pins, a line over the first one says where the folders go; with none, the heading itself lights up
                 .drag_over::<ExternalPaths>(move |s, _, _, _| if none_pinned { s.bg(drop_bg) } else { s })
                 .on_drag_move::<ExternalPaths>(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
