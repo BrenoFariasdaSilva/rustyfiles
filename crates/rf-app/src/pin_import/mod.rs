@@ -26,6 +26,7 @@ pub fn open(_: &mut Window, cx: &mut App) {
 #[derive(Default)]
 struct Import {
     original: Option<Vec<PathBuf>>,
+    destination: Option<Vec<PathBuf>>,
     preview: Preview,
     manual: Option<Vec<PathBuf>>,
     replace: bool,
@@ -70,9 +71,13 @@ impl Import {
         self.confirming = false;
         self.busy = true;
         self.message = t!("Klasörler okunuyor…").into();
-        let old = self.original.clone();
+        let has_local_list = self.original.is_some();
         let cancelled = self.cancelled.clone();
-        let work = cx.background_spawn(async move { inspect(old, manual, cancelled) });
+        let work = cx.background_spawn(async move {
+            let destination = crate::settings_merge::pins_for_review(&settings::path()?, has_local_list).ok()?;
+            let preview = inspect(destination.clone(), manual, cancelled)?;
+            Some((destination, preview))
+        });
         let timeout = cx.background_executor().timer(Duration::from_secs(12));
         cx.spawn(async move |this, cx| {
             let result = match futures::future::select(work, timeout).await {
@@ -83,8 +88,14 @@ impl Import {
                 v.busy = false;
                 v.message = match result {
                     None => t!("Tüm sabitlenenler okunamadı. Yeniden deneyin veya klasörleri elle seçin.").into(),
-                    Some(p) if p.rows.is_empty() => t!("Sabitlenmiş klasör bulunamadı.").into(),
-                    Some(p) => { v.preview = p; String::new() }
+                    Some((_, p)) if p.rows.is_empty() => t!("Sabitlenmiş klasör bulunamadı.").into(),
+                    Some((destination, p)) => {
+                        v.destination = destination;
+                        v.preview = p;
+                        if v.destination == v.original { String::new() } else {
+                            t!("Sabitlenenler değişti. Kaydedilen son listeyi gözden geçirin.").into()
+                        }
+                    }
                 };
                 cx.notify();
             });
@@ -133,7 +144,8 @@ impl Import {
         let manual = self.manual.clone();
         let mut reviewed = self.preview.clone();
         for row in &mut reviewed.rows { row.selected = row.eligible(); }
-        let expected = old.clone();
+        let destination = self.destination.clone();
+        let expected = destination.clone();
         let cancelled = self.cancelled.clone();
         let work = cx.background_spawn(async move { inspect(expected, manual, cancelled) == Some(reviewed) });
         let timeout = cx.background_executor().timer(Duration::from_secs(12));
@@ -153,7 +165,7 @@ impl Import {
             let reserved = settings::next_pin_epoch();
             let next = plan.paths.clone();
             let before = old.clone();
-            let saved = cx.background_spawn(async move { settings::import_pins(before, &next, reserved) }).await;
+            let saved = cx.background_spawn(async move { settings::import_pins(before, destination, &next, reserved) }).await;
             let mut applied = false;
             if let Some(epoch) = saved {
                 applied = cx.update_global::<Settings, _>(|s, _| {

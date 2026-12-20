@@ -1,6 +1,7 @@
 //! English translations: (Turkish source string, English). Generated table; keep keys unique.
 
 pub const EN: &[(&str, &str)] = &[
+    ("Sabitlenenler değişti. Kaydedilen son listeyi gözden geçirin.", "Pins changed. Review the latest saved list."),
     ("Klasörleri ekle", "Append folders"),
     ("Kaldırılacakları incele…", "Review removals…"),
     ("Sabitlenenleri değiştir", "Replace pins"),

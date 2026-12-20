@@ -2982,13 +2982,16 @@ pub fn next_pin_epoch() -> u64 {
 
 static PIN_EPOCH: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
 
-pub fn import_pins(expected: Option<Vec<PathBuf>>, paths: &[PathBuf], reserved: u64) -> Option<u64> {
+pub fn import_pins(local: Option<Vec<PathBuf>>, reviewed: Option<Vec<PathBuf>>, paths: &[PathBuf], reserved: u64) -> Option<u64> {
     let mut epoch = PIN_EPOCH.lock();
     let mut baseline = BASELINE.lock();
     let table = baseline.as_mut()?;
-    let old = expected.map(toml::Value::try_from).transpose().ok()?;
+    // The local baseline may predate another process's edit. Protect unsaved
+    // local changes separately from the on-disk list shown in the preview.
+    let old = local.map(toml::Value::try_from).transpose().ok()?;
+    let expected = reviewed.map(toml::Value::try_from).transpose().ok()?;
     let next = toml::Value::try_from(paths).ok()?;
-    if *epoch >= reserved || table.get("pinned") != old.as_ref() || !crate::settings_merge::import_pins(&path()?, old.as_ref(), next.clone()) {
+    if *epoch >= reserved || table.get("pinned") != old.as_ref() || !crate::settings_merge::import_pins(&path()?, expected.as_ref(), next.clone()) {
         return None;
     }
     table.insert("pinned".into(), next);
