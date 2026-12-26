@@ -48,11 +48,13 @@ impl Rule {
     }
 }
 
+#[cfg(any(windows, test))]
 /// A pending choice belongs to one navigation. Its worker keeps a clone even if
 /// the tab has already moved on when the volume becomes known.
 #[derive(Clone, Default)]
 pub struct Pending(std::rc::Rc<std::cell::Cell<Option<(u8, u64)>>>);
 
+#[cfg(any(windows, test))]
 impl Pending {
     pub fn choose(&self, view: u8) {
         self.0.set(Some((view, order())));

@@ -5,10 +5,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::folder_view::{FolderView, GridStyle, ViewMode};
 use crate::t;
@@ -25,7 +24,7 @@ pub fn open(view: WeakEntity<FolderView>, dual: bool, shelf: bool, pos: Point<Pi
     let first = Cell::new(true);
     let body: crate::flyout::Body = Rc::new(move |p, window, cx| {
         let Some(v) = view.upgrade() else { return div().into_any_element() };
-        if first.replace(false) { window.focus(&focus, cx); }
+        if cfg!(windows) && first.replace(false) { window.focus(&focus, cx); }
         render(&v, &focus, owner, dual.clone(), shelf.clone(), p, window, cx)
     });
     let explorer_style = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
@@ -63,7 +62,7 @@ fn render(v: &Entity<FolderView>, focus: &FocusHandle, owner: AnyWindowHandle, d
             .text_xs()
             .when(on, |d| d.bg(p.accent).text_color(p.accent_text))
             .when(!on, |d| d.bg(p.hover).hover(|s| s.bg(p.pressed)))
-            .child(Icon::new(icon).size(px(20.)))
+            .child(Icon::new(icon).size(icon::XL))
             .child(label.to_string())
             .on_click(move |_, window, cx| {
                 let _ = w.update(cx, |v, cx| v.set_layout(m, st, cx));
@@ -181,6 +180,10 @@ fn render(v: &Entity<FolderView>, focus: &FocusHandle, owner: AnyWindowHandle, d
     // the List as Explorer's: each column filled from the top, scrolled sideways (issue 170); only while the List is shown
     let columns_first = s.list_columns_first;
     let list_shown = mode == ViewMode::Grid && style == GridStyle::List;
+    // (what the tiles show, as in Settings: only while tiles are shown, so the effect is seen at once)
+    let tiles_shown = mode == ViewMode::Grid && style == GridStyle::Tiles;
+    let videos_shown = mode == ViewMode::Grid && style != GridStyle::List;
+    let (name_lines, size_line, flip) = (s.tile_name_lines.clamp(2, 4), s.tile_size_line, s.tile_flip);
     // (a switch whose item is pinned to the command bar is left out here, so it is not offered twice: discussion 2971)
     let pinned = |key: &str| crate::toolbar_layout::view_item_pinned(s.show_toolbar, &s.toolbar_extra, key);
 
@@ -202,14 +205,14 @@ fn render(v: &Entity<FolderView>, focus: &FocusHandle, owner: AnyWindowHandle, d
         .w_full()
         .track_focus(focus)
         .on_key_down(move |ev: &KeyDownEvent, _, cx| {
-            if ev.keystroke.key == "enter" { keyboard(cx); }
+            if cfg!(windows) && ev.keystroke.key == "enter" { keyboard(cx); }
         })
         .pb_2()
         .child(section(p, t!("Sayfa düzeni")))
         .child(tiles)
-        .child(h_flex().id("layout-scope").px_4().h(px(34.)).text_sm().justify_between()
+        .when(cfg!(windows), |d| d.child(h_flex().id("layout-scope").px_4().h(px(34.)).text_sm().justify_between()
             .hover(|s| s.bg(p.hover)).child(t!("Düzeni uygula")).child("Enter  ›")
-            .on_click(move |_, _, cx| scope_menu(cx)))
+            .on_click(move |_, _, cx| scope_menu(cx))))
         .child(divider(p))
         .child(section(p, t!("Boyut")).when(!enabled, |d| d.text_color(p.text_tertiary)))
         .child(slider)
@@ -246,6 +249,24 @@ fn render(v: &Entity<FolderView>, focus: &FocusHandle, owner: AnyWindowHandle, d
                 t!("Listeyi sütun sütun doldur"),
                 crate::settings_view::switch("lt-colfirst", p, columns_first, move |window, cx| {
                     crate::settings::update(cx, |s| s.list_columns_first = !columns_first);
+                    window.refresh();
+                }),
+            ))
+        })
+        .when(tiles_shown, |d| {
+            d.child(row(t!("Izgarada ad satırları"), name_lines_choice(p, name_lines))).child(row(
+                t!("Izgarada adın altında boyut"),
+                crate::settings_view::switch("lt-size-line", p, size_line, move |window, cx| {
+                    crate::settings::update(cx, |s| s.tile_size_line = !size_line);
+                    window.refresh();
+                }),
+            ))
+        })
+        .when(videos_shown && thumbs, |d| {
+            d.child(row(
+                t!("Videoların üzerinde kaydırarak gezin"),
+                crate::settings_view::switch("lt-flip", p, flip, move |window, cx| {
+                    crate::settings::update(cx, |s| s.tile_flip = !flip);
                     window.refresh();
                 }),
             ))
@@ -300,6 +321,30 @@ fn render(v: &Entity<FolderView>, focus: &FocusHandle, owner: AnyWindowHandle, d
             ))
         })
         .into_any_element()
+}
+
+/// How many lines a name takes under its tile, one button each.
+fn name_lines_choice(p: &Palette, now: u8) -> AnyElement {
+    let hover = p.hover;
+    let button = |lines: u8| {
+        let on = lines == now;
+        div()
+            .id(("lt-name-lines", lines as usize))
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::RADIUS_SM)
+            .text_sm()
+            .when(on, |d| d.bg(p.accent).text_color(p.accent_text))
+            .when(!on, |d| d.hover(move |s| s.bg(hover)))
+            .child(lines.to_string())
+            .on_click(move |_, window, cx| {
+                crate::settings::update(cx, |s| s.tile_name_lines = lines);
+                window.refresh();
+            })
+    };
+    h_flex().gap_1().children((2..=4).map(button)).into_any_element()
 }
 
 const SLIDER_TRACK_W: f32 = WIDTH - 32.;

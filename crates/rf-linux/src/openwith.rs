@@ -126,6 +126,25 @@ pub fn invoke(ext: &str, id: &str, items: &[PathBuf]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The desktop's program for plain text (`text/plain`'s default, else the first one offered for it): what "Edit in text editor"
+/// (F4) starts when Settings names no editor, as Notepad is on Windows. Its name, for Settings.
+pub fn text_editor_name() -> Option<String> {
+    text_editor_in(&Dirs::from_env()).map(|e| e.name)
+}
+
+/// Opens `items` in the desktop's program for plain text ([`text_editor_name`]), whatever their own type is.
+pub fn open_in_text_editor(items: &[PathBuf]) -> anyhow::Result<()> {
+    let entry = text_editor_in(&Dirs::from_env()).ok_or_else(|| anyhow::anyhow!("no program for plain text"))?;
+    // (a program that takes one file at a time is started once for each: at most 20 of them, as Notepad on Windows)
+    let one_each = !(entry.exec.contains("%F") || entry.exec.contains("%U"));
+    let items = if one_each { &items[..items.len().min(20)] } else { items };
+    invoke(".txt", &entry.id, items)
+}
+
+fn text_editor_in(dirs: &Dirs) -> Option<Entry> {
+    apps_for(".txt", dirs).into_iter().next()
+}
+
 /// Where the desktop keeps its settings and data (XDG Base Directory), most important first.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Dirs {
@@ -169,7 +188,22 @@ pub(crate) fn apps_for(ext: &str, dirs: &Dirs) -> Vec<Entry> {
         return Vec::new();
     }
     let Some(mime) = mime_of(ext, &dirs.data) else { return Vec::new() };
-    let types = with_parents(&mime, &dirs.data);
+    apps_for_mime(&mime, dirs)
+}
+
+/// Opens `path` with the desktop's program for `mime`, for a file whose extension names another type (#5961).
+/// False when there is none or it did not start.
+pub(crate) fn open_as(mime: &str, path: &Path) -> bool {
+    let dirs = Dirs::from_env();
+    let Some(entry) = apps_for_mime(mime, &dirs).into_iter().next() else { return false };
+    let dir = path.parent();
+    command_lines(&entry, std::slice::from_ref(&path.to_path_buf()))
+        .iter()
+        .all(|argv| argv.split_first().is_some_and(|(program, args)| crate::shell::spawn_detached(Path::new(program), args, dir).is_ok()))
+}
+
+fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
+    let types = with_parents(mime, &dirs.data);
     let lists = MimeApps::read(dirs);
     let lang = std::env::var("LC_ALL").or_else(|_| std::env::var("LC_MESSAGES")).or_else(|_| std::env::var("LANG")).unwrap_or_default();
 
@@ -586,6 +620,8 @@ mod tests {
         let names: Vec<String> = apps_for(".RS", &dirs).into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["Editor", "Pad", "IDE", "Viewer"]);
         assert!(apps_for(".unknown", &dirs).is_empty());
+        // (F4's text editor is plain text's first program: here the one the user added)
+        assert_eq!(text_editor_in(&dirs).map(|e| e.name).as_deref(), Some("Pad"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
