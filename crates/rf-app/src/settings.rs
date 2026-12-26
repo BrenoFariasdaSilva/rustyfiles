@@ -332,7 +332,10 @@ pub fn hide_names(s: &Settings) -> Vec<String> {
 /// Mutates the global settings, applies side effects, saves in the background and refreshes windows.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let old = cx.global::<Settings>().clone();
-    cx.update_global::<Settings, _>(|s, _| f(s));
+    cx.update_global::<Settings, _>(|s, _| {
+        f(s);
+        s.pin_epoch = if s.pinned != old.pinned || s.project_open != old.project_open { next_pin_epoch() } else { old.pin_epoch };
+    });
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
     if old.hyperdrive_enabled && !cx.global::<Settings>().hyperdrive_enabled

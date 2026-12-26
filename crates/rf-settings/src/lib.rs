@@ -1431,6 +1431,9 @@ pub struct Settings {
     pub saved_sessions: Vec<NamedSession>,
     /// User pins. `None` = the default known folders.
     pub pinned: Option<Vec<PathBuf>>,
+    pub preserve_pin_order: bool,
+    #[serde(skip)]
+    pub pin_epoch: u64,
     /// The names the user gave to pinned folders (issue 3382): shown instead of the folder's own, which stays as it is on the disk. A
     /// pin that is not here shows its folder's name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2957,6 +2960,8 @@ impl Default for Settings {
             session_active: 0,
             saved_sessions: Vec::new(),
             pinned: None,
+            preserve_pin_order: false,
+            pin_epoch: 0,
             pinned_names: Vec::new(),
             folder_aliases: Default::default(),
             hidden_drives: Vec::new(),
@@ -4175,19 +4180,28 @@ impl Settings {
     /// The rule and its tests are in `merge.rs`.
     pub fn save(&self) {
         // One writer at a time inside this process (saves come from several threads); other processes are kept apart by the file lock.
-        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        let _one = LOCK.lock();
+        let mut epoch = PIN_EPOCH.lock();
         let Some(p) = path() else { return };
-        let mine = match toml::Table::try_from(self) {
+        let mut mine = match toml::Table::try_from(self) {
             Ok(t) => t,
             Err(e) => {
                 log::warn!("settings save: {e}");
                 return;
             }
         };
+        // A queued snapshot from before an import may still save unrelated settings.
+        if self.pin_epoch < *epoch {
+            mine.remove("pinned");
+            if let Some(value) = BASELINE.lock().as_ref().and_then(|t| t.get("pinned")) {
+                mine.insert("pinned".into(), value.clone());
+            }
+        }
         // (the baseline moves to what we hold once the save went through or needed no write; a save that did not happen keeps it, so the
         // next one carries the same changes again)
-        crate::merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
+        let saved = crate::merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
+        if matches!(saved, crate::merge::Saved::Wrote | crate::merge::Saved::Nothing) {
+            *epoch = (*epoch).max(self.pin_epoch);
+        }
     }
 }
 
@@ -4207,6 +4221,35 @@ pub const FLIGHT_DEFAULT_SINCE_MS: i64 = 1_797_698_965_000;
 /// copies never stamp a first start and are left alone.
 pub fn flight_off_is_old_default(first_start_ms: i64) -> bool {
     first_start_ms > 0 && first_start_ms < FLIGHT_DEFAULT_SINCE_MS
+}
+
+// Serialize imports with ordinary snapshots, including delayed saves (discussion #2411).
+static NEXT_PIN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn next_pin_epoch() -> u64 {
+    NEXT_PIN_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
+static PIN_EPOCH: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+
+pub fn import_pins(project: Option<&str>, local: Option<Vec<PathBuf>>, reviewed: Option<Vec<PathBuf>>, paths: &[PathBuf], reserved: u64) -> Option<u64> {
+    let mut epoch = PIN_EPOCH.lock();
+    let mut baseline = BASELINE.lock();
+    let table = baseline.as_mut()?;
+    // The local baseline may predate another process's edit. Protect unsaved
+    // local changes separately from the on-disk list shown in the preview.
+    let old = local.map(toml::Value::try_from).transpose().ok()?;
+    let expected = reviewed.map(toml::Value::try_from).transpose().ok()?;
+    let next = toml::Value::try_from(paths).ok()?;
+    if *epoch >= reserved || table.get("project_open").and_then(toml::Value::as_str) != project
+        || table.get("pinned") != old.as_ref()
+        || !crate::merge::import_pins(&path()?, project, expected.as_ref(), next.clone())
+    {
+        return None;
+    }
+    table.insert("pinned".into(), next);
+    *epoch = reserved;
+    Some(reserved)
 }
 
 /// What this process last knew the settings file to hold (see [`Settings::save`]); `None` before the first `load`.

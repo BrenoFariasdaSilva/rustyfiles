@@ -134,6 +134,8 @@ mod network_menu;
 mod settings_find;
 mod places;
 mod restart_windows;
+#[cfg(windows)]
+mod pin_import;
 mod settings;
 mod sidebar_groups;
 #[cfg(windows)]

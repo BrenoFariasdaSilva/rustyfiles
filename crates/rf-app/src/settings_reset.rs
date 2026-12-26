@@ -49,7 +49,7 @@ use crate::settings_nav::Sub;
 /// - `sidebar_devices_split`: the devices hidden with the drives were given their own switch, once.
 /// - `parts_unnamed_in_old_file`: serde-skipped, the migration's working set; never in the file to begin with.
 pub(crate) const KEEP_ALWAYS: &[&str] = &[
-    "disk_list_width",
+    "pin_epoch", "disk_list_width",
 
     "strip_answered_ms", "discord_shown_ms", "discord_answered_ms", "discord_next_ms",
     "review_shown_ms", "review_answered_ms", "review_next_ms",
@@ -263,6 +263,15 @@ mod tests {
         let mut changed = changed_all(&s);
         changed.sort();
         assert_eq!(changed, ["dock_hyperisland", "vertical_tabs"]);
+    }
+
+    #[test]
+    fn resetting_the_sidebar_restores_the_default_import_order() {
+        let mut s = Settings::default();
+        s.preserve_pin_order = true;
+        assert!(changed_on(&s, Sub::AppearanceSidebar).contains(&"preserve_pin_order"));
+        reset_fields(&mut s, Sub::AppearanceSidebar);
+        assert!(!s.preserve_pin_order);
     }
 
     /// A reset puts a page's fields back and leaves the rest: a field of another page, and the language, stay.
