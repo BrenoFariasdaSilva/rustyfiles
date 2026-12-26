@@ -301,7 +301,9 @@ others) are in the sidebar.
 **Import pinned folders.** Use the menu on **Pinned** or open **Settings → Appearance**
 and find the sidebar controls. Review Explorer Quick Access pins on Windows, or choose
 folders manually from Finder on Mac. The Mac picker cannot recover Favorites membership
-or the order shown in Finder. You can also choose a folder manually on Windows.
+or the order shown in Finder. On Windows you can also choose a folder manually.
+The review accepts Cloud Files folders such as OneDrive when Windows can read their
+metadata. It skips junctions and symbolic links.
 
 **Append** keeps current shortcuts in place. **Replace** keeps only the selected folders
 after you review the removals. Both leave the folders and system favorites alone. Incoming

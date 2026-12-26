@@ -44,35 +44,53 @@ fn drive(path: &Path) -> Option<u8> {
 }
 
 #[cfg(windows)]
-fn local(path: &Path, folder: bool) -> Option<()> {
-    use std::os::windows::fs::MetadataExt;
-    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDriveTypeW};
+fn allowed(attributes: u32, tag: u32, directory: bool, importing: bool) -> bool {
+    use windows::Win32::Storage::FileSystem::*;
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != directory { return false }
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        // Cloud Files directories can carry offline and recall flags even when
+        // their metadata is available. Never extend this exception to the store (#4287).
+        return importing && directory && crate::listing::is_cloud_tag(tag);
+    }
+    attributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS).0 == 0
+}
+
+#[cfg(windows)]
+fn local(path: &Path, folder: bool) -> Option<windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::{core::PCWSTR, Win32::{Foundation::HANDLE, Storage::FileSystem::*}};
     let root = [drive(path)? as u16, 58, 92, 0];
     if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != 3 { return None }
+    let _see = crate::listing::SeePlaceholders::new();
     let mut prefix = PathBuf::new();
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
     for part in path.components() {
         prefix.push(part);
         if matches!(part, std::path::Component::Prefix(_)) { continue }
-        let meta = std::fs::symlink_metadata(&prefix).ok()?;
-        // Reject junctions, placeholders, offline files and recall-on-access
-        // at every step, before looking at anything beneath them.
-        if meta.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) != 0
-            || meta.is_dir() != (prefix != path || folder) { return None }
+        // Check each parent before descending. Query the tag and identity on
+        // the same metadata-only handle, without following a link (#4287).
+        let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
+            .open(&prefix).ok()?;
+        let handle = HANDLE(file.as_raw_handle());
+        unsafe { GetFileInformationByHandle(handle, &mut info) }.ok()?;
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            unsafe {
+                GetFileInformationByHandleEx(handle, FileAttributeTagInfo, std::ptr::from_mut(&mut tag).cast(),
+                    std::mem::size_of_val(&tag) as u32)
+            }.ok()?;
+        }
+        if !allowed(info.dwFileAttributes, tag.ReparseTag, prefix != path || folder, folder) { return None }
     }
-    Some(())
+    Some(info)
 }
 
 #[cfg(windows)]
 pub fn identity(path: &Path) -> Option<(u32, u64)> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
-    local(path, true)?;
-    let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0)
-        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0).open(path).ok()?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.ok()?;
+    let info = local(path, true)?;
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    (index != 0 && info.dwFileAttributes & 0x410 == 0x10).then_some((info.dwVolumeSerialNumber, index))
+    (index != 0).then_some((info.dwVolumeSerialNumber, index))
 }
 
 #[cfg(test)]
@@ -80,6 +98,55 @@ mod tests {
     use super::{drive, extract};
     use super::super::destlist::{DestEntry, build, parse};
     use std::path::{Path, PathBuf};
+
+    #[cfg(windows)]
+    #[test]
+    fn cloud_directories_are_allowed_only_on_the_folder_side() {
+        use super::allowed;
+        use windows::Win32::Storage::FileSystem::*;
+        let dir = FILE_ATTRIBUTE_DIRECTORY.0;
+        let rp = FILE_ATTRIBUTE_REPARSE_POINT.0;
+        let recall = [FILE_ATTRIBUTE_OFFLINE.0, FILE_ATTRIBUTE_RECALL_ON_OPEN.0, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0];
+        assert!(allowed(dir, 0, true, true));
+        assert!(allowed(0, 0, false, false));
+        for subtype in 0..16 {
+            let cloud = 0x9000_001a | (subtype << 12);
+            assert!(allowed(dir | rp, cloud, true, true));
+            for flag in recall {
+                assert!(allowed(dir | rp | flag, cloud, true, true));
+                assert!(!allowed(dir | flag, 0, true, true));
+            }
+            assert!(!allowed(rp, cloud, true, true));
+            assert!(!allowed(rp, cloud, false, false));
+            assert!(!allowed(dir | rp, cloud, true, false));
+        }
+        // Missing tag, mount point, symbolic link and an unrelated provider.
+        for tag in [0, 0xa000_0003, 0xa000_000c, 0x9000_001b] {
+            assert!(!allowed(dir | rp, tag, true, true));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn identity_refuses_a_junction_and_its_descendants() {
+        let root = std::env::temp_dir().join(format!("rf-quick-access-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("target");
+        let child = target.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        assert!(super::identity(&child).is_some());
+        let link = root.join("link");
+        let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"])
+            .arg(&link).arg(&target).output().unwrap();
+        if made.status.success() {
+            assert!(super::identity(&link).is_none());
+            assert!(super::identity(&link.join("child")).is_none());
+            std::fs::remove_dir(link).unwrap();
+        }
+        std::fs::remove_dir(child).unwrap();
+        std::fs::remove_dir(target).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn recent_is_excluded_and_partial_or_unknown_lists_fail_closed() {

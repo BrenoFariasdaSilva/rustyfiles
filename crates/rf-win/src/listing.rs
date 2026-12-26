@@ -85,8 +85,8 @@ fn joined_target(dir: &Path, target: std::path::PathBuf) -> std::path::PathBuf {
 
 /// While it lives, this thread is shown Cloud Files placeholders as they are. Windows hides their reparse point and its tag from a
 /// program that does not ask, so a file of a connected OneDrive read as an ordinary one and the sync status column went away.
-/// For the listing only: everything else keeps seeing plain files.
-struct SeePlaceholders(i8);
+/// Keep the mode scoped to listing or inspecting pin metadata on this thread.
+pub(crate) struct SeePlaceholders(i8);
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -94,7 +94,7 @@ unsafe extern "system" {
 }
 
 impl SeePlaceholders {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
         // SAFETY: takes and returns a mode by value, for the calling thread only
         Self(unsafe { RtlSetThreadPlaceholderCompatibilityMode(PHCM_EXPOSE_PLACEHOLDERS) })
@@ -389,7 +389,7 @@ fn is_drive_root(dir: &Path) -> bool {
 }
 
 /// A Cloud Files placeholder's reparse tag (IO_REPARSE_TAG_CLOUD and its sixteen provider subtypes `0x9000_X01A`).
-fn is_cloud_tag(tag: u32) -> bool {
+pub(crate) fn is_cloud_tag(tag: u32) -> bool {
     const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
     const SUBTYPE_BITS: u32 = 0x0000_F000;
     tag & !SUBTYPE_BITS == IO_REPARSE_TAG_CLOUD
