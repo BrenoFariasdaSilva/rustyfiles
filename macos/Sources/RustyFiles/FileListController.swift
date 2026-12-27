@@ -747,7 +747,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         builder.done().popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.maxY), in: view)
     }
 
-    func setViewMode(_ mode: ViewMode) {
+    func setViewMode(_ mode: ViewMode, byHand: Bool = true) {
+        guard byHand else { return displayMode(mode) }
         // A view picked by hand holds this folder while Adaptive is on (#3689).
         // Picking the view already shown counts too.
         if AppSettings.adaptiveLayout, archive == nil, let url, url.isFileURL {
