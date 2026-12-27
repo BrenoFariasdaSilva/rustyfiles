@@ -6,5 +6,5 @@ pub mod guest;
 pub mod hook;
 pub mod win;
 pub mod decode;
-mod hdr;
+pub(crate) mod avif_rgb;
 pub mod pdf;

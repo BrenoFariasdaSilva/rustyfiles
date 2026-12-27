@@ -12,7 +12,7 @@
 //! Only formats WIC reads with its own codecs are done here; every other file (videos, documents, RAW, HEIC, …) and
 //! every file this cannot read goes the shell's way, as before.
 
-mod colour;
+pub(crate) mod colour;
 
 use std::path::Path;
 

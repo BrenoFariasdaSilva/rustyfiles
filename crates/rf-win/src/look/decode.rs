@@ -296,6 +296,11 @@ fn svg_sized(bytes: &[u8], max_side: u32, exact: bool) -> anyhow::Result<Decoded
 
 /// Windows Imaging Component: kurulu codec'ler (HEIC, AVIF, JXL, JPEG XR, kamera RAW…).
 fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+    // (WIC finds one of the three planes of such a file: a red picture, issue 5334)
+    if let Some(b) = super::avif_rgb::decode(path) {
+        let (width, height) = (b.width, b.height);
+        return Ok(Decoded { source: DecodedSource::WindowsCodec, frames: vec![(super::avif_rgb::within(b, max_side), 0)], orientation: 1, exif: Vec::new(), width, height });
+    }
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -320,9 +325,6 @@ fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
         let stride = nw * 4;
         let mut data = vec![0u8; (stride * nh) as usize];
         conv.CopyPixels(std::ptr::null(), stride, &mut data)?;
-        if super::hdr::is_bt2020_pq_avif(path) {
-            super::hdr::tone_map_bt2020_pq(&mut data);
-        }
         Ok(Decoded { source: DecodedSource::WindowsCodec, frames: vec![(Bgra { width: nw, height: nh, data }, 0)], orientation: 1, exif: Vec::new(), width: fw, height: fh })
     }
 }
