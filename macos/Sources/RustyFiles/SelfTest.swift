@@ -907,8 +907,130 @@ enum SelfTest {
                 check(fm.fileExists(atPath: mine.path), "Stop deletes nothing when something else is in the new folder")
                 check(!fm.fileExists(atPath: to[2].path), "Stop deletes a half copied folder")
                 check(next.flatMap(text) == "m", "a copy with a speed limit does not overwrite a file that is there by then")
-                done()
+                replacing(root, then: done)
             }
+        }
+    }
+
+    /// 12c. Replace keeps the old item until the new one is whole: after Stop or a failure it is there as it was, with nothing
+    /// to undo. One that ends sends it to the Trash, and undo brings it back.
+    private static func replacing(_ root: URL, then done: @escaping () -> Void) {
+        let fm = FileManager.default, um = FileUndo.shared.manager
+        let from = root.appendingPathComponent("replace/from"), to = root.appendingPathComponent("replace/to")
+        func put(_ path: String, _ text: String) {
+            let u = root.appendingPathComponent("replace/" + path)
+            try? fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            fm.createFile(atPath: u.path, contents: Data(text.utf8))
+        }
+        func read(_ dir: URL, _ path: String) -> String? { try? String(contentsOf: dir.appendingPathComponent(path), encoding: .utf8) }
+        func names(_ dir: URL) -> [String] { ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).filter { !$0.hasPrefix("._") }.sorted() }
+        func lock(_ u: URL, _ on: Bool) { try? fm.setAttributes([.immutable: on], ofItemAtPath: u.path) }
+        func chmod(_ args: String...) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/chmod")
+            p.arguments = args
+            try? p.run()
+            p.waitUntilExit()
+        }
+        func replace(_ kind: Transfer.Kind, _ items: [String], into dir: URL, midway: ((Transfer) -> Void)? = nil) async {
+            await replace(kind, items.map(from.appendingPathComponent), into: dir, midway: midway)
+        }
+        func replace(_ kind: Transfer.Kind, _ items: [URL], into dir: URL, midway: ((Transfer) -> Void)? = nil) async {
+            um.removeAllActions()
+            ConflictDialog.answer = .replace
+            let t = Transfer(kind, items, into: dir)
+            t.start(window: nil) { _ in }
+            let card = StatusCenter.shared.cards.first
+            if let midway {
+                try? await Task.sleep(for: .seconds(1.2))
+                midway(t)
+            }
+            for _ in 0..<200 where card?.state == .running { try? await Task.sleep(for: .milliseconds(50)) }
+            ConflictDialog.answer = nil
+        }
+        Task { @MainActor in
+            // stopped halfway (with a speed limit the bytes are written, not cloned)
+            put("from/big.bin", String(repeating: "n", count: 30_000_000))
+            put("to/big.bin", "old")
+            let limit = AppSettings.copyLimit
+            AppSettings.copyLimit = 5
+            await replace(.copy, ["big.bin"], into: to) { t in
+                check(read(to, "big.bin") == "old", "Replace: the old file is there until the new one is whole")
+                t.cancelled = true
+            }
+            AppSettings.copyLimit = limit
+            check(names(to) == ["big.bin"] && read(to, "big.bin") == "old" && !um.canUndo, "Replace, then Stop: the old file is there, and nothing else (\(names(to)))")
+            // the same with a folder out of an archive, whose links are looked at again: those of the old folder are not its to delete
+            let out = ArchiveStore.scratchFolder(), env = out.appendingPathComponent("env"), old = to.appendingPathComponent("env")
+            func isLink(_ u: URL) -> Bool { (try? fm.destinationOfSymbolicLink(atPath: u.path)) != nil }
+            for dir in [env, old] {
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? fm.createSymbolicLink(atPath: dir.appendingPathComponent("python").path, withDestinationPath: "/usr/bin/python3")
+            }
+            fm.createFile(atPath: env.appendingPathComponent("big.bin").path, contents: Data(repeating: 7, count: 30_000_000))
+            AppSettings.copyLimit = 5
+            await replace(.copy, [env], into: to) { $0.cancelled = true }
+            AppSettings.copyLimit = limit
+            check(isLink(old.appendingPathComponent("python")) && !um.canUndo, "Replace by a folder out of an archive, then Stop: the old folder keeps its links")
+            await replace(.copy, [env], into: to)
+            check(names(old) == ["big.bin"], "and once replaced, a link that leads out of the folder is gone (\(names(old)))")
+            um.removeAllActions()
+            try? fm.removeItem(at: old)
+            // a locked old item is said before the copy
+            lock(to.appendingPathComponent("big.bin"), true)
+            AppSettings.copyLimit = 5
+            let began = Date()
+            await replace(.copy, ["big.bin"], into: to)
+            AppSettings.copyLimit = limit
+            check(Date().timeIntervalSince(began) < 2 && read(to, "big.bin") == "old", "Replace of a locked file fails before anything is copied")
+            lock(to.appendingPathComponent("big.bin"), false)
+            // a copy that fails, with a locked file copied by then
+            for (path, text) in [("from/A/1", "new"), ("from/A/2", "new"), ("to/A/own", "old")] { put(path, text) }
+            lock(from.appendingPathComponent("A/1"), true)
+            try? fm.setAttributes([.posixPermissions: 0], ofItemAtPath: from.appendingPathComponent("A/2").path)
+            await replace(.copy, ["A"], into: to)
+            check(names(to) == ["A", "big.bin"] && names(to.appendingPathComponent("A")) == ["own"] && !um.canUndo,
+                  "Replace with a folder that can’t be read whole: the old one is there, and nothing else (\(names(to)))")
+            lock(from.appendingPathComponent("A/1"), false)
+            // a move on one disk that can't be made
+            put("from/l.txt", "new")
+            put("to/l.txt", "old")
+            lock(from.appendingPathComponent("l.txt"), true)
+            await replace(.move, ["l.txt"], into: to)
+            check(read(to, "l.txt") == "old" && read(from, "l.txt") == "new" && !um.canUndo, "Replace by a move that fails: the old file is back")
+            // a locked file, and a folder that may not be renamed (as Documents)
+            put("from/kept/in.txt", "new")
+            put("to/kept/in.txt", "old")
+            chmod("+a", "group:everyone deny delete", from.appendingPathComponent("kept").path)
+            await replace(.copy, ["l.txt", "kept"], into: to)
+            let locked = (try? fm.attributesOfItem(atPath: to.appendingPathComponent("l.txt").path))?[.immutable] as? Bool
+            check(read(to, "l.txt") == "new" && locked == true && read(to, "kept/in.txt") == "new", "Replace by a locked file, and by a folder that may not be renamed")
+            check((try? fm.moveItem(at: to.appendingPathComponent("kept"), to: to.appendingPathComponent("renamed"))) == nil, "and the rule on the folder came along")
+            for dir in [from, to] {
+                lock(dir.appendingPathComponent("l.txt"), false)
+                chmod("-N", dir.appendingPathComponent("kept").path)
+            }
+            um.undo()
+            check(read(to, "l.txt") == "old" && read(to, "kept/in.txt") == "old", "undo brings back what was replaced")
+            um.redo()
+            check(read(to, "l.txt") == "new" && read(to, "kept/in.txt") == "new", "and redo replaces it again")
+            um.removeAllActions()
+            // onto another disk, by a move (exFAT keeps extended attributes in files of their own)
+            let image = root.appendingPathComponent("replace.dmg"), volume = root.appendingPathComponent("replaceVolume")
+            guard hdiutil(["create", "-size", "8m", "-fs", "ExFAT", "-volname", "RFREPL", image.path]),
+                  hdiutil(["attach", "-nobrowse", "-mountpoint", volume.path, image.path]) else {
+                check(false, "a test disk image mounts")
+                return done()
+            }
+            fm.createFile(atPath: volume.appendingPathComponent("l.txt").path, contents: Data("old".utf8))
+            await replace(.move, ["l.txt"], into: volume)
+            check(read(volume, "l.txt") == "new" && names(from) == ["A", "big.bin", "kept"] && !names(volume).contains { $0.hasSuffix(".part") },
+                  "Replace by a move to another disk (\(names(volume)))")
+            um.undo()
+            check(read(volume, "l.txt") == "old" && read(from, "l.txt") == "new", "and undo takes both back")
+            um.removeAllActions()
+            _ = hdiutil(["detach", "-force", volume.path])
+            done()
         }
     }
 

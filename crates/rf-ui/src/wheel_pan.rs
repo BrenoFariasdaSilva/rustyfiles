@@ -1,8 +1,9 @@
 //! Hold the wheel and move: what is under the pointer scrolls along with it, as a sheet of paper under a hand (Blender's lists do
 //! it). Settings: "Hold the wheel to move the list" (`middle_drag_scroll`), off by default.
 //!
-//! One place for the whole window (its `root`), not one for each list. The hand's way is handed to the window as scrolling at the
-//! place of the press, so every list, page and menu that hears the wheel follows it, and new ones do without knowing of this.
+//! One place for the whole window (its `root`, or [`in_window`] in a window opened without it), not one for each list. The hand's way
+//! is handed to the window as scrolling at the place of the press, so every list, page and menu that hears the wheel follows it, and
+//! new ones do without knowing of this.
 //!
 //! A click of the wheel means something nearly everywhere already: a folder opens in a new tab, a picture opens its convert ring,
 //! empty space starts the auto-scroll or goes up. All of these act on the press, when nobody can tell yet whether the wheel will be
@@ -30,6 +31,9 @@ const STILL: Pixels = px(0.001);
 
 thread_local! {
     static SENDING: Cell<bool> = const { Cell::new(false) };
+    /// The events going through the window are the ones sent from here. (Of all windows: a view with a layer of its own may be shown
+    /// in a window that has one, and the two would hand a click back and forth.)
+    static PASSING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The scroll event being handled comes from the hand, not from the wheel. For the places where the wheel does something else than
@@ -92,8 +96,6 @@ pub(crate) struct Hand(Rc<HandState>);
 #[derive(Default)]
 struct HandState {
     held: RefCell<Option<Held>>,
-    /// The events going through the window are the ones sent from here.
-    passing: Cell<bool>,
 }
 
 impl Hand {
@@ -102,14 +104,14 @@ impl Hand {
     }
 
     /// Sends events of our own through the window, past this layer.
-    fn pass(&self, scroll: bool, events: impl IntoIterator<Item = PlatformInput>, window: &mut Window, cx: &mut App) {
-        self.0.passing.set(true);
+    fn pass(scroll: bool, events: impl IntoIterator<Item = PlatformInput>, window: &mut Window, cx: &mut App) {
+        PASSING.set(true);
         for event in events {
             SENDING.set(scroll && matches!(event, PlatformInput::Scroll(_)));
             window.dispatch_event(event, cx);
         }
         SENDING.set(false);
-        self.0.passing.set(false);
+        PASSING.set(false);
     }
 
     /// Any key ends the move. Esc does nothing else, the others do their own job, as with the auto-scroll. Heard before everything
@@ -185,10 +187,10 @@ impl Hand {
             let Some(to) = held.next.take() else { return };
             (held.press.position, held.step(to.position), to)
         };
-        self.scroll(at, by, to, window, cx);
+        Self::scroll(at, by, to, window, cx);
     }
 
-    fn scroll(&self, at: Point<Pixels>, by: Point<Pixels>, to: MouseMoveEvent, window: &mut Window, cx: &mut App) {
+    fn scroll(at: Point<Pixels>, by: Point<Pixels>, to: MouseMoveEvent, window: &mut Window, cx: &mut App) {
         // Each direction by itself: Details and the folder tree take a scroll with anything sideways in it for theirs alone. `Ended`,
         // because a touchpad's scroll is held to the direction it began in, and a hand is not.
         let turn = |delta| {
@@ -203,23 +205,23 @@ impl Hand {
         let across = (by.x != px(0.)).then(|| turn(point(by.x, STILL)));
         let down = (by.y != px(0.)).then(|| turn(point(STILL, by.y)));
         // (then the move itself: a scroll leaves the window thinking that the pointer is at its place)
-        self.pass(true, across.into_iter().chain(down).chain([PlatformInput::MouseMove(to)]), window, cx);
+        Self::pass(true, across.into_iter().chain(down).chain([PlatformInput::MouseMove(to)]), window, cx);
     }
 
     fn released(&self, ev: &MouseUpEvent, root: EntityId, window: &mut Window, cx: &mut App) {
         let Some(mut held) = self.0.held.take() else { return };
         cx.stop_propagation();
         cx.notify(root);
-        let (hand, release) = (self.clone(), ev.clone());
+        let release = ev.clone();
         match held.stage {
             Stage::Pressed if !held.still_a_click(ev.position) || held.in_front && !window.is_window_active() => {}
             Stage::Pressed => window.defer(cx, move |window, cx| {
-                hand.pass(false, [PlatformInput::MouseDown(held.press), PlatformInput::MouseUp(release)], window, cx);
+                Self::pass(false, [PlatformInput::MouseDown(held.press), PlatformInput::MouseUp(release)], window, cx);
             }),
             Stage::Moving => window.defer(cx, move |window, cx| {
                 let by = held.step(release.position);
                 let to = MouseMoveEvent { position: release.position, pressed_button: None, modifiers: release.modifiers };
-                hand.scroll(held.press.position, by, to, window, cx);
+                Self::scroll(held.press.position, by, to, window, cx);
             }),
             Stage::Ended => {}
         }
@@ -229,6 +231,15 @@ impl Hand {
 /// Whether the window has the layer. (A wheel held while the setting goes off is let go as usual.)
 fn needed(hand: &Hand) -> bool {
     ON.load(Ordering::Relaxed) || hand.0.held.borrow().is_some()
+}
+
+/// The layer for a window opened without the `root`: a menu, a list of choices, a dialog. First child of what it draws.
+pub fn in_window(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    if !ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    let hand = window.use_keyed_state("wheel-hand", cx, |_, _| Hand::default()).read(cx).clone();
+    layer(&hand)
 }
 
 /// First of the window's children: its listeners run in the capture phase, and that goes in the order of painting, so they hear a
@@ -247,18 +258,18 @@ pub(crate) fn layer(hand: &Hand) -> Option<AnyElement> {
             }
             let on_press = hand.clone();
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture && !on_press.0.passing.get() {
+                if phase == DispatchPhase::Capture && !PASSING.get() {
                     on_press.pressed(ev, root, window, cx);
                 }
             });
             let on_move = hand.clone();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture && !on_move.0.passing.get() {
+                if phase == DispatchPhase::Capture && !PASSING.get() {
                     on_move.moved(ev, root, window, cx);
                 }
             });
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture && ev.button == MouseButton::Middle && !hand.0.passing.get() {
+                if phase == DispatchPhase::Capture && ev.button == MouseButton::Middle && !PASSING.get() {
                     hand.released(ev, root, window, cx);
                 }
             });

@@ -1228,6 +1228,7 @@ impl Render for LevelView {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.menu.update(cx, |m, cx| m.on_key(ev, window, cx));
             }))
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .children(panel)
     }
 }

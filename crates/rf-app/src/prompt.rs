@@ -861,6 +861,8 @@ impl Render for DialogView {
             .items_center()
             .justify_center()
             .occlude()
+            // (in the window of its own; the main window has the layer already)
+            .children(if windowed { rf_ui::wheel_pan::in_window(window, cx) } else { None })
             .when(!windowed, |d| d.bg(hsla(0., 0., 0., 0.35)))
             .when(windowed, |d| d.items_start())
             .when_some(top, |d, t| d.items_start().pt(px(t)))

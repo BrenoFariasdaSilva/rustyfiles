@@ -11,6 +11,7 @@
 //!   it again (exit code 77, which the guard does not count as a crash); beside Explorer it starts a new dock itself
 //! * `size <stamp> <permille> <0|1>` - the Dock page's slider moved (1: it was let go): follow it now, without waiting for the file
 //!   (`rf_win::dock::size_live`)
+//! * `pin-path <path>` - pin this shortcut file in the dock's Start ([`pin_path`], issue 4730)
 //!
 //! The dock KEEPS RUNNING when rustyfiles' window closes or rustyfiles quits: it is the user's taskbar. It stops only when the
 //! switch in Settings goes off (a `stop` message), when it is asked to from outside the same way, or when Windows ends the session.
@@ -56,6 +57,18 @@ pub fn parse_command(line: &str) -> Command {
         "start" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleStart,
         other => rf_win::dock::size_live::parse_message(other).map_or(Command::Nothing, Command::Size),
     }
+}
+
+const PIN_PATH: &str = "pin-path ";
+
+/// Asks the dock to pin a file in its Start. False: no dock answers. A pipe write: not on the UI thread.
+pub fn send_pin_path(path: &std::path::Path) -> bool {
+    rf_win::single_instance::send_to(APP, &format!("{PIN_PATH}{}", path.display()))
+}
+
+/// The file such a message names (not a [`Command`], which is `Copy` and holds no path).
+pub fn pin_path(line: &str) -> Option<std::path::PathBuf> {
+    line.trim().strip_prefix(PIN_PATH).map(Into::into)
 }
 
 /// What the main rustyfiles does about the dock for a given setting and a given state of the world.
@@ -732,6 +745,8 @@ mod tests {
         assert_eq!(parse_command("hello"), Command::Nothing);
         assert_eq!(parse_command(""), Command::Nothing);
         assert_eq!(parse_command("STOP now"), Command::Nothing);
+        assert_eq!(pin_path("pin-path C:\\Işık\\My phone.lnk\r"), Some("C:\\Işık\\My phone.lnk".into()));
+        assert!(pin_path("reload").is_none() && pin_path("pin-path").is_none());
     }
 
     #[test]

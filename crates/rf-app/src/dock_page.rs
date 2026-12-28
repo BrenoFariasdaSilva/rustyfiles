@@ -848,7 +848,12 @@ fn start_rows() -> Vec<Entry> {
             L::Search,
             t!("Dock'ta arama"),
             Some(t!("Sol adadaki arama: bir kutu, yalnızca simgesi ya da hiç. Logo Başlat'ı yine açar.")),
-            Control::Search(|s| s.dock_search, |s, v| s.dock_search = v),
+            Control::Search(|s| s.dock_search, |s, v| {
+                // (a width the user dragged goes along with the search, issue 7201)
+                let vertical = matches!(s.dock_position, crate::settings::DockPosition::Left | crate::settings::DockPosition::Right);
+                s.dock_left_width = crate::dock::plan::dragged_width_for_search(s.dock_left_width, s.dock_search, v, vertical);
+                s.dock_search = v;
+            }),
         ),
         e(
             "dock-search-hyper",

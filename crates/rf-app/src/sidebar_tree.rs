@@ -152,8 +152,10 @@ const FIRST_FRAME_ROWS: usize = 40;
 pub enum TreeEvent {
     /// A click, Enter: show this folder in the active pane. The focus stays in the tree.
     Navigate(PathBuf),
-    /// Ctrl+click, middle click, a click with `sidebar_in_new_tab` on: open it in a new tab (Shift held: the other way round from the setting, this once).
+    /// Middle click, a click with `sidebar_in_new_tab` on: open it in a new tab (Shift held: the other way round from the setting, this once).
     OpenTab(PathBuf, bool),
+    /// Ctrl+click: open it in a new tab, or in the other pane with `ctrl_double_other_pane` on.
+    OpenBeside(PathBuf),
     /// Right click: the same menu a sidebar folder gets (Shift held: Windows' own menu, as on the sidebar's rows).
     Menu(PathBuf),
     /// The menu key, Shift+F10: the sidebar's folder menu next to the row (the point), never Windows' classic menu.
@@ -738,7 +740,7 @@ impl SidebarTree {
         let Some(path) = self.model.path_of(id).map(Path::to_path_buf) else { return };
         if ev.modifiers().control {
             self.model.set_cursor(id);
-            cx.emit(TreeEvent::OpenTab(path, false));
+            cx.emit(TreeEvent::OpenBeside(path));
         } else if cx.global::<crate::settings::Settings>().sidebar_in_new_tab && !self.in_dialog && !self.model.is_marked(&path) {
             // (as on the sidebar's other rows: the folder in front gets no second tab, and a double click one tab)
             self.model.set_cursor(id);
@@ -1010,6 +1012,8 @@ impl SidebarTree {
     fn slide_bar_to(&mut self, left: f32, track: f32, cx: &mut Context<Self>) {
         let width = self.tree_w.get();
         let most = sideways_most(self.deepest.1, width);
+        // (right to left the tree begins at the track's right end)
+        let left = if gpui::layout_rtl() { track * (1.0 - bar_thumb(0.0, most, width).1) - left } else { left };
         let to = bar_slide(left, track, most, width);
         if (to - self.slide.to).abs() > 0.01 || self.slide.since.is_some() {
             self.slide = Slide { from: to, to, since: None };
@@ -1498,7 +1502,7 @@ impl Render for SidebarTree {
                     // (a wheel set to one screen at a time: a page is one notch, three levels)
                 };
                 // (taken here, or the sidebar would scroll up or down by it as well: seen in a test copy)
-                if dx.abs() > 0.01 && this.slide_by(-dx, cx) {
+                if dx.abs() > 0.01 && this.slide_by(crate::rtl::scrolled_along(dx, ev.modifiers.shift, gpui::layout_rtl()), cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -1702,6 +1706,7 @@ impl Workspace {
                 self.search.update(cx, |s, cx| s.set_value("", window, cx));
             }
             TreeEvent::OpenTab(path, shift) => self.open_tab_as_set(Location::Path(path.clone()), *shift, window, cx),
+            TreeEvent::OpenBeside(path) => self.open_place_beside(Location::Path(path.clone()), false, window, cx),
             TreeEvent::Menu(path) => self.sidebar_menu(path.clone(), window, cx),
             // from the keyboard: not the physical Shift key's classic menu, and next to the row, not at the mouse
             TreeEvent::KeyMenu(path, at) => self.sidebar_menu_at(path.clone(), false, *at, window, cx),
@@ -1799,6 +1804,8 @@ impl Workspace {
         let view = self.side_tree.view.clone()?;
         let (x, most, width) = view.read(cx).sideways_state()?;
         let (start, share) = bar_thumb(x, most, width);
+        // (an offset of its own keeps its side right to left: the bar stands as the tree does, from the right)
+        let start = if gpui::layout_rtl() { 1.0 - share - start } else { start };
         let (track, grab) = (self.side_tree.bar_track.clone(), self.side_tree.bar_grab.clone());
         let probe = canvas(
             {

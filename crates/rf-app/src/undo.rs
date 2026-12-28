@@ -3,9 +3,10 @@
 
 use crate::t;
 use crate::status_center::DeleteHistory;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::*;
 use parking_lot::Mutex;
@@ -30,7 +31,7 @@ pub enum UndoOp {
     Organized { rec: crate::organizer::Record },
 }
 
-static HISTORY: Mutex<History> = Mutex::new(History { undo: Vec::new(), redo: Vec::new(), pending: None, begun: Drives(None), asking: false, changes: 0 });
+static HISTORY: Mutex<History> = Mutex::new(History { undo: Vec::new(), redo: Vec::new(), pending: None, begun: Drives(None), begun_born: Born(None), begun_at: 0, stuck: None, asking: false, changes: 0 });
 const MAX: usize = 50;
 
 /// An operation as it stands in the history.
@@ -38,11 +39,12 @@ const MAX: usize = 50;
 struct Entry {
     op: UndoOp,
     drives: Drives,
+    born: Born,
 }
 
 impl From<UndoOp> for Entry {
     fn from(op: UndoOp) -> Self {
-        Entry { op, drives: Drives(None) }
+        Entry { op, drives: Drives(None), born: Born(None) }
     }
 }
 
@@ -53,6 +55,12 @@ struct History {
     pending: Option<Replay>,
     /// The drives of the operation `pending` is about.
     begun: Drives,
+    /// The created dates of what it made.
+    begun_born: Born,
+    /// `changes` as it was when `pending` began.
+    begun_at: usize,
+    /// The last Undo (`true`) or Redo of a copy or a move failed and did nothing at all, with `changes` as it was then.
+    stuck: Option<(bool, usize)>,
     /// The drives of the next operation are being asked ([`replay`]); no other Undo or Redo begins meanwhile.
     asking: bool,
     /// Counts what was recorded or taken off, so that [`replay`] sees that the history is another one than when it asked.
@@ -93,9 +101,14 @@ impl History {
             Replay::Redo => self.redo.pop()?,
             Replay::Superseded => return None,
         };
-        if matches!(entry.op, UndoOp::Recycled { .. } | UndoOp::Renamed { .. } | UndoOp::RenamedAll { .. } | UndoOp::Flattened { .. }) {
+        if matches!(
+            entry.op,
+            UndoOp::Recycled { .. } | UndoOp::Renamed { .. } | UndoOp::RenamedAll { .. } | UndoOp::Flattened { .. } | UndoOp::Transferred { .. }
+        ) {
             self.pending = Some(action);
             self.begun = entry.drives;
+            self.begun_born = entry.born;
+            self.begun_at = self.changes;
         } else if matches!(action, Replay::Redo) {
             self.push_undo(entry.clone());
         } else if !matches!(entry.op, UndoOp::Created { .. } | UndoOp::CreatedAll { .. }) {
@@ -138,12 +151,258 @@ impl History {
                     }
                     _ => {}
                 }
-                self.redo.push(Entry { op, drives });
+                self.redo.push(Entry { op, drives, born: Born(None) });
             }
-            Some(Replay::Redo) => self.push_undo(Entry { op, drives }),
+            Some(Replay::Redo) => self.push_undo(Entry { op, drives, born: Born(None) }),
             _ => {}
         }
     }
+}
+
+impl History {
+    /// The end of an Undo or a Redo of a copy or a move: what it did can be redone (or undone) now, and what it left stays the next one
+    /// to undo (or redo).
+    fn publish_transfer(&mut self, kind: Transfer, did: Did) {
+        let action = self.pending.take();
+        let drives = std::mem::take(&mut self.begun);
+        let born = std::mem::take(&mut self.begun_born);
+        // (what fails twice in a row without one item done, such as a file without rights, goes: it would be in the way for ever)
+        let this = (matches!(action, Some(Replay::Undo)), self.changes);
+        let stuck = did.failed && !did.waits && did.went.is_empty() && did.copied.is_empty();
+        let again = stuck && self.stuck == Some(this);
+        self.stuck = (stuck && !again).then_some(this);
+        let done = of_transfer(kind, did.went, did.copied).into_iter().map(|op| {
+            // (what an Undo took back is made anew by its Redo: only then it has a date)
+            let born = if this.0 { Born(None) } else { Born::of(&op) };
+            Entry { op, drives: drives.clone(), born }
+        });
+        // (a Redo that something new was done beside: there is nothing left to redo after a new edit)
+        let left = (self.begun_at == self.changes && !again && !did.left.is_empty()).then(|| Entry { op: UndoOp::Transferred { kind, pairs: did.left }, drives: drives.clone(), born });
+        match action {
+            Some(Replay::Undo) => {
+                self.redo.extend(done);
+                left.into_iter().for_each(|e| self.push_undo(e));
+            }
+            Some(Replay::Redo) => {
+                done.for_each(|e| self.push_undo(e));
+                self.redo.extend(left);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The created dates of what a copy or a move put in its place, by path. `None` inside: nothing to compare.
+///
+/// WHY: Undo goes by paths. When a copy was deleted and something else was saved under its name, Ctrl+Z threw that away, and Undo of a
+/// move carried it off to where the moved item had come from. The created date tells the two apart: writing into a file does not change
+/// it. (A file that takes the name within about 15 seconds gets the old one's date from Windows and still counts as the same.)
+#[derive(Clone, Default)]
+struct Born(Option<Arc<OnceLock<HashMap<PathBuf, SystemTime>>>>);
+
+impl Born {
+    /// Read on a thread of its own, from the lists of the folders.
+    fn of(op: &UndoOp) -> Born {
+        // (on Linux most editors save by putting a new file in the place of the old one, which gives it a new date)
+        let UndoOp::Transferred { pairs, .. } = op else { return Born(None) };
+        if !cfg!(windows) {
+            return Born(None);
+        }
+        let made: Vec<PathBuf> = pairs.iter().map(|(_, made)| made.clone()).collect();
+        let known = Arc::new(OnceLock::new());
+        let found = known.clone();
+        std::thread::spawn(move || found.set(created_dates(&made)));
+        Born(Some(known))
+    }
+
+    /// Those of `made` whose place something else has taken.
+    fn others(&self, made: &[PathBuf]) -> Vec<PathBuf> {
+        let Some(then) = self.0.as_ref().and_then(|b| b.get()) else { return Vec::new() };
+        let other = |p: &PathBuf, now: SystemTime| then.get(p).is_some_and(|then| apart(*then, now) > Duration::from_secs(2));
+        // (a list can be behind the file itself: before anything is called another one, the file is asked)
+        let sure = |p: &PathBuf| std::fs::symlink_metadata(rf_win::wide::exact(p)).and_then(|m| m.created()).is_ok_and(|now| other(p, now));
+        let now = created_dates(made);
+        made.iter().filter(|p| now.get(*p).is_some_and(|now| other(p, *now)) && sure(p)).cloned().collect()
+    }
+}
+
+fn apart(a: SystemTime, b: SystemTime) -> Duration {
+    a.duration_since(b).unwrap_or_else(|e| e.duration())
+}
+
+/// When each of `paths` was created. A folder is listed once: 10,000 files in one take 8 ms that way. Nothing on a network drive: a
+/// server may make the date up from the last change.
+fn created_dates(paths: &[PathBuf]) -> HashMap<PathBuf, SystemTime> {
+    let mut folders: HashMap<&Path, HashMap<&std::ffi::OsStr, &PathBuf>> = HashMap::new();
+    for p in paths {
+        if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
+            folders.entry(dir).or_default().insert(name, p);
+        }
+    }
+    let mut found = HashMap::new();
+    for (dir, mut names) in folders {
+        if rf_win::drives::is_network_path(dir) {
+            continue;
+        }
+        // (a few are asked one by one, and so is a name that the list writes in another way)
+        if names.len() > 8 {
+            for e in std::fs::read_dir(rf_win::wide::exact(dir)).into_iter().flatten().flatten() {
+                if let Some(p) = names.remove(e.file_name().as_os_str())
+                    && let Ok(at) = e.metadata().and_then(|m| m.created())
+                {
+                    found.insert(p.clone(), at);
+                }
+            }
+        }
+        for p in names.into_values() {
+            if let Ok(at) = std::fs::symlink_metadata(rf_win::wide::exact(p)).and_then(|m| m.created()) {
+                found.insert(p.clone(), at);
+            }
+        }
+    }
+    found
+}
+
+/// What an Undo or a Redo of a copy or a move did, as (source, result) of the operation itself.
+#[derive(Debug, Default, PartialEq)]
+struct Did {
+    went: Vec<(PathBuf, PathBuf)>,
+    /// A move to another drive that ended early has only copied these.
+    copied: Vec<(PathBuf, PathBuf)>,
+    left: Vec<(PathBuf, PathBuf)>,
+    /// A job failed.
+    failed: bool,
+    /// A job was cancelled, or a drive is away: what is left is only waiting.
+    waits: bool,
+}
+
+/// How a job of an Undo or a Redo ended.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum End {
+    /// It says that everything is done.
+    Whole,
+    Cancelled,
+    /// Also when Windows' own question was answered with No or Skip.
+    Failed,
+}
+
+impl End {
+    pub(crate) fn of(r: &anyhow::Result<bool>, t: &rf_win::fileops::Tracker) -> End {
+        match r {
+            Ok(true) => End::Whole,
+            _ if t.cancel.load(std::sync::atomic::Ordering::Relaxed) => End::Cancelled,
+            _ => End::Failed,
+        }
+    }
+}
+
+/// An Undo or a Redo of a copy or a move, which may run as several jobs, one for each folder. The last one to end publishes them all.
+///
+/// WHY: the whole operation used to count as undone the moment Ctrl+Z was pressed. When the Undo was cancelled, or failed for some
+/// items, Ctrl+Z went on to the operation before it, the rest could not be undone any more, and Ctrl+Y did over what was still there.
+struct Transferring {
+    kind: Transfer,
+    undo: bool,
+    did: Mutex<Did>,
+    born: Born,
+    history: &'static Mutex<History>,
+}
+
+impl Transferring {
+    fn new(kind: Transfer, undo: bool) -> Arc<Transferring> {
+        // (a Redo makes its items anew)
+        let born = if undo { HISTORY.lock().begun_born.clone() } else { Born(None) };
+        Arc::new(Transferring { kind, undo, did: Mutex::default(), born, history: &HISTORY })
+    }
+}
+
+impl Drop for Transferring {
+    fn drop(&mut self) {
+        let did = std::mem::take(self.did.get_mut());
+        self.history.lock().publish_transfer(self.kind, did);
+    }
+}
+
+/// One job of an Undo or a Redo of a copy or a move. Dropped without a word (a way that does not report, such as an upload to a server),
+/// it counts as done.
+pub(crate) struct ReplayJob {
+    /// The names its items get, where these are not their own.
+    pub(crate) names: Names,
+    pairs: Vec<(PathBuf, PathBuf)>,
+    all: Arc<Transferring>,
+}
+
+impl ReplayJob {
+    /// Before it begins: takes out of `items` (where an Undo finds them) what something else has taken the place of, and says so.
+    pub(crate) fn leave_others(&mut self, items: &mut Vec<PathBuf>) -> Option<String> {
+        let others = self.all.born.others(items);
+        if others.is_empty() {
+            return None;
+        }
+        let these: std::collections::HashSet<&PathBuf> = others.iter().collect();
+        items.retain(|p| !these.contains(p));
+        self.pairs.retain(|(_, made)| !these.contains(made));
+        Some(t!("Aynı adla artık başka bir öğe var. Ona dokunulmadı: {items}").replace("{items}", &crate::status_center::named(&others)))
+    }
+
+    /// It copied or moved: `went` and `copied` as this job ran them.
+    pub(crate) fn ended(self, went: Vec<(PathBuf, PathBuf)>, copied: Vec<(PathBuf, PathBuf)>, end: End) {
+        // (copies left beside the items by an Undo that ended early are no operation of their own: those items are in `left`)
+        let (went, copied) = if self.all.undo { (went.into_iter().map(|(from, to)| (to, from)).collect(), Vec::new()) } else { (went, copied) };
+        self.tell(went, copied, end);
+    }
+
+    /// It took copies away.
+    pub(crate) fn deleted(self, end: End) {
+        let went = self.pairs.iter().filter(|(_, made)| gone(made)).cloned().collect();
+        self.tell(went, Vec::new(), end);
+    }
+
+    /// It was cancelled before it began.
+    pub(crate) fn not_begun(mut self) {
+        let pairs = std::mem::take(&mut self.pairs);
+        let mut did = self.all.did.lock();
+        did.left.extend(pairs);
+        did.waits = true;
+    }
+
+    fn tell(mut self, went: Vec<(PathBuf, PathBuf)>, copied: Vec<(PathBuf, PathBuf)>, end: End) {
+        let mut left = std::mem::take(&mut self.pairs);
+        // (an item skipped at a question stays by choice: the job says that everything is done)
+        left.retain(|(from, made)| {
+            end != End::Whole
+                && match (self.all.undo, self.all.kind) {
+                    (true, _) => !gone(made),
+                    (false, Transfer::Copy) => !gone(from) && !there(made),
+                    (false, Transfer::Move) => !gone(from),
+                }
+        });
+        // (an Undo of a copy needs only the drive the copies are on)
+        let copies = self.all.undo && self.all.kind == Transfer::Copy;
+        let roots: std::collections::HashSet<PathBuf> = left.iter().flat_map(|(from, made)| [if copies { made } else { from }, made]).filter_map(|p| drive_of(p)).collect();
+        let mut did = self.all.did.lock();
+        did.failed |= end == End::Failed;
+        did.waits |= end == End::Cancelled || roots.iter().any(|root| !root.exists());
+        did.went.extend(went);
+        did.copied.extend(copied);
+        did.left.extend(left);
+    }
+}
+
+impl Drop for ReplayJob {
+    fn drop(&mut self) {
+        let silent = std::mem::take(&mut self.pairs);
+        self.all.did.lock().went.extend(silent);
+    }
+}
+
+fn there(p: &Path) -> bool {
+    std::fs::symlink_metadata(rf_win::wide::exact(p)).is_ok()
+}
+
+/// Not there any more, on a drive that is: of a drive that was taken out in the middle nothing is known.
+fn gone(p: &Path) -> bool {
+    std::fs::symlink_metadata(rf_win::wide::exact(p)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && drive_of(p).is_none_or(|root| root.exists())
 }
 
 /// The drives an operation's items were on, as they were then. `None` inside: nothing to ask about.
@@ -296,7 +555,8 @@ impl Drop for RenameReplay {
 
 pub fn push(op: UndoOp) {
     let drives = Drives::of(&op);
-    HISTORY.lock().push(Entry { op, drives });
+    let born = Born::of(&op);
+    HISTORY.lock().push(Entry { op, drives, born });
 }
 
 /// A short name for what an operation did, for a menu entry that says what it would undo ("Geri al: Silme").
@@ -387,7 +647,7 @@ fn top_made(stack: &[UndoOp], path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{History, PathBuf, Replay, Transfer, UndoOp, by_folder, top_made};
+    use super::{Did, End, History, PathBuf, Replay, ReplayJob, Transfer, Transferring, UndoOp, by_folder, top_made};
     #[cfg(windows)]
     use super::{Drive, Drives, Entry, Path, trouble};
 
@@ -489,7 +749,7 @@ mod tests {
     /// `op` as recorded when its drives were these.
     #[cfg(windows)]
     fn with_drives(op: UndoOp, drives: Vec<Drive>) -> Entry {
-        Entry { op, drives: Drives(Some(std::sync::Arc::new(drives.into()))) }
+        Entry { op, drives: Drives(Some(std::sync::Arc::new(drives.into()))), born: Default::default() }
     }
 
     /// Another stick at the letter of the first one, with a file of the same name: Undo of a copy deleted that file.
@@ -557,6 +817,210 @@ mod tests {
         h.begin(Replay::Undo).unwrap();
         h.publish(Some(UndoOp::Renamed { from: here.join("b"), to: here.join("a") }));
         assert_eq!(h.next(Replay::Redo).unwrap().1.len(), 1);
+    }
+
+    /// Of an Undo that was cancelled, only what was undone can be redone, and Ctrl+Z goes on with the rest.
+    #[test]
+    fn an_undo_or_redo_that_ends_early_leaves_the_rest_to_do() {
+        let pair = |n: &str| (PathBuf::from(format!("from/{n}")), PathBuf::from(format!("to/{n}")));
+        let names = |e: &[super::Entry]| -> Vec<Vec<String>> {
+            let of = |e: &super::Entry| match &e.op {
+                UndoOp::Transferred { pairs, .. } => pairs.iter().map(|(_, to)| to.file_name().unwrap().to_string_lossy().into_owned()).collect(),
+                _ => unreachable!(),
+            };
+            e.iter().map(of).collect()
+        };
+        let did = |went: &[&str], left: &[&str]| Did { went: went.iter().map(|n| pair(n)).collect(), left: left.iter().map(|n| pair(n)).collect(), ..Did::default() };
+        for kind in [Transfer::Copy, Transfer::Move] {
+            let mut h = History::default();
+            h.push(UndoOp::Transferred { kind, pairs: vec![pair("a"), pair("b")] });
+            h.begin(Replay::Undo).unwrap();
+            assert!(h.redo.is_empty() && h.begin(Replay::Undo).is_none(), "nothing is known yet, and nothing else begins");
+            h.publish_transfer(kind, did(&["a"], &["b"]));
+            assert_eq!((names(&h.undo), names(&h.redo)), (vec![vec!["b".to_string()]], vec![vec!["a".to_string()]]));
+            h.begin(Replay::Undo).unwrap();
+            h.publish_transfer(kind, did(&["b"], &[]));
+            assert_eq!((names(&h.undo).len(), names(&h.redo)), (0, vec![vec!["a".to_string()], vec!["b".to_string()]]));
+            // the same for Redo
+            h.begin(Replay::Redo).unwrap();
+            h.publish_transfer(kind, did(&[], &["b"]));
+            assert_eq!((h.undo.len(), h.redo.len()), (0, 2));
+            // something new is done while it runs: then there is nothing left to redo
+            h.begin(Replay::Redo).unwrap();
+            h.push(UndoOp::Transferred { kind, pairs: vec![pair("new")] });
+            h.publish_transfer(kind, did(&[], &["b"]));
+            assert_eq!((names(&h.undo), h.redo.len()), (vec![vec!["new".to_string()]], 0));
+        }
+    }
+
+    /// An item that can never be undone is not in the way of what was done before it for ever: the second try that does nothing takes it
+    /// off. A cancelled one, and one whose drive is away, stays.
+    #[test]
+    fn what_fails_twice_without_one_item_done_leaves_the_history() {
+        let pair = |n: &str| (PathBuf::from(format!("from/{n}")), PathBuf::from(format!("to/{n}")));
+        let left = |went: &[&str], waits| Did { went: went.iter().map(|n| pair(n)).collect(), left: vec![pair("b")], failed: true, waits, ..Did::default() };
+        let mut h = History::default();
+        h.push(UndoOp::Created { path: "earlier".into() });
+        h.push(UndoOp::Transferred { kind: Transfer::Move, pairs: vec![pair("a"), pair("b")] });
+        // the number of records after each try: one item done, two that wait, the first that does nothing, and the second one
+        let tries: [(&[&str], bool, usize); 5] = [(&["a"], false, 2), (&[], true, 2), (&[], true, 2), (&[], false, 2), (&[], false, 1)];
+        for (went, waits, records) in tries {
+            assert!(matches!(h.begin(Replay::Undo), Some(UndoOp::Transferred { .. })));
+            h.publish_transfer(Transfer::Move, left(went, waits));
+            assert_eq!(h.undo.len(), records, "{went:?} {waits}");
+        }
+        assert!(matches!(h.begin(Replay::Undo), Some(UndoOp::Created { .. })));
+    }
+
+    /// A copy was deleted and something else was saved under its name: Undo leaves that alone. The same file written into is still the copy.
+    #[cfg(windows)]
+    #[test]
+    fn undo_leaves_what_took_the_place_of_its_item() {
+        use std::os::windows::fs::FileTimesExt;
+        let dir = std::env::temp_dir().join(format!("rf-born-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let history: &'static super::Mutex<History> = Box::leak(Box::default());
+        // (many files, so that the folder is listed; and two that are asked one by one)
+        for count in [2, 20] {
+            let made: Vec<PathBuf> = (0..count).map(|i| dir.join(format!("{count}-{i}.txt"))).collect();
+            made.iter().for_each(|p| std::fs::write(p, "copy").unwrap());
+            let pairs: Vec<(PathBuf, PathBuf)> = made.iter().map(|p| (dir.join("from").join(p.file_name().unwrap()), p.clone())).collect();
+            let born = super::Born::of(&UndoOp::Transferred { kind: Transfer::Copy, pairs: pairs.clone() });
+            assert_eq!(born.0.as_ref().unwrap().wait().len(), count);
+            assert!(born.others(&made).is_empty(), "nothing has changed");
+            std::fs::write(&made[0], "written into").unwrap();
+            // (a new file at once would get the old one's date: see `Born`)
+            let later = super::SystemTime::now() + super::Duration::from_secs(60);
+            std::fs::File::options().write(true).open(&made[1]).unwrap().set_times(std::fs::FileTimes::new().set_created(later)).unwrap();
+            for kind in [Transfer::Copy, Transfer::Move] {
+                let all = std::sync::Arc::new(Transferring { kind, undo: true, did: Default::default(), born: born.clone(), history });
+                let mut job = ReplayJob { names: Default::default(), pairs: pairs.clone(), all: all.clone() };
+                let mut items = made.clone();
+                let said = job.leave_others(&mut items).expect("one is another file");
+                assert!(said.contains(&format!("{count}-1.txt")) && !said.contains('{'), "{said}");
+                assert!(items.len() == count - 1 && !items.contains(&made[1]) && items.contains(&made[0]));
+                job.ended(Vec::new(), Vec::new(), End::Cancelled);
+                let did = std::mem::take(&mut *all.did.lock());
+                assert!(did.left.len() == count - 1 && !did.left.contains(&pairs[1]), "it is not this operation's any more");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Redo in several jobs, one for each folder, and something new is done between them: nothing is left to redo.
+    #[test]
+    fn a_redo_in_several_folders_is_published_by_its_last_job() {
+        let pair = |n: &str| (PathBuf::from(format!("from/{n}")), PathBuf::from(format!("to/{n}")));
+        for edit in [false, true] {
+            let history: &'static super::Mutex<History> = Box::leak(Box::default());
+            history.lock().redo.push(UndoOp::Transferred { kind: Transfer::Move, pairs: vec![pair("a/1"), pair("b/2")] }.into());
+            history.lock().begin(Replay::Redo).unwrap();
+            let all = std::sync::Arc::new(Transferring { kind: Transfer::Move, undo: false, did: Default::default(), born: Default::default(), history });
+            let job = |n: &str| ReplayJob { names: Default::default(), pairs: vec![pair(n)], all: all.clone() };
+            let (one, two) = (job("a/1"), job("b/2"));
+            drop(all);
+            one.not_begun();
+            let running = history.lock().pending.is_some();
+            assert!(running && history.lock().redo.is_empty(), "the other folder is still at work");
+            if edit {
+                history.lock().push(UndoOp::Created { path: "new".into() });
+            }
+            two.not_begun();
+            let h = history.lock();
+            assert!(h.pending.is_none());
+            assert_eq!((h.undo.len(), h.redo.len()), if edit { (1, 0) } else { (0, 1) });
+            if let Some(super::Entry { op: UndoOp::Transferred { pairs, .. }, .. }) = h.redo.last() {
+                assert_eq!(*pairs, [pair("a/1"), pair("b/2")]);
+            }
+        }
+    }
+
+    /// What such an Undo or Redo did is read from the disk and from what the engine reports.
+    #[test]
+    fn an_undo_or_redo_knows_what_it_did() {
+        let dir = std::env::temp_dir().join(format!("rf-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pair = |n: &str| (dir.join("from").join(n), dir.join("to").join(n));
+        // `a` is where the job takes it, `b` is still where it was
+        let run = |kind, undo: bool, end: &dyn Fn(ReplayJob)| {
+            let all = Transferring::new(kind, undo);
+            end(ReplayJob { names: Default::default(), pairs: vec![pair("a"), pair("b")], all: all.clone() });
+            let did = std::mem::take(&mut *all.did.lock());
+            did
+        };
+        let put = |list: &[PathBuf]| {
+            let _ = std::fs::remove_dir_all(&dir);
+            for p in list {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, "x").unwrap();
+            }
+        };
+        let (a, b) = (pair("a"), pair("b"));
+        let back = |p: &(PathBuf, PathBuf)| (p.1.clone(), p.0.clone());
+        let half = || Did { went: vec![a.clone()], left: vec![b.clone()], waits: true, ..Did::default() };
+        // undo of a move
+        put(&[a.0.clone(), b.1.clone()]);
+        assert_eq!(run(Transfer::Move, true, &|j| j.ended(vec![back(&a)], vec![], End::Cancelled)), half());
+        assert_eq!(run(Transfer::Move, true, &|j| j.ended(vec![back(&a)], vec![], End::Whole)), Did { left: vec![], waits: false, ..half() }, "`b` was skipped by choice");
+        // redo of a move, `b` only copied when it ended
+        put(&[b.0.clone(), a.1.clone(), b.1.clone()]);
+        assert_eq!(run(Transfer::Move, false, &|j| j.ended(vec![a.clone()], vec![b.clone()], End::Cancelled)), Did { copied: vec![b.clone()], ..half() });
+        // undo and redo of a copy
+        put(&[a.0.clone(), b.0.clone(), b.1.clone()]);
+        assert_eq!(run(Transfer::Copy, true, &|j| j.deleted(End::Failed)), Did { failed: true, waits: false, ..half() });
+        put(&[a.0.clone(), b.0.clone(), a.1.clone()]);
+        assert_eq!(run(Transfer::Copy, false, &|j| j.ended(vec![a.clone()], vec![], End::Cancelled)), half());
+        // the drive was taken out in the middle: the rest is still to do when it is back
+        #[cfg(windows)]
+        if let Some(free) = ('D'..='Z').rev().map(|l| PathBuf::from(format!("{l}:\\"))).find(|r| !r.exists()) {
+            let away = (a.0.clone(), free.join("a"));
+            let all = Transferring::new(Transfer::Move, true);
+            ReplayJob { names: Default::default(), pairs: vec![away.clone()], all: all.clone() }.ended(vec![], vec![], End::Failed);
+            let did = std::mem::take(&mut *all.did.lock());
+            assert!(did.left == [away] && did.waits, "{did:?}");
+        }
+        // cancelled while it waited for its turn, and a way that does not report
+        assert_eq!(run(Transfer::Copy, false, &|j| j.not_begun()), Did { left: vec![a.clone(), b.clone()], waits: true, ..Did::default() });
+        assert_eq!(run(Transfer::Copy, false, &|j| drop(j)), Did { went: vec![a.clone(), b.clone()], ..Did::default() });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Copies of a move that ended early are taken away by Undo only while their originals are there.
+    #[test]
+    fn copies_whose_originals_are_away_are_no_plain_copies() {
+        let dir = std::env::temp_dir().join(format!("rf-undo-only-copied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("card")).unwrap();
+        for f in ["here.jpg", "card/a.jpg"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let pair = |from: &str| (dir.join(from), PathBuf::from("D:/").join(from));
+        let pairs = vec![pair("here.jpg"), pair("card/a.jpg"), pair("removed.jpg"), pair("moved.jpg")];
+        let copies = pairs[..3].iter().map(|(_, to)| to.clone()).collect();
+        let run = || super::only_copied(pairs.clone(), &copies);
+        assert_eq!(run(), (vec![pair("here.jpg"), pair("card/a.jpg")], vec![pair("removed.jpg"), pair("moved.jpg")]));
+        std::fs::rename(dir.join("card"), dir.join("pulled out")).unwrap();
+        assert_eq!(run(), (vec![pair("here.jpg")], vec![pair("card/a.jpg"), pair("removed.jpg"), pair("moved.jpg")]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A move to another drive that was cancelled has left copies beside their originals: Undo takes the copies away. Taken for moved
+    /// items they went back onto the originals, with a question about each.
+    #[test]
+    fn a_cancelled_move_is_undone_as_the_copy_it_was() {
+        let pair = |n: &str| (PathBuf::from(format!("C:/{n}")), PathBuf::from(format!("D:/{n}")));
+        let kinds = |ops: Vec<UndoOp>| -> Vec<(bool, usize)> {
+            let one = |op: UndoOp| match op {
+                UndoOp::Transferred { kind, pairs } => (kind == Transfer::Copy, pairs.len()),
+                _ => unreachable!(),
+            };
+            ops.into_iter().map(one).collect()
+        };
+        assert_eq!(kinds(super::of_transfer(Transfer::Move, vec![], vec![pair("a"), pair("b")])), [(true, 2)]);
+        assert_eq!(kinds(super::of_transfer(Transfer::Move, vec![pair("a")], vec![pair("b")])), [(false, 1), (true, 1)]);
+        assert_eq!(kinds(super::of_transfer(Transfer::Move, vec![pair("a")], vec![])), [(false, 1)]);
+        assert!(super::of_transfer(Transfer::Copy, vec![], vec![]).is_empty());
     }
 
     #[test]
@@ -654,10 +1118,28 @@ fn rename_batch(title: &str, dir: PathBuf, pairs: Vec<(String, String)>, cx: &mu
     });
 }
 
+/// Which of a transfer's `pairs` are plain copies, for a move that ended early and has said so in `copies`, and which went.
+///
+/// WHY: with the camera card pulled out in the middle of a move, the copies are all there is to be had. Undo of a copy would delete them
+/// without the card. Taken for moved, Undo asks for the card first.
+pub(crate) fn only_copied(pairs: Vec<(PathBuf, PathBuf)>, copies: &std::collections::HashSet<PathBuf>) -> (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>) {
+    // (each folder is looked for once: a drive or a share that is away can take long to say so)
+    let mut folders = std::collections::HashMap::new();
+    pairs.into_iter().partition(|(from, to)| {
+        copies.contains(to) && from.parent().is_none_or(|dir| *folders.entry(dir.to_path_buf()).or_insert_with(|| there(dir))) && there(from)
+    })
+}
+
+/// What to record of a transfer: what `went`, and what a move that ended early has only `copied`. Undo removes those copies; the
+/// originals never left.
+pub(crate) fn of_transfer(kind: Transfer, went: Vec<(PathBuf, PathBuf)>, copied: Vec<(PathBuf, PathBuf)>) -> Vec<UndoOp> {
+    let op = |(kind, pairs): (Transfer, Vec<_>)| (!pairs.is_empty()).then_some(UndoOp::Transferred { kind, pairs });
+    [(kind, went), (Transfer::Copy, copied)].into_iter().filter_map(op).collect()
+}
+
 /// The pairs whose item is at its new place on the disk and no longer at its old one: what an Undo or a Redo that skips some of its
 /// items did move.
 pub(crate) fn arrived(pairs: Vec<(PathBuf, PathBuf)>) -> Vec<(PathBuf, PathBuf)> {
-    let there = |p: &PathBuf| std::fs::symlink_metadata(rf_win::wide::exact(p)).is_ok();
     pairs.into_iter().filter(|(from, to)| there(to) && !there(from)).collect()
 }
 
@@ -717,14 +1199,12 @@ fn undo_op(op: UndoOp, cx: &mut App) {
         UndoOp::Created { path } => crate::status_center::delete_ex(cx, vec![path], false, DeleteHistory::Ignore),
         UndoOp::CreatedAll { paths } => crate::status_center::delete_ex(cx, paths, false, DeleteHistory::Ignore),
         UndoOp::Transferred { kind: Transfer::Copy, pairs } => {
-            crate::status_center::delete_ex(cx, pairs.into_iter().map(|(_, dst)| dst).collect(), false, DeleteHistory::Ignore)
+            let made = pairs.iter().map(|(_, dst)| dst.clone()).collect();
+            let all = Transferring::new(Transfer::Copy, true);
+            crate::status_center::delete_ex(cx, made, false, DeleteHistory::Undo(ReplayJob { names: Names::new(), pairs, all }))
         }
-        UndoOp::Transferred { kind: Transfer::Move, pairs } => {
-            // Move everything back, grouped by original folder.
-            for (dir, (items, names)) in by_folder(pairs.into_iter().map(|(src, dst)| (dst, src))) {
-                crate::status_center::transfer_replayed(cx, Transfer::Move, items, dir, names);
-            }
-        }
+        // Move everything back, grouped by original folder.
+        UndoOp::Transferred { kind: Transfer::Move, pairs } => transfer_again(Transfer::Move, pairs, true, cx),
         UndoOp::Recycled { pairs } => {
             let mut replay = RecycleReplay::default();
             let n = pairs.len();
@@ -757,17 +1237,23 @@ fn undo_op(op: UndoOp, cx: &mut App) {
     }
 }
 
+/// Moves the items of a move back (`undo`), or copies or moves them once more.
+fn transfer_again(kind: Transfer, pairs: Vec<(PathBuf, PathBuf)>, undo: bool, cx: &mut App) {
+    let all = Transferring::new(kind, undo);
+    let mut of: HashMap<PathBuf, (PathBuf, PathBuf)> = pairs.iter().map(|p| (if undo { p.1.clone() } else { p.0.clone() }, p.clone())).collect();
+    for (dir, (items, names)) in by_folder(pairs.into_iter().map(|(from, to)| if undo { (to, from) } else { (from, to) })) {
+        let pairs = items.iter().filter_map(|item| of.remove(item)).collect();
+        crate::status_center::transfer_replayed(cx, kind, items, dir, ReplayJob { names, pairs, all: all.clone() });
+    }
+}
+
 fn redo_op(op: UndoOp, cx: &mut App) {
     match op {
         UndoOp::RenamedAll { dir, pairs } => rename_batch(t!("Yineleniyor: yeniden adlandırma →"), dir, pairs, cx),
         UndoOp::Renamed { from, to } => rename_one(t!("Yineleniyor: yeniden adlandırma →"), from, to, cx),
         UndoOp::Created { .. } | UndoOp::CreatedAll { .. } => {}
-        UndoOp::Transferred { kind, pairs } => {
-            // (under the names they had there: asked again, another answer would leave this record naming an item that is not there)
-            for (dir, (items, names)) in by_folder(pairs.into_iter()) {
-                crate::status_center::transfer_replayed(cx, kind, items, dir, names);
-            }
-        }
+        // (under the names they had there: asked again, another answer would leave this record naming an item that is not there)
+        UndoOp::Transferred { kind, pairs } => transfer_again(kind, pairs, false, cx),
         UndoOp::Recycled { pairs } => {
             crate::status_center::delete_ex(cx, pairs.into_iter().map(|(orig, _)| orig).collect(), false, DeleteHistory::Redo(RecycleReplay::default()))
         }

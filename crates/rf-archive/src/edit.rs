@@ -1347,7 +1347,7 @@ fn tar_renamed(old: &[u8], text: &str, new: &str) -> Vec<u8> {
 
 /// Puts a name, and what a link leads to, into `h`, the way [`tar::Builder`] does it. That one takes a `Path`, which on Windows cannot
 /// hold a name that is not UTF-8.
-fn tar_names<W: Write>(tb: &mut tar::Builder<W>, h: &mut tar::Header, name: &[u8], to: Option<&[u8]>) -> io::Result<()> {
+pub(crate) fn tar_names<W: Write>(tb: &mut tar::Builder<W>, h: &mut tar::Header, name: &[u8], to: Option<&[u8]>) -> io::Result<()> {
     if let Some(u) = h.as_ustar_mut() {
         u.prefix = [0; 155];
     }

@@ -214,8 +214,10 @@ pub struct StartView {
     turkish: bool,
     pins: PinFile,
     pins_loaded: bool,
-    /// The tiles of the pinned grid: the app each shows (a folder's first app), whether it is a folder (issue 88) and the positions of
-    /// its pins in the pin file.
+    /// What the pinned grid shows: the pins' apps, and the pinned shortcuts, which are not in `apps` (issue 4730).
+    pin_apps: Vec<AppEntry>,
+    /// The tiles of the pinned grid: the app each shows (a folder's first app; a place in `pin_apps`), whether it is a folder (issue 88)
+    /// and the positions of its pins in the pin file.
     pin_cells: Vec<usize>,
     pin_folders: Vec<Option<folder::PinFolder>>,
     pin_places: Vec<Vec<usize>>,
@@ -343,7 +345,13 @@ fn load_or_seed_pins(apps: &[AppEntry]) -> Option<PinFile> {
     let path = pins_path();
     let loaded = path.as_ref().map_or(Loaded::Absent, |p| startpins::load_checked(p));
     match startpins::plan(loaded, !apps.is_empty()) {
-        Plan::Use(f) => Some(f),
+        Plan::Use(f) => {
+            // (copies of shortcuts that are pinned no more, issue 4730; an hour, because a new one's pin may still be on its way)
+            if let Some(p) = &path {
+                startpins::sweep_links(p, Duration::from_secs(3600));
+            }
+            Some(f)
+        }
         Plan::Wait => None,
         Plan::Seed { base, set_aside } => {
             if set_aside && let Some(p) = &path {
@@ -365,10 +373,15 @@ fn load_or_seed_pins(apps: &[AppEntry]) -> Option<PinFile> {
 
 /// Writes the pin file on a thread of its own, in the order the snapshots were taken (a stale one is dropped).
 fn save_pins(file: PinFile) {
+    save_unpinned(file, String::new());
+}
+
+/// [`save_pins`] after the app `gone` was unpinned: the copy of a pinned shortcut goes with its pin (issue 4730).
+fn save_unpinned(file: PinFile, gone: String) {
     let Some(path) = pins_path() else { return };
     let ticket = WRITER.ticket();
     std::thread::spawn(move || {
-        if let Err(e) = WRITER.write(ticket, &path, &file) {
+        if let Err(e) = WRITER.write_unpinned(ticket, &path, &file, &gone) {
             log::warn!("start pins: cannot save {}: {e}", path.display());
         }
     });
@@ -436,6 +449,49 @@ pub fn pin_dock_app(app: rf_win::dock::DockApp, pin: bool, cx: &mut App) {
     });
 }
 
+/// Pins a shortcut file in this Start ("Pin to Start" in a file window, which sends the path, and on the desktop: issue 4730). The file
+/// is written on a worker, and an open view, which reads it only once, gets the new pin too.
+pub(crate) fn pin_path(path: PathBuf, cx: &mut App) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(file) = pins_path() else { return };
+    let open = super::panel::view(cx).filter(|v| v.read(cx).pins_loaded).map(|v| v.read(cx).pins.clone());
+    cx.spawn(async move |cx| {
+        let work = cx.background_executor().spawn(async move {
+            // (one after the other: two at once could take the same free file name, or write the list without each other's pin)
+            let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(mut pins) = open.or_else(|| load_or_seed_pins(&quick_search::apps())) else {
+                log::warn!("start pins: the list could not be read, nothing was pinned");
+                return None;
+            };
+            let added = pins.add_path(&path, &file.with_file_name(startpins::LINKS)).and_then(|pin| {
+                if pin.is_some() {
+                    WRITER.write(WRITER.ticket(), &file, &pins)?;
+                }
+                Ok(pin)
+            });
+            added.inspect_err(|e| log::warn!("start pins: a shortcut could not be pinned: {e}")).ok().flatten()
+        });
+        let Some(pin) = work.await else { return };
+        // (a view in its first reading may have read the list without this pin: it is waited for, five seconds at most)
+        let reading = |cx: &mut App| super::panel::view(cx).is_some_and(|v| v.read(cx).loading && !v.read(cx).pins_loaded);
+        for _ in (0..100).take_while(|_| cx.update(reading)) {
+            cx.background_executor().timer(Duration::from_millis(50)).await;
+        }
+        cx.update(|cx| {
+            let Some(view) = super::panel::view(cx) else { return };
+            view.update(cx, |s, cx| {
+                if s.pins_loaded && !s.pins.is_pinned(&pin.id) {
+                    s.pins.pins.push(pin);
+                    s.rebuild_pin_cells();
+                    save_pins(s.pins.clone());
+                    cx.notify();
+                }
+            });
+        });
+    })
+    .detach();
+}
+
 /// True when the list changed.
 fn set_pin(pins: &mut PinFile, app: &AppEntry, pin: bool) -> bool {
     if pin {
@@ -476,6 +532,7 @@ impl StartView {
             turkish: rf_win::encoding::user_locale_is_turkish(),
             pins: PinFile::default(),
             pins_loaded: false,
+            pin_apps: Vec::new(),
             pin_cells: Vec::new(),
             pin_folders: Vec::new(),
             pin_places: Vec::new(),
@@ -830,8 +887,9 @@ impl StartView {
 
     fn rebuild_pin_cells(&mut self) {
         // (`resolve` and `shown_in` choose the same pins in the same order: a shown pin's file position and its app go together)
-        let shown = rf_win::dock::startdrag::shown_in(&self.pins, &self.apps);
-        let app_of: std::collections::HashMap<usize, usize> = shown.iter().copied().zip(self.pins.resolve(&self.apps).into_iter().map(|(i, _)| i)).collect();
+        self.pin_apps = self.pins.shown_apps(&self.apps);
+        let shown = rf_win::dock::startdrag::shown_in(&self.pins, &self.pin_apps);
+        let app_of: std::collections::HashMap<usize, usize> = shown.iter().copied().zip(self.pins.resolve(&self.pin_apps).into_iter().map(|(i, _)| i)).collect();
         self.pin_places = rf_win::dock::startdrag::tiles(&self.pins.pins, &shown);
         self.pin_cells.clear();
         self.pin_folders.clear();
@@ -1126,11 +1184,16 @@ impl StartView {
         if self.pins.unpin(&app.id) {
             // (a folder left with one app is no folder)
             rf_win::dock::startdrag::tidy_folders(&mut self.pins.pins);
+            // (the next shortcut may get the file name that is free now: not with this one's picture)
+            if startpins::own_link(&app.id).is_some() {
+                let key = format!("app:{}@", app.id);
+                super::tray_strip::retire(self.icons.retain_returning(|k| !k.starts_with(&key)), cx);
+            }
         } else {
             self.pins.pin(app);
         }
         self.rebuild_pin_cells();
-        save_pins(self.pins.clone());
+        save_unpinned(self.pins.clone(), app.id.clone());
         cx.notify();
     }
 
@@ -1261,7 +1324,7 @@ impl StartView {
                 if self.folder_at(i).is_some() {
                     return None;
                 }
-                let app = self.pin_cells.get(i).and_then(|&a| self.apps.get(a)).cloned()?;
+                let app = self.pin_cells.get(i).and_then(|&a| self.pin_apps.get(a)).cloned()?;
                 let (col, row) = (i % self.dims.cols, (i % self.layout.per_page.max(1)) / self.dims.cols);
                 let top = RESULTS_TOP + page::HEAD_H;
                 Some((app, point(px(PAD + col as f32 * self.dims.cell + self.dims.cell / 2.0), px(top + row as f32 * page::TILE_H + page::TILE_H / 2.0))))
@@ -1285,7 +1348,7 @@ impl StartView {
                     self.open_folder(i, cx);
                     None
                 }
-                (Page::Home, Some(Spot::Pin(i)), _) => self.pin_cells.get(i).and_then(|&a| self.apps.get(a)).cloned(),
+                (Page::Home, Some(Spot::Pin(i)), _) => self.pin_cells.get(i).and_then(|&a| self.pin_apps.get(a)).cloned(),
                 (Page::Home, Some(Spot::Rec(j)), _) => {
                     self.activate_rec(j, how, cx);
                     None

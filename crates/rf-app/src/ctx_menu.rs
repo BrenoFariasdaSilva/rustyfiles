@@ -102,6 +102,26 @@ fn bridge_row(me: &Me, exe: &'static PathBuf, path: PathBuf) -> Item {
     }))
 }
 
+/// "Pin to Start" for one shortcut, while the dock's own Start is in use (issue 4730). The dock does the pinning.
+#[cfg(windows)]
+fn pin_to_start_row(me: &Me, items: &[PathBuf], single_dir: bool, in_archive: bool, cx: &App) -> Option<Item> {
+    let s = cx.global::<crate::settings::Settings>();
+    let [link] = items else { return None };
+    if !(crate::dock::parts::dock_runs(s) && s.dock_own_start && rf_win::dock::startpins::takes(link, single_dir)) || in_archive || rf_win::ftp::is_remote(link) {
+        return None;
+    }
+    let link = link.clone();
+    Some(Item::action(t!("Başlat'a sabitle"), icon(L::Pin), act(me, move |_, _, cx| {
+        let link = link.clone();
+        cx.spawn(async move |this, cx| {
+            if !cx.background_spawn(async move { crate::dock::control::send_pin_path(&link) }).await {
+                let _ = this.update(cx, |v, cx| v.show_error(t!("Başlat'a sabitlenemedi.").into(), cx));
+            }
+        })
+        .detach();
+    })))
+}
+
 /// A menu action that runs on the folder view.
 fn act(me: &Me, f: impl Fn(&mut FolderView, &mut Window, &mut Context<FolderView>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
     let me = me.clone();
@@ -810,6 +830,8 @@ impl FolderView {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
             })));
         }
+        #[cfg(windows)]
+        v.extend(pin_to_start_row(me, items, single_dir, in_archive, cx));
         match pin_kind(items, single_dir).filter(|_| mp.pin) {
             Some(false) => {
                 let d = target_dir.clone();

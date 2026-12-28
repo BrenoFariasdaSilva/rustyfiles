@@ -1251,9 +1251,10 @@ pub fn still_arriving(item: &std::path::Path) -> bool {
     made.is_some_and(|m| jobs.iter().any(|t| m + std::time::Duration::from_secs(1) >= *t))
 }
 
-/// [`transfer`] for Undo and Redo: it makes no undo record of its own, and the items in `names` arrive under those names.
-pub fn transfer_replayed(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, names: fileops::Names) {
-    transfer_inner(cx, kind, sources, dest, Some(names), None, None);
+/// [`transfer`] for Undo and Redo: it makes no undo record of its own but tells `job` what it did, and the items in the job's names
+/// arrive under those names.
+pub(crate) fn transfer_replayed(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, job: crate::undo::ReplayJob) {
+    transfer_inner(cx, kind, sources, dest, Some(job), None, None);
 }
 
 #[allow(clippy::type_complexity)]
@@ -1262,7 +1263,7 @@ fn transfer_inner(
     kind: Transfer,
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
-    replay: Option<fileops::Names>,
+    replay: Option<crate::undo::ReplayJob>,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     paste_window: Option<AnyWindowHandle>,
 ) {
@@ -1325,7 +1326,7 @@ fn transfer_now(
     kind: Transfer,
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
-    replay: Option<fileops::Names>,
+    replay: Option<crate::undo::ReplayJob>,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     paste_window: Option<AnyWindowHandle>,
 ) {
@@ -1440,7 +1441,15 @@ fn transfer_now(
         if queue_one && !_queue_slot.wait_turn(&t.cancel, || {
             (t.on_progress)(0, 0, Some(t!("Sırada bekliyor…").to_string()));
         }) {
+            if let Some(job) = replay {
+                job.not_begun();
+            }
             return Ok(false);
+        }
+        let (mut replay, mut sources) = (replay, sources);
+        let others = replay.as_mut().and_then(|job| job.leave_others(&mut sources));
+        if let Some(said) = others.clone().filter(|_| sources.is_empty()) {
+            return Err(anyhow::anyhow!(said));
         }
         let _arriving = Arriving::bringing(&dest, &rf_win::wide::long_names(&sources));
         // (a drop names items past 260 characters by their short names: the pane they leave is found by the real ones, issue 4924)
@@ -1449,7 +1458,7 @@ fn transfer_now(
         noted.note(kind, &touched, &dest);
         t.set_verify(verify);
         t.limit.store(limit, Ordering::Relaxed);
-        *t.names.lock().unwrap() = replay.unwrap_or_default();
+        *t.names.lock().unwrap() = replay.as_ref().map(|job| job.names.clone()).unwrap_or_default();
         // (asked before the move: afterwards a download is no longer in Downloads)
         let recent = if kind == Transfer::Move { crate::places::arrivals_under(&touched) } else { Vec::new() };
         // our engine (conflicts asked in one list); Windows' engine when it is turned off
@@ -1485,11 +1494,22 @@ fn transfer_now(
             noted_recent.store(!pairs.is_empty(), Ordering::Relaxed);
         }
         *landed.lock().unwrap() = tops;
-        if record && !pairs.is_empty() {
-            *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
-            crate::undo::push(crate::undo::UndoOp::Transferred { kind, pairs });
+        let copies = std::mem::take(&mut *t.copies.lock().unwrap());
+        let (copied, went) = crate::undo::only_copied(pairs, &copies);
+        if let Some(job) = replay {
+            job.ended(went, copied, crate::undo::End::of(&r, &t));
+        } else {
+            for op in crate::undo::of_transfer(kind, went, copied) {
+                if let crate::undo::UndoOp::Transferred { pairs, .. } = &op {
+                    *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
+                }
+                crate::undo::push(op);
+            }
         }
-        r
+        match others {
+            Some(said) if matches!(r, Ok(true)) => Err(anyhow::anyhow!(said)),
+            _ => r,
+        }
     }, Some(on_done), paste_window);
     set_extras(cx, id, Some(words), Some(open_dest), record.then_some(mark));
     set_names(cx, id, &listed);
@@ -2556,9 +2576,10 @@ pub fn convert_pictures(cx: &mut App, sources: Vec<std::path::PathBuf>, format: 
 /// Status Center entry; the files that could not be converted are said at the end, as for pictures.
 pub fn convert_archives(cx: &mut App, sources: Vec<std::path::PathBuf>, format: rf_archive::Format) {
     let title = format!("{} {} → {}", t!("Dönüştürülüyor:"), named(&sources), format.extension());
-    start(cx, title, move |t| {
+    start(cx, title.clone(), move |t| {
         let cancel = t.cancel.clone();
         let mut failed: Vec<(String, String)> = Vec::new();
+        let mut links = 0;
         let n = sources.len() as u64;
         for (i, source) in sources.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -2572,13 +2593,17 @@ pub fn convert_archives(cx: &mut App, sources: Vec<std::path::PathBuf>, format: 
                 (t.on_progress)(1000, done, Some(p.current));
             };
             match rf_archive::convert(source, format, 5, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-                Ok(_) => {}
+                Ok(made) => links += made.links_left_out,
                 Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
                 Err(e) => {
                     log::warn!("convert to {}: {}: {e:#}", format.extension(), source.display());
                     failed.push((rf_core::history::display_name(source), format!("{e:#}")));
                 }
             }
+        }
+        // (the old archive is still needed then: said on the card, as what a document loses)
+        if links > 0 && let Some(retitle) = &t.retitle {
+            retitle(format!("{title} ({})", t!("yeni arşive alınamayan bağlantı: {n}").replace("{n}", &links.to_string())));
         }
         match failed.first() {
             Some((name, why)) => anyhow::bail!(
@@ -2749,7 +2774,7 @@ pub fn delete(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool) {
 /// What an operation works on, by name: the one item's name, or the first item's name and how many more ("photo1.jpg + 4 more").
 /// The cards said "1 item" or "5 items", which did not tell one running operation from another, nor what had just been deleted
 /// (issue 296). A long name is cut in its middle, so that its beginning and its extension stay.
-fn named(paths: &[std::path::PathBuf]) -> String {
+pub(crate) fn named(paths: &[std::path::PathBuf]) -> String {
     let Some(first) = paths.first() else { return crate::i18n::items(0) };
     let name = short_name(&rf_core::history::display_name(first), 44);
     match paths.len() - 1 {
@@ -2773,6 +2798,8 @@ pub(crate) enum DeleteHistory {
     Record,
     Ignore,
     Redo(crate::undo::RecycleReplay),
+    /// Undo of a copy: the copies go.
+    Undo(crate::undo::ReplayJob),
 }
 
 pub(crate) fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory) {
@@ -2816,6 +2843,11 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
         }
     });
     let id = start_with_id(cx, title, move |t| {
+        let (mut history, mut paths) = (history, paths);
+        let others = if let DeleteHistory::Undo(job) = &mut history { job.leave_others(&mut paths) } else { None };
+        if let Some(said) = others.clone().filter(|_| paths.is_empty()) {
+            return Err(anyhow::anyhow!(said));
+        }
         noted.note_delete(&paths);
         // the preview pane lets go of a file it shows from these first (issue 1134, see `release_paths`)
         rf_win::preview_host::release_paths(&paths, std::time::Duration::from_secs(2));
@@ -2842,11 +2874,16 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
         if let DeleteHistory::Redo(mut replay) = history {
             // Each delete allocates new bin names, even for the same paths.
             replay.moved(pairs);
+        } else if let DeleteHistory::Undo(job) = history {
+            job.deleted(crate::undo::End::of(&r, &t));
         } else if record && !permanent && !pairs.is_empty() {
             *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
             crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
         }
-        r
+        match others {
+            Some(said) if matches!(r, Ok(true)) => Err(anyhow::anyhow!(said)),
+            _ => r,
+        }
     }, Some(on_done));
     if record && !permanent {
         set_extras(cx, id, None, None, Some(mark));
@@ -4130,6 +4167,7 @@ impl Render for ScView {
         let vh = window.viewport_size().height;
         self.surface.panel(v_flex(), p.border)
             .size_full()
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .bg(p.popup_fill(self.surface, self.glass.as_ref()))
             .track_focus(&self.focus)
             // (a window of its own, opened without the main window's root: the font chosen in Settings is set here, issue 913)

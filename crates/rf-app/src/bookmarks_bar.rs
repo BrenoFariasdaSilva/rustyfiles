@@ -229,10 +229,11 @@ impl Workspace {
         let others: Vec<usize> = (0..items.len()).filter(|&i| preview.as_ref().is_none_or(|pv| pv.from != Some(i))).collect();
         let n = others.len();
         // Bookmarks that do not fit, as in a browser: those from `fit` on are left out of sight and listed by a » button at the
-        // bar's end. Which ones is measured after each painting (every button's right edge against the bar's); while something is
+        // bar's end. Which ones is measured after each painting (where every button ends against the bar's end); while something is
         // dragged over the bar every one is shown, as the places shown while dragging are counted among all of them.
         let fit = if preview.is_some() { None } else { self.bookmarks_fit.filter(|&f| f < items.len()) };
         let edges: Rc<RefCell<Vec<Option<Pixels>>>> = Rc::new(RefCell::new(vec![None; items.len()]));
+        let rtl = gpui::layout_rtl();
         for k in 0..=n {
             if let Some(pv) = &preview
                 && pv.to.min(n) == k
@@ -248,7 +249,7 @@ impl Workspace {
                     .flex_shrink_0()
                     .when(fit.is_some_and(|f| i >= f), |d| d.invisible())
                     .child(self.bookmark_button(i, &items[i], slot, m, p, cx))
-                    .child(canvas(move |b, _, _| edge.borrow_mut()[i] = Some(b.right()), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
+                    .child(canvas(move |b, _, _| edge.borrow_mut()[i] = Some(end_along(b, rtl)), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
                 bar = bar.child(button);
             }
         }
@@ -261,8 +262,8 @@ impl Workspace {
                     if !measuring {
                         return;
                     }
-                    let right = bounds.right() - px(8.);
-                    let fits = bookmarks_that_fit(&edges.borrow(), right, OVERFLOW_W);
+                    let end = end_along(bounds, rtl) - px(8.);
+                    let fits = bookmarks_that_fit(&edges.borrow(), end, OVERFLOW_W);
                     let _ = me.update(cx, |ws, cx| {
                         if ws.bookmarks_fit != fits {
                             ws.bookmarks_fit = fits;
@@ -289,7 +290,8 @@ impl Workspace {
         h_flex()
             .id("bookmarks-overflow")
             .absolute()
-            .right(px(4.))
+            // (an absolute element with a side of its own is not mirrored: it would lie on the first bookmark)
+            .map(|d| if gpui::layout_rtl() { d.left(px(4.)) } else { d.right(px(4.)) })
             .top((m.bar - m.button) / 2.)
             .h(m.button)
             .w(OVERFLOW_W - px(4.))
@@ -391,22 +393,15 @@ impl Workspace {
         }
     }
 
-    /// The pointer, dragging something, is over the bookmark at place `k` among the others (`last`: the rightmost, which takes the
-    /// rest of the bar): once past its middle, what is dragged takes the place on its other side. (Past its middle, not just over
+    /// The pointer, dragging something, is over the bookmark at place `k` among the others (`last`: the one at the bar's end, which takes
+    /// the rest of the bar): once past its middle, what is dragged takes the place on its other side. (Past its middle, not just over
     /// it: bookmarks of different widths would otherwise trade places back and forth under a pointer that stands still.)
     fn bookmark_drop_over(&mut self, k: usize, last: bool, bounds: Bounds<Pixels>, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(pv) = self.bookmark_drop.as_mut() else { return };
-        if pos.y < bounds.top() - px(2.) || pos.y > bounds.bottom() + px(2.) || (k > 0 && pos.x < bounds.left()) || (!last && pos.x >= bounds.right()) {
+        if pos.y < bounds.top() - px(2.) || pos.y > bounds.bottom() + px(2.) {
             return;
         }
-        let middle = bounds.center().x;
-        let to = if k >= pv.to && pos.x > middle {
-            k + 1
-        } else if k < pv.to && pos.x < middle {
-            k
-        } else {
-            return;
-        };
+        let Some(to) = place_over(k, last, pv.to, bounds, pos.x, gpui::layout_rtl()) else { return };
         if to != pv.to {
             pv.to = to;
             cx.notify();
@@ -423,6 +418,7 @@ impl Workspace {
             Bookmark::Folder { children, .. } => crate::organizer::plural(children.len(), t!("1 yer imi"), t!("{n} yer imi")).into(),
         };
         let accent = p.accent;
+        let rtl = gpui::layout_rtl();
         let drag = BookmarkDrag {
             ix: i,
             name: name.clone().into(),
@@ -482,8 +478,8 @@ impl Workspace {
             // else a line where it will go, and the drop is the bookmark's
             None => button
                 .drag_over::<BookmarkDrag>(move |st, d: &BookmarkDrag, _, _| {
-                    // (moving right puts it after this one, moving left before it)
-                    if d.ix < i { st.border_r_2().border_color(accent) } else { st.border_l_2().border_color(accent) }
+                    // (moving on along the bar puts it after this one, moving back before it; a border is not mirrored right to left)
+                    if (d.ix < i) != rtl { st.border_r_2().border_color(accent) } else { st.border_l_2().border_color(accent) }
                 })
                 .on_drop(cx.listener(move |_, d: &BookmarkDrag, _, cx| {
                     cx.stop_propagation();
@@ -495,7 +491,7 @@ impl Workspace {
                         }
                     })
                 }))
-                .drag_over::<PinDrag>(move |st, _, _, _| st.border_l_2().border_color(accent))
+                .drag_over::<PinDrag>(move |st, _, _, _| if rtl { st.border_r_2() } else { st.border_l_2() }.border_color(accent))
                 .on_drop(cx.listener(move |_, d: &PinDrag, _, cx| {
                     cx.stop_propagation();
                     let b = Bookmark::for_path(&d.path);
@@ -821,13 +817,19 @@ impl Workspace {
     }
 }
 
-/// How many bookmarks fit, from the right edges of their buttons (in order; `None`: not placed), against `right`, the last place a
+/// Where `b` ends along the bar, a number that grows the way the bar runs: its right edge, or in a right-to-left window its left one
+/// counted backwards. There the bookmarks run out at the left, and no right edge ever passed the bar's.
+fn end_along(b: Bounds<Pixels>, rtl: bool) -> Pixels {
+    if rtl { -b.left() } else { b.right() }
+}
+
+/// How many bookmarks fit, from where their buttons end (`end_along`, in order; `None`: not placed), against `end`, the last place a
 /// button may reach: `None` when every one fits, else how many fit with `overflow` kept at the end for the » button.
-fn bookmarks_that_fit(edges: &[Option<Pixels>], right: Pixels, overflow: Pixels) -> Option<usize> {
-    if edges.iter().any(Option::is_none) || edges.iter().flatten().all(|&e| e <= right) {
+fn bookmarks_that_fit(edges: &[Option<Pixels>], end: Pixels, overflow: Pixels) -> Option<usize> {
+    if edges.iter().any(Option::is_none) || edges.iter().flatten().all(|&e| e <= end) {
         return None;
     }
-    Some(edges.iter().flatten().take_while(|&&e| e <= right - overflow).count())
+    Some(edges.iter().flatten().take_while(|&&e| e <= end - overflow).count())
 }
 
 /// A folder of bookmarks as the rows of its menu (its folders as submenus).
@@ -855,10 +857,52 @@ fn bookmark_items(me: WeakEntity<Workspace>, list: &[Bookmark], cx: &App) -> Vec
         .collect()
 }
 
+/// The place what is dragged takes with the pointer at `x` over the bookmark at place `k` (`bounds`; `last`: nothing stands after it),
+/// when it has the place `to` now. `None`: it keeps it. The pointer's place is never mirrored, and right to left the bar runs to the
+/// left: measured from the left there, a bookmark moved on by one went to the bar's end and could not be brought back.
+fn place_over(k: usize, last: bool, to: usize, bounds: Bounds<Pixels>, x: Pixels, rtl: bool) -> Option<usize> {
+    let x = if rtl { bounds.left() + bounds.right() - x } else { x };
+    if (k > 0 && x < bounds.left()) || (!last && x >= bounds.right()) {
+        return None;
+    }
+    let middle = bounds.center().x;
+    if k >= to && x > middle {
+        Some(k + 1)
+    } else if k < to && x < middle {
+        Some(k)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::bookmarks_that_fit;
-    use gpui::px;
+    use super::{bookmarks_that_fit, end_along};
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn a_dragged_bookmark_follows_the_pointer_in_both_directions() {
+        use super::place_over;
+        use gpui::{Bounds, point, size};
+        // three other bookmarks, 100 wide, on a bar 300 wide; `at`: how far along the bar the pointer is
+        let over = |k: usize, to: usize, at: f32, rtl: bool| {
+            let left = if rtl { 200. - 100. * k as f32 } else { 100. * k as f32 };
+            let bounds = Bounds::new(point(px(left), px(0.)), size(px(100.), px(26.)));
+            place_over(k, k == 2, to, bounds, px(if rtl { 300. - at } else { at }), rtl)
+        };
+        for rtl in [false, true] {
+            // on past the first one's middle: after it, and not before that
+            assert_eq!(over(0, 0, 40., rtl), None, "{rtl}");
+            assert_eq!(over(0, 0, 60., rtl), Some(1), "{rtl}");
+            // the ones it is not over leave it where it is
+            assert_eq!(over(1, 0, 60., rtl), None, "{rtl}");
+            assert_eq!(over(2, 0, 60., rtl), None, "{rtl}");
+            // past the end of the last: the bar's end; and back again
+            assert_eq!(over(2, 1, 340., rtl), Some(3), "{rtl}");
+            assert_eq!(over(2, 3, 240., rtl), Some(2), "{rtl}");
+            assert_eq!(over(0, 1, 40., rtl), Some(0), "{rtl}");
+        }
+    }
 
     #[test]
     fn the_bookmarks_past_the_bars_end_go_behind_the_overflow_button() {
@@ -872,5 +916,19 @@ mod tests {
         assert_eq!(bookmarks_that_fit(&edges(&[400.]), px(300.), px(28.)), Some(0));
         // not placed yet: nothing decided
         assert_eq!(bookmarks_that_fit(&[Some(px(100.)), None], px(300.), px(28.)), None);
+    }
+
+    #[test]
+    fn as_many_bookmarks_fit_right_to_left_as_left_to_right() {
+        // the same three buttons, 100 wide, in a bar from 50 to `50 + bar`, from its left and from its right
+        let fits = |bar: f32, rtl: bool| {
+            let at = |x: f32, w: f32| Bounds::new(point(px(x), px(0.)), size(px(w), px(26.)));
+            let edges: Vec<_> = (0..3).map(|i| 100. * i as f32).map(|x| Some(end_along(at(if rtl { 50. + bar - x - 100. } else { 50. + x }, 100.), rtl))).collect();
+            bookmarks_that_fit(&edges, end_along(at(50., bar), rtl), px(28.))
+        };
+        for (bar, expected) in [(300., None), (299., Some(2)), (227., Some(1)), (90., Some(0))] {
+            assert_eq!(fits(bar, false), expected, "{bar}");
+            assert_eq!(fits(bar, true), expected, "{bar} right to left");
+        }
     }
 }

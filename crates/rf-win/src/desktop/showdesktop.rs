@@ -79,6 +79,7 @@ impl<O: WindowOps> Driver<O> {
         let now = self.ops.now(self.state.remembered());
         let action = self.state.toggle_show_desktop(&z, &now);
         self.run(action);
+        self.settled();
     }
 
     /// Win+M.
@@ -86,6 +87,13 @@ impl<O: WindowOps> Driver<O> {
         let z = self.ops.z_order();
         let action = self.state.minimize_all(&z);
         self.run(action);
+        self.settled();
+    }
+
+    /// Tells the rules which windows did not go (nothing is remembered after a restore: then this asks for nothing).
+    fn settled(&mut self) {
+        let now = self.ops.now(self.state.remembered());
+        self.state.settled(&now);
     }
 
     /// Shift+Win+M.
@@ -256,12 +264,14 @@ mod tests {
         z: RefCell<Vec<Win>>,
         log: RefCell<Vec<String>>,
         settles: RefCell<Vec<(Vec<Hwnd>, bool)>>,
+        /// Does not let itself be minimized.
+        stubborn: Option<Hwnd>,
     }
 
     impl Fake {
         fn new(handles: &[Hwnd]) -> Fake {
             let z = handles.iter().map(|&h| Win { hwnd: h, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false, speck: false }).collect();
-            Fake { z: RefCell::new(z), log: RefCell::new(Vec::new()), settles: RefCell::new(Vec::new()) }
+            Fake { z: RefCell::new(z), log: RefCell::new(Vec::new()), settles: RefCell::new(Vec::new()), stubborn: None }
         }
         fn set(&self, h: Hwnd, f: impl FnOnce(&mut Win)) {
             if let Some(w) = self.z.borrow_mut().iter_mut().find(|w| w.hwnd == h) {
@@ -286,7 +296,7 @@ mod tests {
         }
         fn minimize(&self, hwnd: Hwnd) {
             self.log.borrow_mut().push(format!("min {hwnd}"));
-            self.set(hwnd, |w| w.minimized = true);
+            self.set(hwnd, |w| w.minimized = Some(hwnd) != self.stubborn);
         }
         fn restore(&self, hwnd: Hwnd) {
             self.log.borrow_mut().push(format!("restore {hwnd}"));
@@ -306,6 +316,27 @@ mod tests {
         d.toggle_show_desktop();
         d.toggle_show_desktop();
         assert_eq!(*d.ops.settles.borrow(), [(vec![10, 20], true), (vec![20, 10], false)]);
+    }
+
+    /// Issue 7448: one window that stays must not make the next press forget the others.
+    #[test]
+    fn a_window_that_does_not_go_leaves_the_way_back_for_the_others() {
+        let mut d = Driver::new(Fake { stubborn: Some(20), ..Fake::new(&[10, 20, 30]) });
+        d.toggle_show_desktop();
+        d.toggle_show_desktop();
+        assert_eq!(d.ops.log()[4..], ["desktop down", "restore 30", "restore 10", "order [10, 30]"]);
+        assert!(!d.showing());
+        // a window the user brings back by hand still begins a new round
+        d.toggle_show_desktop();
+        d.ops.set(10, |w| w.minimized = false);
+        let before = d.ops.log().len();
+        d.toggle_show_desktop();
+        assert_eq!(d.ops.log()[before..], ["min 10", "min 20", "desktop up"]);
+        // alone on the screen: the desktop goes up and comes down again
+        let mut d = Driver::new(Fake { stubborn: Some(5), ..Fake::new(&[5]) });
+        d.toggle_show_desktop();
+        d.toggle_show_desktop();
+        assert_eq!(d.ops.log(), ["min 5", "desktop up", "desktop down"]);
     }
 
     #[test]

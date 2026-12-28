@@ -750,6 +750,13 @@ impl Render for ImageView {
             .overflow_hidden()
             .bg(bg)
             .on_scroll(cx.listener(|v, ev: &ScrollEvent, window, cx| {
+                // the wheel held and moved takes the picture along, as the left button does; it does not zoom
+                if rf_ui::wheel_pan::sending() {
+                    let by = ev.delta.pixel_delta(window.line_height());
+                    v.offset = (v.offset.0 + f32::from(by.x), v.offset.1 + f32::from(by.y));
+                    cx.notify();
+                    return;
+                }
                 // çentik: Windows'ta 3 satır (yumuşak kaydırma bunu parçalara bölerek gönderir);
                 // dokunmatik yüzeyin piksel kaydırmasında ~100 piksel
                 let dy = match ev.delta {

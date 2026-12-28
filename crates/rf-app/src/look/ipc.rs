@@ -49,6 +49,8 @@ pub enum Msg {
     /// The shown file was deleted with Delete in DirectLook (`ToApp::Delete`): show this one, the next file of the list, with the
     /// keyboard (the list's window may have taken it for its question); `None`, no file is left, closes the preview.
     AfterDelete(Option<PathBuf>),
+    /// A key pressed in the list, one of those the preview said it knows (`ToApp::Keys`): it does here what it does in the preview.
+    Key(String),
 }
 
 impl Msg {
@@ -78,6 +80,7 @@ impl Msg {
             Msg::TrayAgain => format!("{PREFIX}tray"),
             Msg::ParentGone => format!("{PREFIX}parent-gone"),
             Msg::AfterDelete(p) => format!("{PREFIX}after-delete|{}", p.as_ref().map(|p| p.display().to_string()).unwrap_or_default()),
+            Msg::Key(k) => format!("{PREFIX}key|{k}"),
         }
     }
 
@@ -112,6 +115,7 @@ impl Msg {
             "tray" => Msg::TrayAgain,
             "parent-gone" => Msg::ParentGone,
             "after-delete" => Msg::AfterDelete((!arg.is_empty()).then(|| PathBuf::from(arg))),
+            "key" if !arg.is_empty() => Msg::Key(arg.to_string()),
             _ => return None,
         })
     }
@@ -131,6 +135,8 @@ pub enum ToApp {
     /// Delete in DirectLook (Shift+Delete: `true`, for good): the shown file is deleted from the list it was opened from, the way
     /// Delete deletes it there (the same question, the Recycle Bin), and DirectLook goes on to the next file (`Msg::AfterDelete`).
     Delete(PathBuf, bool),
+    /// The keys the preview on the screen knows, for the list that has the keyboard to pass on (`Msg::Key`). None: they are the list's.
+    Keys(Vec<String>),
 }
 
 impl ToApp {
@@ -143,6 +149,8 @@ impl ToApp {
             ToApp::Used => format!("{TO_APP_PREFIX}used"),
             ToApp::Delete(p, false) => format!("{TO_APP_PREFIX}delete|{}", p.display()),
             ToApp::Delete(p, true) => format!("{TO_APP_PREFIX}delete-permanently|{}", p.display()),
+            ToApp::Keys(k) if k.is_empty() => format!("{TO_APP_PREFIX}keys"),
+            ToApp::Keys(k) => format!("{TO_APP_PREFIX}keys|{}", k.join(",")),
         }
     }
 
@@ -154,12 +162,14 @@ impl ToApp {
                 _ if path.is_empty() => None,
                 "delete" => Some(ToApp::Delete(PathBuf::from(path), false)),
                 "delete-permanently" => Some(ToApp::Delete(PathBuf::from(path), true)),
+                "keys" => Some(ToApp::Keys(path.split(',').map(str::to_string).collect())),
                 _ => None,
             };
         }
         match rest {
             "closed" => Some(ToApp::LookClosed),
             "settings" => Some(ToApp::OpenSettings),
+            "keys" => Some(ToApp::Keys(Vec::new())),
             "next" => Some(ToApp::Step(true)),
             "prev" => Some(ToApp::Step(false)),
             "used" => Some(ToApp::Used),
@@ -260,6 +270,22 @@ pub fn send(msg: Msg, start: bool) {
     });
 }
 
+/// Sends one key to the preview (`Msg::Key`). All keys go through one thread: [`send`] starts a thread for each message, and two keys
+/// pressed quickly could arrive the other way round. DirectLook is not started for a key.
+pub fn send_key(key: &str) {
+    static KEYS: std::sync::OnceLock<std::sync::mpsc::Sender<String>> = std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for key in rx {
+                let _ = rf_win::single_instance::send_to(&app_name(), &Msg::Key(key).encode());
+            }
+        });
+        tx
+    });
+    let _ = keys.send(key.to_string());
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -320,6 +346,17 @@ mod tests {
         }
         assert_eq!(ToApp::decode(r"C:\Windows"), None);
         assert_eq!(ToApp::decode("\u{1}directlook:delete|"), None, "no path, nothing to delete");
+    }
+
+    #[test]
+    fn the_previews_keys_go_to_the_list_and_come_back_one_by_one() {
+        for m in [ToApp::Keys(vec![]), ToApp::Keys(vec!["k".into()]), ToApp::Keys(vec!["k".into(), "pagedown".into()])] {
+            assert_eq!(ToApp::decode(&m.encode()), Some(m.clone()));
+        }
+        let key = Msg::Key("pagedown".into());
+        assert_eq!(Msg::decode(&key.encode()), Some(key.clone()));
+        assert!(!key.grants_foreground(), "the keyboard stays in the list");
+        assert_eq!(Msg::decode("\u{1}dl:key|"), None, "no key, nothing to do");
     }
 
     #[test]

@@ -170,7 +170,11 @@ enum Resolve: Sendable {
 /// main queue until the answer, and the alert could be left ignoring clicks.
 @MainActor
 enum ConflictDialog {
+    /// The self-test's answer to every question.
+    static var answer: Resolve?
+
     static func ask(_ names: [String], from source: URL, to dest: URL, window: NSWindow?, localDrive: Bool, reply: @escaping @MainActor @Sendable (Resolve?) -> Void) {
+        if let answer { return reply(answer) }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = names.count == 1
@@ -399,9 +403,11 @@ final class Transfer: @unchecked Sendable {
             }
         }
 
-        // out of an archive: their links were made elsewhere, and are looked at again here (also after an error or Stop)
-        let extracted = steps.filter { ArchiveStore.isScratch($0.source) }.map(\.target.path)
-        defer { if !extracted.isEmpty { _ = recheckLinks(dest: dest.standardizedFileURL.path, items: extracted) } }
+        // out of an archive: their links were made elsewhere, and are looked at again here (also after an error or Stop).
+        // Only what this run put there: a link in an item that was there before, and stays, is not its to delete.
+        var brought: [String] = []
+        defer { if !brought.isEmpty { _ = recheckLinks(dest: dest.standardizedFileURL.path, items: brought) } }
+        func bring(_ step: Step) { if ArchiveStore.isScratch(step.source) { brought.append(step.target.path) } }
 
         // how much there is to do, for the progress
         let sameVolume = kind == .move && Self.defaultKind(steps.map(\.source), into: dest) == .move
@@ -410,34 +416,34 @@ final class Transfer: @unchecked Sendable {
         report(card)
 
         var made: [URL] = []
-        var replaced: [URL] = []
         for step in steps {
             waitWhilePaused()
             if cancelled { break }
-            if step.replace {
-                // what is replaced goes to the Trash, so the undo can bring it back; on a
-                // drive without one it is renamed, never deleted
-                var out: NSURL?
-                do {
-                    try fm.trashItem(at: step.target, resultingItemURL: &out)
-                } catch let e as CocoaError where e.code == .featureUnsupported {
-                    let aside = Self.asideName(for: step.target)
-                    try fm.moveItem(at: step.target, to: aside)
-                    out = aside as NSURL
-                }
-                if let t = out as URL? {
-                    undo.append(.moves([(from: t, to: step.target)]))
-                    replaced.append(t)
-                    recordTouched(t.deletingLastPathComponent())
-                }
-            }
             if sameVolume {
-                try fm.moveItem(at: step.source, to: step.target)
+                try takePlace(of: step) { try fm.moveItem(at: step.source, to: step.target) }
+                bring(step)
                 recordTouched(step.source.deletingLastPathComponent())
                 recordTouched(step.target.deletingLastPathComponent())
                 undo.append(.moves([(from: step.target, to: step.source)]))
                 done += 1
                 report(card)
+            } else if step.replace {
+                // The old item keeps its name until the new one is whole: Stop, a quit or a copy that fails leaves it where it
+                // is. The new one is written under a hidden name beside it meanwhile.
+                Self.arrive(step.target, true)
+                defer { Self.arrive(step.target, false) }
+                try Self.checkUnlocked(step.target)
+                let part = Self.temporaryName(beside: step.target)
+                // (nothing is there any more once it has its own name)
+                defer { Self.discard(part) }
+                try copy(step.source, to: part, card: card)
+                if cancelled { break }
+                if kind == .move, !Self.same(step.source, part, full: false) {
+                    throw FileOps.Failure(message: String(localized: "The copy of “\(step.source.lastPathComponent)” does not match the original."))
+                }
+                try takePlace(of: step) { try Self.rename(part, to: step.target) }
+                bring(step)
+                try arrived(step)
             } else {
                 // a name taken since the question: the copy must not go into that item, and Undo must not take it away
                 guard Self.identity(step.target.path) == nil else {
@@ -445,6 +451,7 @@ final class Transfer: @unchecked Sendable {
                 }
                 Self.arrive(step.target, true)
                 defer { Self.arrive(step.target, false) }
+                bring(step)
                 do {
                     try copy(step.source, to: step.target, card: card)
                     // (whatever "Check copies" says: the source goes only when every file of it is at the destination, its size the same)
@@ -466,21 +473,121 @@ final class Transfer: @unchecked Sendable {
                     if !holdsOthers(step.target.path), wrote(step.target.path) { try? fm.removeItem(at: step.target) }
                     break
                 }
-                recordTouched(step.target.deletingLastPathComponent())
-                if kind == .move {
-                    try fm.removeItem(at: step.source)
-                    recordTouched(step.source.deletingLastPathComponent())
-                    undo.append(.moves([(from: step.target, to: step.source)]))
-                } else {
-                    undo.append(.trash([step.target]))
-                }
+                try arrived(step)
             }
             made.append(step.target)
         }
         return made
     }
 
+    /// A copy is whole and has its name: a move removes the original.
+    private func arrived(_ step: Step) throws {
+        recordTouched(step.target.deletingLastPathComponent())
+        if kind == .move {
+            try FileManager.default.removeItem(at: step.source)
+            recordTouched(step.source.deletingLastPathComponent())
+            undo.append(.moves([(from: step.target, to: step.source)]))
+        } else {
+            undo.append(.trash([step.target]))
+        }
+    }
+
     // MARK: replacing
+
+    /// Runs `arrive`, which gives the new item its name; what a Replace takes away goes first. That goes to the Trash, so the
+    /// undo can bring it back; on a drive without one it is renamed, never deleted. If the new item does not come, it goes back.
+    private func takePlace(of step: Step, _ arrive: () throws -> Void) throws {
+        // (gone since the question: nothing to replace)
+        guard step.replace, Self.identity(step.target.path) != nil else { return try arrive() }
+        let fm = FileManager.default
+        var out: NSURL?
+        do {
+            try fm.trashItem(at: step.target, resultingItemURL: &out)
+        } catch let e as CocoaError where e.code == .featureUnsupported {
+            let aside = Self.asideName(for: step.target)
+            try fm.moveItem(at: step.target, to: aside)
+            out = aside as NSURL
+        }
+        func keep() {
+            guard let old = out as URL? else { return }
+            undo.append(.moves([(from: old, to: step.target)]))
+            recordTouched(old.deletingLastPathComponent())
+        }
+        do { try arrive() } catch {
+            // (moveItem overwrites nothing: with the name taken by now, Undo is what brings it back)
+            if let old = out as URL?, (try? fm.moveItem(at: old, to: step.target)) == nil { keep() }
+            throw error
+        }
+        keep()
+    }
+
+    /// The hidden name a copy that replaces something is written under, in the same folder, so that taking the real name is only
+    /// a rename.
+    private static func temporaryName(beside url: URL) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString.prefix(8).lowercased()).rustyfiles.part")
+    }
+
+    /// Gives a whole copy its name, never over anything. A copy is locked, or may not be renamed or deleted (the rule on the
+    /// folders of a home folder), when its original is: that is lifted for the rename and put back after it.
+    private static func rename(_ from: URL, to: URL) throws {
+        func go() -> Int32 {
+            if renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 { return 0 }
+            let code = errno
+            // (a disk or a share without that kind of rename)
+            guard code == ENOTSUP || code == EINVAL else { return code }
+            if identity(to.path) != nil { return EEXIST }
+            return Darwin.rename(from.path, to.path) == 0 ? 0 : errno
+        }
+        var code = go()
+        if code == EPERM || code == EACCES {
+            var st = stat()
+            let known = lstat(from.path, &st) == 0, rules = acl_get_link_np(from.path, ACL_TYPE_EXTENDED)
+            defer { if let rules { acl_free(UnsafeMutableRawPointer(rules)) } }
+            unlock(from.path)
+            code = go()
+            let now = code == 0 ? to.path : from.path
+            if let rules { acl_set_link_np(now, ACL_TYPE_EXTENDED, rules) }
+            if known { lchflags(now, st.st_flags) }
+        }
+        if code != 0 {
+            throw FileOps.Failure(message: String(localized: "“\(to.lastPathComponent)” could not be copied: \(String(cString: strerror(code)))"))
+        }
+    }
+
+    /// A locked item can't go to the Trash: said before the copy, not after all of it.
+    private static func checkUnlocked(_ url: URL) throws {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, st.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND) != 0 else { return }
+        throw FileOps.Failure(message: String(localized: "“\(url.lastPathComponent)” is locked, so it can’t be replaced."))
+    }
+
+    /// Takes the lock and the access rules off an item of our own making.
+    private static func unlock(_ path: String) {
+        // (the locks only: a file macOS keeps compressed reads as empty without its flag)
+        var st = stat()
+        if lstat(path, &st) == 0 { lchflags(path, st.st_flags & ~UInt32(UF_IMMUTABLE | UF_APPEND)) }
+        if let none = acl_init(0) {
+            acl_set_link_np(path, ACL_TYPE_EXTENDED, none)
+            acl_free(UnsafeMutableRawPointer(none))
+        }
+    }
+
+    /// Deletes a copy under its temporary name, with all that is in it: only this copy ever knew the name.
+    private static func discard(_ url: URL) {
+        let fm = FileManager.default
+        guard identity(url.path) != nil, (try? fm.removeItem(at: url)) == nil else { return }
+        // locked items and read-only folders, copied as they were
+        func open(_ path: String) {
+            var st = stat()
+            guard lstat(path, &st) == 0 else { return }
+            unlock(path)
+            guard st.st_mode & S_IFMT == S_IFDIR else { return }
+            chmod(path, 0o700)
+            for name in (try? fm.contentsOfDirectory(atPath: path)) ?? [] { open(path + "/" + name) }
+        }
+        open(url.path)
+        do { try fm.removeItem(at: url) } catch { Log.write("left behind: \(url.path): \(error.localizedDescription)") }
+    }
 
     /// "name (old 2026-12-23).ext" beside the item, numbered if that is taken too.
     private static func asideName(for url: URL) -> URL {

@@ -359,7 +359,8 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let window_changed = window_theme_changed(&old, &s);
     let directlook_reload = window_changed
         || s.run_in_background != old.run_in_background
-        || s.hide_tray_icon != old.hide_tray_icon;
+        || s.hide_tray_icon != old.hide_tray_icon
+        || s.middle_drag_scroll != old.middle_drag_scroll;
     // the dialog DLL reads its per-app list from a file of its own (issue 371; the built-in switch-offs of issue 3325 ride along)
     if s.dialog_windows_apps != old.dialog_windows_apps || s.dialog_windows_off != old.dialog_windows_off {
         crate::picker::mirror_windows_apps(s.dialog_windows_apps.clone(), s.dialog_windows_off.clone());

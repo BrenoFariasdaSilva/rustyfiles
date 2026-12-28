@@ -193,6 +193,8 @@ static APPS: Mutex<Option<(Instant, Arc<Vec<rf_win::apps::App>>)>> = Mutex::new(
 static LISTING: Mutex<()> = Mutex::new(());
 /// Flipped when a Start Menu `Programs` folder changes so the next Start/HyperSearch read gets the new app (issue 2662).
 static APPS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Ensures at most one fallback-triggered background refresh runs at a time while `APPS_DIRTY` is set.
+static DIRTY_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static APPS_WATCHES: std::sync::OnceLock<Vec<rf_win::watch::DirWatch>> = std::sync::OnceLock::new();
 
 fn start_menu_program_dirs() -> Vec<PathBuf> {
@@ -384,8 +386,41 @@ pub(crate) fn apps_if_read() -> Option<Arc<Vec<rf_win::apps::App>>> {
     APPS.lock().ok()?.as_ref().map(|(_, l)| l.clone())
 }
 
-/// "All apps": cached; a stale list, or the one of the last run, is served while a fresh one is read. Blocks while the very first
-/// list on this PC is read (a second or more): not on the UI thread.
+fn spawn_dirty_refresh_with(flag: &'static std::sync::atomic::AtomicBool, run: impl FnOnce() + Send + 'static) -> bool {
+    if flag.compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_err() {
+        return false;
+    }
+    struct Reset(&'static std::sync::atomic::AtomicBool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let spawned = std::thread::Builder::new()
+        .name("quick-search-dirty-refresh".into())
+        .spawn(move || {
+            let _reset = Reset(flag);
+            run();
+        });
+    if spawned.is_err() {
+        flag.store(false, std::sync::atomic::Ordering::Release);
+        return false;
+    }
+    true
+}
+
+fn spawn_dirty_refresh(fallback: Arc<Vec<rf_win::apps::App>>) {
+    spawn_dirty_refresh_with(&DIRTY_REFRESHING, move || {
+        if let Some(now) = refresh_apps_now()
+            && *now != *fallback
+        {
+            tell_apps_changed();
+        }
+    });
+}
+
+/// "All apps": cached; a stale, dirty, or previous-run list is served immediately while a fresh one is read off-thread.
+/// Blocks only while the very first list on this PC is read (when no cache exists yet): not on the UI thread.
 pub(crate) fn apps() -> Arc<Vec<rf_win::apps::App>> {
     ensure_apps_watches();
     let dirty = APPS_DIRTY.load(std::sync::atomic::Ordering::Acquire);
@@ -402,7 +437,12 @@ pub(crate) fn apps() -> Arc<Vec<rf_win::apps::App>> {
             }
             list
         }
-        Some((_, fallback)) => refresh_apps_now().unwrap_or(fallback),
+        Some((_, fallback)) => {
+            // Serve the cached list immediately while refreshing in the background so a slow or hung
+            // shell thread never stalls Start search when a Start menu folder changed (#4860).
+            spawn_dirty_refresh(fallback.clone());
+            fallback
+        }
         None => apps_from_last_run().or_else(refresh_apps_now).unwrap_or_else(|| Arc::new(Vec::new())),
     }
 }
@@ -2564,6 +2604,7 @@ impl Render for QuickSearch {
         };
         v_flex()
             .size_full()
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .when(!bar, |d| d.bg(fill))
             // the transparent margin around the card is not the search: a click there closes it, as a click beside it does
             .when(bar, |d| {
@@ -3392,5 +3433,33 @@ mod installed_tests {
         assert!(!super::blocked_by_fullscreen(false, false));
         assert!(!super::blocked_by_fullscreen(true, true));
         assert!(!super::blocked_by_fullscreen(true, false));
+    }
+
+    #[test]
+    fn dirty_refresh_runs_one_background_job_at_a_time_and_resets_after_panic() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        assert!(super::spawn_dirty_refresh_with(&FLAG, move || {
+            let _ = started_tx.send(());
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        }));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A second ask while the first is running is coalesced.
+        assert!(!super::spawn_dirty_refresh_with(&FLAG, || {}));
+        let _ = release.send(());
+        // Wait for the guard to release the flag, then verify a panicking job also releases it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while FLAG.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(super::spawn_dirty_refresh_with(&FLAG, || panic!("simulated refresh panic")));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while FLAG.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!FLAG.load(std::sync::atomic::Ordering::Acquire), "flag resets even when the refresh panics");
     }
 }

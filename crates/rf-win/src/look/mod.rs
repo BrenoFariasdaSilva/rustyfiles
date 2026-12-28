@@ -7,4 +7,5 @@ pub mod hook;
 pub mod win;
 pub mod decode;
 pub(crate) mod avif_rgb;
+mod exr_strips;
 pub mod pdf;

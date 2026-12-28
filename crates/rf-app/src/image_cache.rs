@@ -1471,9 +1471,11 @@ fn shell_own_picture(e: &Entry) -> bool {
 /// The path Windows is asked about for the icon of `e` in `dir`; `own`: the picture is kept for this item alone. A stand-in for
 /// an SFTP item (`remote`), for a split archive's part (the archive's icon), and for the picture every plain folder shares: read
 /// from a real folder, that one took whatever icon the first folder asked about had, so Downloads' arrow showed on unrelated
-/// folders (issue 5893).
+/// folders (issue 5893). So for an online-only file of a type that is pictured by its content, which falls back to its type's icon: the
+/// program behind the type may answer for the first such file with that file's own picture, and every other one then showed it
+/// (issue 7024: SOLIDWORKS parts in a Synology Drive folder).
 fn picture_path(dir: &Path, e: &Entry, remote: bool, own: bool) -> PathBuf {
-    if remote || crate::icons::part_of_archive(e).is_some() || (e.is_dir() && !own) {
+    if remote || crate::icons::part_of_archive(e).is_some() || (!own && (e.is_dir() || crate::icons::has_cached_thumbnail(e))) {
         rf_win::thumbs::stand_in(e.is_dir(), crate::icons::icon_ext(e))
     } else {
         dir.join(&*e.name)
@@ -1708,6 +1710,10 @@ mod tests {
         assert_eq!(picture_path(home, &folder, false, true), home.join("Downloads"), "a picture of its own");
         let file = Entry::new("a.txt", EntryKind::File, 0, 0, 0, 0);
         assert_eq!(picture_path(home, &file, false, false), home.join("a.txt"));
+        // issue 7024: the icon every online-only drawing shares is not read from one of them (0x1000: OFFLINE)
+        let online = Entry::new("part.pdf", EntryKind::File, 1, 0, 0, 0x1000);
+        assert_eq!(picture_path(home, &online, false, false) == home.join("part.pdf"), !cfg!(windows));
+        assert_eq!(picture_path(home, &online, false, true), home.join("part.pdf"), "its own picture is");
     }
 
     /// Native mode keeps per-folder keys for any READONLY/SYSTEM folder so `Music`, `Videos` and custom folders

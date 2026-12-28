@@ -2115,7 +2115,8 @@ pub struct Settings {
     /// click keeps doing what it did, as in Explorer, until someone turns this on.
     pub ctrl_double_new_tab: bool,
     /// In dual pane, Ctrl+double-click on a folder opens it in the other pane, and this one stays where it is. With one pane
-    /// `ctrl_double_new_tab` decides, as before. Off by default.
+    /// `ctrl_double_new_tab` decides, as before. In the sidebar and its folder tree one Ctrl+click does it, which opens a new tab
+    /// otherwise. Off by default.
     pub ctrl_double_other_pane: bool,
     pub double_click_up: bool,
     /// Middle-clicking empty space (or a Details row outside its name when `details_name_only` is on) goes up to the parent folder (#4349). Off by default.

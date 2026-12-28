@@ -1939,6 +1939,8 @@ pub mod fileops {
         pub on_progress: Box<dyn Fn(u32, u32, Option<String>) + Send + Sync>,
         pub cancel: Arc<AtomicBool>,
         pub results: Mutex<Vec<(PathBuf, PathBuf)>>,
+        /// What a move has only copied (the Windows engine tells it; empty here).
+        pub copies: Mutex<std::collections::HashSet<PathBuf>>,
         pub paused: Arc<AtomicBool>,
         pub limit: AtomicU64,
         pub verify: AtomicU8,
@@ -1979,6 +1981,7 @@ pub mod fileops {
                 on_progress,
                 cancel,
                 results: Mutex::new(Vec::new()),
+                copies: Default::default(),
                 paused: Arc::new(AtomicBool::new(false)),
                 limit: AtomicU64::new(0),
                 verify: AtomicU8::new(0),

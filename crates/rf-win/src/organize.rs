@@ -210,8 +210,18 @@ pub struct BinSettings {
     pub drive_bytes: u64,
 }
 
-/// Would the bin take a file of this size? When the drive has no custom maximum the shell's
-/// default is about a tenth of the drive; a bigger file is not recycled either, to be safe.
+/// The size Windows gives the bin of a drive nobody has set a size for: a tenth of the first 40 GB and a twentieth of the rest
+/// (https://devblogs.microsoft.com/oldnewthing/20140701-00/?p=603; the sizes Windows had written for eleven drives of 0.4 to 4 TB
+/// were this to the megabyte). Rounded down: too small a guess only asks once more, too large a one takes a file Windows would
+/// have asked about.
+fn default_bin_bytes(drive_bytes: u64) -> u64 {
+    const MB: u64 = 1024 * 1024;
+    const FIRST: u64 = 40 * 1024;
+    let mb = drive_bytes / MB;
+    (mb.min(FIRST) / 10 + mb.saturating_sub(FIRST) / 20) * MB
+}
+
+/// Would the bin take a file of this size? A drive without a size of its own has Windows' default ([`default_bin_bytes`]).
 pub fn bin_accepts(s: BinSettings, size: u64) -> bool {
     if s.disabled {
         return false;
@@ -219,7 +229,7 @@ pub fn bin_accepts(s: BinSettings, size: u64) -> bool {
     match (s.max_bytes, s.drive_bytes) {
         (Some(max), _) => size <= max,
         (None, 0) => true,
-        (None, drive) => size <= drive / 10,
+        (None, drive) => size <= default_bin_bytes(drive),
     }
 }
 
@@ -324,6 +334,8 @@ pub(crate) fn copy_then_remove(from: &Path, to: &Path) -> std::io::Result<()> {
         remove_own_file(&tmp);
         return Err(e);
     }
+    // (a date that cannot be set holds nothing up)
+    let _ = crate::fastcopy::keep_created_date(from, to);
     if let Err(e) = remove_source(from) {
         remove_own_file(to);
         return Err(e);
@@ -1303,9 +1315,22 @@ mod tests {
         assert!(bin_accepts(on, 100 << 20));
         assert!(!bin_accepts(on, (100 << 20) + 1), "bigger than the bin");
         assert!(!bin_accepts(BinSettings { disabled: true, ..on }, 1), "the bin is off for this drive");
-        // no custom size: a tenth of the drive is the most that is trusted
-        let dflt = BinSettings { disabled: false, max_bytes: None, drive_bytes: 1000 };
-        assert!(bin_accepts(dflt, 100) && !bin_accepts(dflt, 101));
+        // no size of its own: Windows' default, a tenth of the first 40 GB and a twentieth of the rest. (drive in bytes, bin in MB;
+        // the last four are drives and the size Windows wrote for them. A tenth of the whole drive was up to twice that)
+        let of_default_size: [(u64, u64); 7] = [
+            (1000 << 20, 100),
+            (40 << 30, 4096),
+            (100 << 30, 4096 + 3072),
+            (433_791_692_800, 22_732),
+            (858_993_455_104, 43_007),
+            (1_999_562_076_160, 97_394),
+            (4_194_303_995_904, 202_047),
+        ];
+        for (drive_bytes, mb) in of_default_size {
+            let dflt = BinSettings { disabled: false, max_bytes: None, drive_bytes };
+            assert!(bin_accepts(dflt, mb << 20), "{drive_bytes}");
+            assert!(!bin_accepts(dflt, (mb << 20) + 1), "{drive_bytes}");
+        }
         assert!(bin_accepts(BinSettings::default(), u64::MAX), "nothing is known: the drive check decides alone");
         // a file the recycler says no to is skipped with its own reason and not handed to the shell
         struct Refuses;
@@ -1348,11 +1373,13 @@ mod tests {
     fn a_move_to_another_drive_never_leaves_a_half_or_a_second_copy() {
         // (the copy path is the same whatever the drives: it is called directly here, on one drive)
         let d = Dir::new("xcopy");
-        let a = d.write("a.txt", "icerik");
+        let a = d.old("a.txt", "icerik");
+        let created = std::fs::metadata(&a).unwrap().created().unwrap();
         let target = d.p(r"hedef\a.txt");
         std::fs::create_dir_all(d.p("hedef")).unwrap();
         copy_then_remove(&a, &target).unwrap();
         assert!(!a.exists());
+        assert_eq!(std::fs::metadata(&target).unwrap().created().unwrap(), created, "the created date is the original's");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "icerik");
         assert_eq!(names(&d.p("hedef")), ["a.txt"], "no temporary file is left");
         // a name that is taken: nothing is overwritten, nothing is left over

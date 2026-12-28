@@ -64,6 +64,28 @@ pub(crate) fn delete(path: std::path::PathBuf, permanently: bool) {
     });
 }
 
+/// Tells rustyfiles which keys the preview on the screen knows (`ToApp::Keys`), when they are others than it was told last. Through one
+/// thread, so that the last word is the one that stays.
+pub(crate) fn tell_keys(keys: Vec<&'static str>) {
+    static TOLD: std::sync::Mutex<Option<Vec<&'static str>>> = std::sync::Mutex::new(None);
+    static SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<ToApp>> = std::sync::OnceLock::new();
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if told.as_ref() == Some(&keys) {
+        return;
+    }
+    let sender = SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ToApp>();
+        std::thread::spawn(move || {
+            for m in rx {
+                let _ = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &m.encode());
+            }
+        });
+        tx
+    });
+    let _ = sender.send(ToApp::Keys(keys.iter().map(|k| k.to_string()).collect()));
+    *told = Some(keys);
+}
+
 /// Ayarlar sayfasını rustyfiles'ta açar (çalışmıyorsa başlatır).
 fn open_settings() {
     std::thread::spawn(|| {
@@ -170,6 +192,7 @@ fn handle(msg: Msg, cx: &mut App) {
         Msg::Close => LookManager::close(cx),
         Msg::AfterDelete(Some(p)) if super::system::allowed(&p, cx) => LookManager::show_after_delete(p, cx),
         Msg::AfterDelete(_) => LookManager::close(cx),
+        Msg::Key(key) => LookManager::key(&key, cx),
         Msg::Reload => {
             cx.set_global(LookSettings::load());
             look_for_f3d(cx);
