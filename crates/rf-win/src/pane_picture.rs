@@ -19,7 +19,7 @@ use std::path::Path;
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::{
     IWICBitmapFrameDecode, IWICColorContext, WICColorContextProfile,
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
     WICBitmapTransformOptions, WICBitmapTransformRotate0, WICBitmapTransformRotate180, WICBitmapTransformRotate270,
     WICBitmapTransformRotate90, WICDecodeMetadataCacheOnDemand,
@@ -50,6 +50,17 @@ fn upright(orientation: u16) -> WICBitmapTransformOptions {
         7 => WICBitmapTransformOptions(WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0),
         8 => WICBitmapTransformRotate270,
         _ => WICBitmapTransformRotate0,
+    }
+}
+
+// `src` turned upright. It is made in memory first, as in `rotate.rs` (issue 1420): the rotator asks its source for columns, and each
+// time the file was decoded and scaled from the top again (6 megapixels on their side: 10 seconds as a JPEG, 47 as a TIFF).
+fn turned(factory: &IWICImagingFactory, src: &IWICBitmapSource, orientation: u16) -> windows::core::Result<IWICBitmapSource> {
+    unsafe {
+        let whole = factory.CreateBitmapFromSource(src, WICBitmapCacheOnLoad)?;
+        let rotator = factory.CreateBitmapFlipRotator()?;
+        rotator.Initialize(&whole, upright(orientation))?;
+        rotator.cast()
     }
 }
 
@@ -250,6 +261,53 @@ fn srgb_source(factory: &IWICImagingFactory, profile: &IWICColorContext, src: &I
     }
 }
 
+// Floating point pixels in the colors of their profile, at `width` x `height`; what is under 0 or over 1 is cut off. The colour
+// transform takes no floats, so they go to it as 16-bit numbers, a band of rows at a time. `None` for 16-bit floats: the codec has
+// made sRGB of them. (Scaled first: the size in a damaged file's header may be anything, and nothing here is set aside by it.)
+fn float_to_srgb(factory: &IWICImagingFactory, profile: &IWICColorContext, src: &IWICBitmapSource, width: u32, height: u32) -> Option<Bgra> {
+    use windows::Win32::Graphics::Imaging::{
+        GUID_WICPixelFormat128bppPRGBAFloat, GUID_WICPixelFormat128bppRGBAFloat, GUID_WICPixelFormat64bppRGBA, GUID_WICPixelFormat96bppRGBFloat, WICRect,
+    };
+    const ROWS: u32 = 256;
+    unsafe {
+        let format = src.GetPixelFormat().ok()?;
+        if ![GUID_WICPixelFormat96bppRGBFloat, GUID_WICPixelFormat128bppRGBAFloat, GUID_WICPixelFormat128bppPRGBAFloat].contains(&format) {
+            return None;
+        }
+        let convert = |src: &IWICBitmapSource, format| -> Option<IWICBitmapSource> {
+            let conv = factory.CreateFormatConverter().ok()?;
+            conv.Initialize(src, format, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            conv.cast().ok()
+        };
+        let (mut w, mut h) = (0, 0);
+        src.GetSize(&mut w, &mut h).ok()?;
+        let mut src = src.clone();
+        if (w, h) != (width, height) {
+            // (multiplied by its alpha, so that a see-through pixel's color does not bleed into the ones beside it)
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler.Initialize(&convert(&src, &GUID_WICPixelFormat128bppPRGBAFloat)?, width, height, WICBitmapInterpolationModeFant).ok()?;
+            src = scaler.cast().ok()?;
+        }
+        let conv = convert(&src, &GUID_WICPixelFormat128bppRGBAFloat)?;
+        let mut data = Vec::new();
+        for top in (0..height).step_by(ROWS as usize) {
+            let rows = ROWS.min(height - top);
+            let mut floats = vec![0; width as usize * rows as usize * 16];
+            let band = WICRect { X: 0, Y: top as i32, Width: width as i32, Height: rows as i32 };
+            conv.CopyPixels(&band, width * 16, &mut floats).ok()?;
+            let mut shorts = vec![0; floats.len() / 2];
+            for (short, float) in shorts.as_chunks_mut::<2>().0.iter_mut().zip(floats.as_chunks::<4>().0) {
+                *short = ((f32::from_le_bytes(*float).clamp(0., 1.) * 65535. + 0.5) as u16).to_le_bytes();
+            }
+            let band = factory.CreateBitmapFromMemory(width, rows, &GUID_WICPixelFormat64bppRGBA, width * 8, &shorts).ok()?;
+            let band = transform_to_srgb(factory, profile, &band.cast().ok()?, width, rows)?.data;
+            data.try_reserve(band.len()).ok()?;
+            data.extend(band);
+        }
+        Some(Bgra { width, height, data })
+    }
+}
+
 // Filtering encoded RGB darkens small highlights. Let the codec do the coarse
 // reduction, then form a 2K preview in premultiplied linear scRGB. WIC pulls
 // scanlines through this chain, without a full-size float bitmap.
@@ -305,6 +363,11 @@ fn copy_bgra(src: &IWICBitmapSource, width: u32, height: u32) -> Option<Bgra> {
 /// The picture at `size` pixels on its long side (turned upright by its EXIF orientation), straight-alpha BGRA.
 /// Blocking, COM: for a worker thread, never the UI thread.
 pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
+    decode_sized(path, size).map(|(picture, _)| picture)
+}
+
+/// [`decode`], and the whole picture's own size as it is shown.
+pub(crate) fn decode_sized(path: &Path, size: u32) -> anyhow::Result<(Bgra, (u32, u32))> {
     ensure_com();
     let name = wide(path);
     unsafe {
@@ -330,14 +393,26 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
         let (sw, sh) = fitted(dw, dh, size);
         let (tw, th) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
         let mut src: IWICBitmapSource = frame.cast()?;
-        let profile = document_profile(&factory, &frame, path);
+        let mut profile = document_profile(&factory, &frame, path);
+        // A TIFF of floating point numbers (SampleFormat 3): Windows takes them for linear light and gives them in sRGB, whatever the
+        // profile says, or with the profile put on top of that.
+        let float = frame.GetMetadataQueryReader().ok().is_some_and(|r| {
+            let mut v = PROPVARIANT::default();
+            r.GetMetadataByName(w!("/ifd/{ushort=339}"), &mut v).is_ok() && v.to_string().starts_with('3')
+        });
+        if float && let Some(profile) = profile.take()
+            && let Some(picture) = float_to_srgb(&factory, &profile, &src, tw, th)
+        {
+            (fw, fh) = (tw, th);
+            src = factory.CreateBitmapFromMemory(fw, fh, &GUID_WICPixelFormat32bppBGRA, fw * 4, &picture.data)?.cast()?;
+        }
         let srgb = profile.as_ref().is_some_and(already_srgb);
         let profile = profile.filter(|_| !srgb);
         if fw.max(fh) > 2048 && size <= 2048
             && let Some(profile) = &profile
             && let Some(picture) = photo_preview(&factory, profile, &src, (fw, fh), (tw, th), orientation)
         {
-            return Ok(picture);
+            return Ok((picture, (dw, dh)));
         }
         if (tw, th) != (fw, fh) {
             // A JPEG decoder can subsample before WIC filters the image. For ordinary
@@ -364,20 +439,18 @@ pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
             };
         }
         if orientation != 1 {
-            let rotator = factory.CreateBitmapFlipRotator()?;
-            rotator.Initialize(&src, upright(orientation))?;
-            src = rotator.cast()?;
+            src = turned(&factory, &src, orientation)?;
         }
         // A bad or unsupported profile can fail as late as CopyPixels. Keep the ordinary preview.
         if let Some(picture) = profile.and_then(|p| transform_to_srgb(&factory, &p, &src, sw, sh)) {
-            return Ok(picture);
+            return Ok((picture, (dw, dh)));
         }
         let conv = factory.CreateFormatConverter()?;
         conv.Initialize(&src, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let stride = sw * 4;
         let mut data = vec![0u8; stride as usize * sh as usize];
         conv.CopyPixels(std::ptr::null(), stride, &mut data)?;
-        Ok(Bgra { width: sw, height: sh, data })
+        Ok((Bgra { width: sw, height: sh, data }, (dw, dh)))
     }
 }
 
@@ -443,6 +516,66 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picture of 300 x 200 whose pixels say where they are, counting the rows it is asked for.
+    #[windows::core::implement(IWICBitmapSource)]
+    struct Counted(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+    impl windows::Win32::Graphics::Imaging::IWICBitmapSource_Impl for Counted_Impl {
+        fn GetSize(&self, width: *mut u32, height: *mut u32) -> windows::core::Result<()> {
+            unsafe { (*width, *height) = (300, 200) };
+            Ok(())
+        }
+        fn GetPixelFormat(&self) -> windows::core::Result<windows::core::GUID> {
+            Ok(GUID_WICPixelFormat32bppBGRA)
+        }
+        fn GetResolution(&self, x: *mut f64, y: *mut f64) -> windows::core::Result<()> {
+            unsafe { (*x, *y) = (96., 96.) };
+            Ok(())
+        }
+        fn CopyPalette(&self, _: windows::core::Ref<windows::Win32::Graphics::Imaging::IWICPalette>) -> windows::core::Result<()> {
+            Err(windows::Win32::Foundation::E_NOTIMPL.into())
+        }
+        fn CopyPixels(&self, part: *const windows::Win32::Graphics::Imaging::WICRect, stride: u32, size: u32, to: *mut u8) -> windows::core::Result<()> {
+            let (x, y, w, h) = unsafe { part.as_ref() }.map_or((0, 0, 300, 200), |r| (r.X as usize, r.Y as usize, r.Width as usize, r.Height as usize));
+            assert!(h == 0 || (h - 1) * stride as usize + w * 4 <= size as usize);
+            self.0.fetch_add(h as u32, std::sync::atomic::Ordering::Relaxed);
+            for row in 0..h {
+                let to = unsafe { std::slice::from_raw_parts_mut(to.add(row * stride as usize), w * 4) };
+                for (column, pixel) in to.chunks_exact_mut(4).enumerate() {
+                    pixel.copy_from_slice(&[((x + column) % 256) as u8, ((x + column) / 256) as u8, (y + row) as u8, 255]);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// However a picture is turned, its file is read through once: asked by the rotator itself, a source gave every row again for each
+    /// few columns, and a photo taken sideways took seconds.
+    #[test]
+    fn a_turned_picture_reads_its_source_once() {
+        ensure_com();
+        // row by row, as the converter after the rotator asks (asked for everything at once, the rotator reads its source once by itself)
+        let whole = |src: &IWICBitmapSource, w: u32, h: u32| {
+            let mut data = vec![0; (w * h * 4) as usize];
+            for (y, row) in data.chunks_exact_mut(w as usize * 4).enumerate() {
+                let part = windows::Win32::Graphics::Imaging::WICRect { X: 0, Y: y as i32, Width: w as i32, Height: 1 };
+                unsafe { src.CopyPixels(&part, w * 4, row) }.unwrap();
+            }
+            image::RgbaImage::from_raw(w, h, data).unwrap()
+        };
+        for o in 2..=8u16 {
+            let rows = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let src: IWICBitmapSource = Counted(rows.clone()).into();
+            let mut expected = image::DynamicImage::ImageRgba8(whole(&src, 300, 200));
+            expected.apply_orientation(image::metadata::Orientation::from_exif(o as u8).unwrap());
+            rows.store(0, std::sync::atomic::Ordering::Relaxed);
+            let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.unwrap();
+            let got = whole(&turned(&factory, &src, o).unwrap(), expected.width(), expected.height());
+            assert!(got == expected.into_rgba8(), "orientation {o}");
+            assert_eq!(rows.load(std::sync::atomic::Ordering::Relaxed), 200, "orientation {o}: rows read");
+        }
     }
 
     #[test]

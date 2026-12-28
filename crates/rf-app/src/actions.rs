@@ -142,6 +142,9 @@ gpui::actions!(
         CloseActivePane,
         /// The folder of the pane in use in the other pane too (issue 2881).
         ShowInOtherPane,
+        /// The selected folder (or browsable archive) in the other pane; a tab with one pane is split for it. It has no key until
+        /// one is given to it in Settings › Shortcuts.
+        OpenSelectedInOtherPane,
         OpenInNewWindow,
         /// The selected folder (or browsable archive) in a new tab, as the context menu's row does (issue 5113).
         OpenSelectedInNewTab,
@@ -174,6 +177,16 @@ pub const TREE_CTX: &str = "FolderTree";
 pub const DIALOG_CTX: &str = "Dialog";
 /// The Open / Save window's name box: Tab and Shift+Tab there (for the same reason).
 pub const PICK_NAME_CTX: &str = "PickName";
+/// A slider with the keyboard. Settings stands in the file list's place and so in its context, whose shortcuts have the arrows, Home, End
+/// and Page Up / Down: a shortcut runs before any key listener is asked, so the slider's own never saw them and no key moved it.
+pub const SLIDER_CTX: &str = "Slider";
+
+/// The keys a slider takes (`settings_view::slider_key_in`), kept from the shortcuts around it.
+fn slider_bindings() -> impl Iterator<Item = KeyBinding> {
+    ["left", "right", "up", "down", "home", "end", "pageup", "pagedown", "shift-left", "shift-right", "shift-up", "shift-down"]
+        .into_iter()
+        .map(|keys| KeyBinding::new(keys, NoAction, Some(SLIDER_CTX)))
+}
 
 /// Where our own bindings (the built-in ones and the user's) lie in the app's list of bindings: [`rebind`] takes exactly these
 /// out before it binds anew, leaving rf-ui and the desktop's bindings in place.
@@ -401,6 +414,12 @@ fn nav_bindings() -> [KeyBinding; 4] {
 fn bind(cx: &mut App) {
     let f = Some(FOLDER_CTX);
     bind_defaults(cx, [KeyBinding::new("tab", LeaveTree, Some(TREE_CTX))]);
+    // Paste in the folder tree too: a click there takes the keyboard and opens the folder, and the file
+    // list binding below never reaches the tree, so the paste keys did nothing until F6 (issue 7149).
+    bind_defaults(cx, [
+        KeyBinding::new("ctrl-v", PasteItems, Some(TREE_CTX)),
+        KeyBinding::new("shift-insert", PasteItems, Some(TREE_CTX)),
+    ]);
     // Tab and Shift+Tab walk the window's panes: the address bar, the folder tree, the file list (issue 38: "TAB does not work
     // anywhere"), and in the Open / Save dialog the name box after the list, as in Windows' own dialog. In the list's own
     // context, nearer than the root's Tab; the tree's Shift+Tab goes up to the window's handler.
@@ -412,6 +431,7 @@ fn bind(cx: &mut App) {
         KeyBinding::new("shift-tab", FocusPrevPane, Some(PICK_NAME_CTX)),
     ]);
     bind_defaults(cx, [KeyBinding::new("tab", DialogNext, Some(DIALOG_CTX)), KeyBinding::new("shift-tab", DialogPrev, Some(DIALOG_CTX))]);
+    bind_defaults(cx, slider_bindings());
     bind_defaults(cx, nav_bindings());
     bind_defaults(cx, [
         KeyBinding::new("alt-up", GoUp, None),
@@ -656,6 +676,22 @@ mod tests {
         let names: Vec<_> = kept.iter().map(|b| b.action().name()).collect();
         assert_eq!(names, ["rf_field::NextField", "rustyfiles::ZoomIn"]);
         assert!(super::Bound(1..5).remaining(&map).is_none());
+    }
+
+    /// The list's shortcuts are all around a slider in Settings; its keys must reach it, and only its keys.
+    #[test]
+    fn a_slider_keeps_its_keys_from_the_lists_shortcuts() {
+        use super::{SLIDER_CTX, SelectAll, SelectRight, slider_bindings};
+        let list = [KeyBinding::new("right", SelectRight, Some(FOLDER_CTX)), KeyBinding::new("ctrl-a", SelectAll, Some(FOLDER_CTX))];
+        // (whichever of the two is bound first)
+        for map in [Keymap::new(list.iter().cloned().chain(slider_bindings()).collect()), Keymap::new(slider_bindings().chain(list.iter().cloned()).collect())] {
+            let runs = |keys: &str, contexts: &[&str]| {
+                let contexts: Vec<_> = contexts.iter().map(|c| gpui::KeyContext::parse(c).unwrap()).collect();
+                !map.bindings_for_input(&[key(keys)], &contexts).0.is_empty()
+            };
+            assert!(runs("right", &[FOLDER_CTX]) && !runs("right", &[FOLDER_CTX, SLIDER_CTX]));
+            assert!(runs("ctrl-a", &[FOLDER_CTX, SLIDER_CTX]));
+        }
     }
 
     #[test]

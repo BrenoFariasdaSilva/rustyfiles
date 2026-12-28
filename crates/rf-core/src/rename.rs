@@ -104,6 +104,24 @@ pub fn split_ext(name: &str, is_dir: bool) -> (&str, &str) {
     }
 }
 
+/// The first of "name (2).ext", "name (3).ext" ... that `taken` does not know, for a rename to a name that another item has. A
+/// folder's number comes at its end, and a long name is shortened so that the number fits. `None` when they are all taken.
+pub fn free_name(name: &str, is_dir: bool, taken: impl Fn(&str) -> bool) -> Option<String> {
+    let (stem, ext) = split_ext(name, is_dir);
+    (2..10_000u32).find_map(|n| {
+        let tail = format!(" ({n}){ext}");
+        let mut room = 255usize.saturating_sub(tail.encode_utf16().count());
+        let fits = |c: &char| {
+            let left = room.checked_sub(c.len_utf16());
+            room = left.unwrap_or(0);
+            left.is_some()
+        };
+        let short: String = stem.chars().take_while(fits).collect();
+        let candidate = format!("{}{tail}", short.trim_end());
+        (!taken(&candidate)).then_some(candidate)
+    })
+}
+
 /// Extensions Windows Explorer marks `NeverShowExt` (shortcuts).
 pub const SHORTCUT_EXTENSIONS: [&str; 4] = ["lnk", "url", "pif", "appref-ms"];
 
@@ -896,6 +914,20 @@ mod tests {
         let want: HashSet<String> = ["b", "c", "y", "same"].iter().map(|s| s.to_string()).collect();
         assert_eq!(fs, want);
         assert_eq!(plan(&[("a.txt".into(), "A.txt".into())], |i| format!("~t{i}")), vec![st("a.txt", "A.txt")]);
+    }
+
+    #[test]
+    fn a_taken_name_gets_the_first_free_number() {
+        let taken = |names: &'static [&'static str]| move |n: &str| names.contains(&n);
+        assert_eq!(free_name("a.txt", false, taken(&["a.txt"])).as_deref(), Some("a (2).txt"));
+        assert_eq!(free_name("a.txt", false, taken(&["a.txt", "a (2).txt", "a (3).txt"])).as_deref(), Some("a (4).txt"));
+        assert_eq!(free_name("v1.2", true, taken(&["v1.2"])).as_deref(), Some("v1.2 (2)"), "a folder's dot is not an extension");
+        assert_eq!(free_name(".gitignore", false, taken(&[])).as_deref(), Some(".gitignore (2)"));
+        assert_eq!(free_name("a.txt", false, |_| true), None);
+        for long in [format!("{}.txt", "a".repeat(251)), format!("{}.txt", "😀".repeat(125))] {
+            let free = free_name(&long, false, |_| false).unwrap();
+            assert!(free.ends_with(" (2).txt") && validate(&free).is_ok(), "{free}");
+        }
     }
 
     #[test]

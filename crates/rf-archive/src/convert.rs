@@ -58,14 +58,15 @@ pub(crate) fn convert(
     let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (stem, _) = split_name(&name);
     let stem = if stem.is_empty() { "Arşiv" } else { stem };
-    let dest = unique_path(&dir.join(format!("{stem}.{}", format.extension())), true);
+    let requested = dir.join(format!("{stem}.{}", format.extension()));
+    let dest = unique_path(&requested, true);
     let part_path = crate::part_path(&dest);
     // listed first, so names are checked before anything is written; a 7z needs the list too (a tar is read twice for it)
     let (list, total, base) = match &src {
         Source::Own(a) => {
             let names = names::Names::of(a);
             let list = a.entries().iter().map(|e| own_member(&names, e)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
-            let total = list.iter().map(|m| m.size).sum();
+            let total = list.iter().map(|m| m.size).fold(0u64, u64::saturating_add);
             (list, total, 0)
         }
         Source::Tar(kind) if format == Format::SevenZ => {
@@ -117,10 +118,10 @@ pub(crate) fn convert(
     });
     drop(part);
     let res = res.and_then(|()| {
-        fs::rename(&part_path, &dest).with_context(|| crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &dest.display().to_string()))
+        crate::rename_free(&part_path, &requested, true).with_context(|| crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &dest.display().to_string()))
     });
     match res {
-        Ok(()) => {
+        Ok(dest) => {
             s.done = s.total.saturating_sub(s.base);
             s.packed = None;
             s.emit(true);
@@ -159,9 +160,9 @@ fn through_folder(
     let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (stem, _) = split_name(&name);
     let stem = if stem.is_empty() { "Arşiv" } else { stem };
-    let dest = unique_path(&dir.join(format!("{stem}.{}", format.extension())), true);
-    compress_with(&sources, &dest, format, level, &CompressOptions::default(), &mut |p| half(p, true), cancelled)?;
-    Ok(dest)
+    let dest = dir.join(format!("{stem}.{}", format.extension()));
+    let made = compress_with(&sources, &dest, format, level, &CompressOptions::default(), &mut |p| half(p, true), cancelled)?;
+    Ok(made.path)
 }
 
 /// What the members are read from.
@@ -305,9 +306,10 @@ impl rarchive::Sink for ChanSink {
 fn tar_walk(kind: Kind, archive: &Path, each: &mut dyn FnMut(Member, &mut dyn Read, &Cell<u64>) -> Result<()>) -> Result<()> {
     let read = std::rc::Rc::new(Cell::new(0u64));
     let mut ar = tar::Archive::new(open_stream(kind, archive, read.clone())?);
+    let mut names = names::TarNames::default();
     for e in ar.entries().context(crate::tr::tr("Tar okunamadı"))? {
-        let mut e = e.context(crate::tr::tr("Tar girdisi okunamadı"))?;
-        let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
+        let mut e = e.and_then(crate::holes::Entry::new).context(crate::tr::tr("Tar girdisi okunamadı"))?;
+        let name = names.name(&e.path_bytes());
         let t = e.header().entry_type();
         if t.is_dir() || t.is_file() || t.is_contiguous() || t.is_gnu_sparse() {
             let Some(rel) = sanitize(&name)? else { continue };
@@ -515,8 +517,8 @@ fn write_7z(list: &[Member], s: &mut Stream, part: &mut Part, level: u32) -> Res
     while start < files.len() {
         let mut end = start;
         let mut bytes = 0u64;
-        while end < files.len() && (end == start || bytes + files[end].size <= SOLID_BLOCK) {
-            bytes += files[end].size;
+        while end < files.len() && (end == start || bytes.saturating_add(files[end].size) <= SOLID_BLOCK) {
+            bytes = bytes.saturating_add(files[end].size);
             end += 1;
         }
         let block = &files[start..end];

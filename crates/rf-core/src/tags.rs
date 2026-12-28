@@ -15,7 +15,7 @@ pub struct TagDef {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Tagged {
-    /// Original-case path (keys are lower-cased for case-insensitive lookup).
+    /// The path as it is written (the keys are lower case, except for a Linux disk: see `navtree::norm`).
     pub path: PathBuf,
     pub tags: Vec<u32>,
 }
@@ -24,7 +24,7 @@ pub struct Tagged {
 #[serde(default)]
 pub struct TagStore {
     pub defs: Vec<TagDef>,
-    /// Key: lower-cased absolute path.
+    /// Key: the absolute path as `navtree::norm` writes it.
     pub items: BTreeMap<String, Tagged>,
     pub next_id: u32,
     /// Set when `load` could not read an existing file (such as a lock or permission error)
@@ -299,6 +299,12 @@ impl TagStore {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        self.save_if(path, || true)
+    }
+
+    /// A background writer can get its turn after a newer edit (#1633). Check again with the
+    /// save lock held, just before replacing the file.
+    pub fn save_if(&self, path: &Path, current: impl FnOnce() -> bool) -> std::io::Result<()> {
         if self.unreadable {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -315,7 +321,11 @@ impl TagStore {
         // never replace the real file with an empty one if serialization fails
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(&tmp, bytes)?;
-        std::fs::rename(tmp, path)
+        if current() {
+            std::fs::rename(tmp, path)
+        } else {
+            std::fs::remove_file(tmp)
+        }
     }
 }
 
@@ -380,6 +390,25 @@ pub fn moved_to(tagged: &[PathBuf], pairs: &[(PathBuf, PathBuf)]) -> Vec<(PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tagging "Notes.txt" tagged "notes.txt" beside it too, which is another file on Linux.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn files_that_differ_in_case_have_their_own_tags_on_linux() {
+        let (big, small) = (PathBuf::from("/home/ali/Notes.txt"), PathBuf::from("/home/ali/notes.txt"));
+        let mut t = TagStore::default();
+        t.toggle(&[big.clone()], 1);
+        assert_eq!((t.tags_of(&big), t.tags_of(&small)), (&[1][..], &[][..]));
+        t.toggle(&[small.clone()], 2);
+        assert_eq!(t.tagged_in(Path::new("/home/ali/")).count(), 2);
+        t.moved(&small, Path::new("/home/ali/old/notes.txt"));
+        assert_eq!((t.tags_of(&big), t.tags_of(Path::new("/home/ali/old/notes.txt"))), (&[1][..], &[2][..]));
+        // a file written before, with its keys in lower case, is read the same
+        let old = TagStore { items: BTreeMap::from([("\\home\\ali\\notes.txt".to_string(), Tagged { path: big.clone(), tags: vec![1] })]), ..Default::default() };
+        let mut old: TagStore = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        old.rekey();
+        assert_eq!((old.tags_of(&big), old.tags_of(&small)), (&[1][..], &[][..]));
+    }
 
     #[test]
     #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
@@ -576,6 +605,28 @@ mod tests {
         s.forget(&[PathBuf::from(r"C:\A")]);
         assert!(s.items.is_empty(), "a delete takes away what it found");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_late_save_does_not_bring_back_an_older_tag() {
+        let dir = std::env::temp_dir().join(format!("rf-tags-1633-{}", std::process::id()));
+        let file = dir.join("tags.json");
+        let item = dir.join("item.txt");
+        let mut first = TagStore::default();
+        let id = first.add("Draft", 0x123456);
+        first.toggle(std::slice::from_ref(&item), id);
+        let mut last = first.clone();
+        last.rename(id, "Published");
+        last.clear(std::slice::from_ref(&item));
+
+        // Both workers passed their initial check. The newer one reached the save lock first.
+        last.save_if(&file, || true).unwrap();
+        first.save_if(&file, || false).unwrap();
+        let saved = TagStore::load(&file);
+        assert_eq!(saved.def(id).unwrap().name, "Published");
+        assert!(!saved.has(&item, id));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

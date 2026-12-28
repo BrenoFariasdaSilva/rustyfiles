@@ -153,6 +153,7 @@ fn web_engine_name(engine: crate::settings::WebSearch) -> &'static str {
         WebSearch::DuckDuckGo => "DuckDuckGo",
         WebSearch::Brave => "Brave Search",
         WebSearch::Yandex => "Yandex",
+        WebSearch::Off => "",
     }
 }
 
@@ -456,6 +457,7 @@ impl StartView {
         let (title, picture, sub) = self.pane_head(&entry, pal, cx);
         let acts = pane::actions(kind, self.pane_facts(&entry));
         let cursor = self.pane_cursor;
+        let keys_fit = self.dims.w - pane::list_w(self.dims.w) >= pane::KEYS_MIN_W;
 
         let mut col = v_flex().w_full().px(px(14.)).pt(px(20.)).pb(px(12.));
         col = col.child(
@@ -464,8 +466,8 @@ impl StartView {
                 .gap(px(4.))
                 .pb(px(14.))
                 .child(div().size(px(pane::ICON)).mb(px(6.)).flex().items_center().justify_center().child(picture))
-                .child(div().w_full().px(px(6.)).text_center().text_base().font_weight(FontWeight::SEMIBOLD).line_clamp(2).child(title))
-                .when_some(sub, |d, s| d.child(div().w_full().px(px(6.)).text_center().text_xs().text_color(secondary).line_clamp(3).child(s))),
+                .child(div().w_full().px(px(6.)).text_center().text_base().font_weight(FontWeight::SEMIBOLD).line_clamp(2).text_ellipsis().child(title))
+                .when_some(sub, |d, s| d.child(div().w_full().px(px(6.)).text_center().text_xs().text_color(secondary).line_clamp(3).text_ellipsis().child(s))),
         );
         let info = self.pane_info(&entry);
         if !info.is_empty() {
@@ -504,7 +506,7 @@ impl StartView {
                     .when(!on, |d| d.hover(move |s| s.bg(sel_fill)))
                     .child(Icon::new(icon).size(icon::MD).text_color(if i == 0 { pal.text().hsla() } else { secondary }))
                     .child(div().flex_1().min_w_0().text_sm().truncate().when(i == 0, |d| d.font_weight(FontWeight::MEDIUM)).child(label))
-                    .when_some(pane::shortcut(act), |d, keys| d.child(div().flex_shrink_0().text_xs().text_color(secondary).child(keys)))
+                    .when_some(pane::shortcut(act).filter(|_| keys_fit), |d, keys| d.child(div().flex_shrink_0().text_xs().text_color(secondary).child(keys)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pane_do(act, cx))),
             );
         }

@@ -378,6 +378,7 @@ struct Seg {
     width: f32,
     color: [f32; 3],
     link: Option<usize>,
+    strike: bool,
 }
 
 enum Tok {
@@ -538,11 +539,11 @@ impl<'a> Gen<'a> {
                 let (s, gid) = self.glyph(slot, ch);
                 let w = self.slots[s].as_ref().unwrap().adv(gid) * size;
                 match word.last_mut() {
-                    Some(last) if last.slot == s && last.size == size && last.link == link && last.color == color => {
+                    Some(last) if last.slot == s && last.size == size && last.link == link && last.color == color && last.strike == span.strike => {
                         last.gids.push(gid);
                         last.width += w;
                     }
-                    _ => word.push(Seg { slot: s, size, gids: vec![gid], width: w, color, link }),
+                    _ => word.push(Seg { slot: s, size, gids: vec![gid], width: w, color, link, strike: span.strike }),
                 }
                 if breaks_anywhere(ch) {
                     flush(self, &mut word, &mut toks);
@@ -698,6 +699,8 @@ impl<'a> Gen<'a> {
 
     fn draw_line(&mut self, line: &Line, x: f32, top: f32, lh: f32) {
         let baseline = self.baseline(top, lh, line.max_size);
+        // where the last word ends, when it is crossed out: the line goes on over the space between two such words
+        let mut struck: Option<f32> = None;
         for (dx, seg) in &line.segs {
             let hex: String = seg.gids.iter().map(|g| format!("{g:04X}")).collect();
             let sx = x + dx;
@@ -713,6 +716,12 @@ impl<'a> Gen<'a> {
                 page.annots.push(([sx, ph - baseline - desc, sx + seg.width, ph - baseline + asc], link));
                 self.rect(sx, baseline + 1.2, seg.width, 0.6, seg.color);
             }
+            let end = sx + seg.width;
+            if seg.strike {
+                let from = struck.unwrap_or(sx);
+                self.rect(from, baseline - seg.size * 0.28, end - from, 0.6, seg.color);
+            }
+            struck = seg.strike.then_some(end);
         }
     }
 
@@ -867,7 +876,7 @@ impl<'a> Gen<'a> {
                         l.gids.push(gid);
                         l.width += w;
                     }
-                    _ => cur.push(Seg { slot: s, size: look.size, gids: vec![gid], width: w, color: look.color, link: None }),
+                    _ => cur.push(Seg { slot: s, size: look.size, gids: vec![gid], width: w, color: look.color, link: None, strike: false }),
                 }
             }
             if !cur.is_empty() {

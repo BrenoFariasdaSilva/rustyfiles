@@ -278,14 +278,14 @@ impl VolumeWriter {
         };
         let mut renamed = 0;
         let mut rename_all = || -> io::Result<()> {
-            // a single part takes the archive's own name, found free at the start
+            // Check the whole set before moving any part. Even a single part can find its name taken since the start (#2241).
             if names.len() > 1 {
                 if let Some((_, taken)) = names.iter().find(|(_, to)| fs::symlink_metadata(to).is_ok()) {
                     return Err(io::Error::new(io::ErrorKind::AlreadyExists, cannot_save(taken)));
                 }
             }
             for (from, to) in &names {
-                fs::rename(from, to).map_err(|e| at_path(e, to))?;
+                crate::rename_new(from, to).map_err(|e| at_path(e, to))?;
                 renamed += 1;
             }
             Ok(())
@@ -377,14 +377,14 @@ fn at_path(e: io::Error, path: &Path) -> io::Error {
 
 /// What tells a file from any other: its device and inode, on Windows its volume and its index there.
 #[cfg(unix)]
-fn file_id(f: &File) -> io::Result<(u64, u64)> {
+pub(super) fn file_id(f: &File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let m = f.metadata()?;
     Ok((m.dev(), m.ino()))
 }
 
 #[cfg(windows)]
-fn file_id(f: &File) -> io::Result<(u64, u64)> {
+pub(super) fn file_id(f: &File) -> io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
@@ -516,6 +516,12 @@ mod tests {
         assert!(w.finish().is_err());
         assert_eq!(names_in(&dir), ["a.zip.002"]);
         assert_eq!(fs::read(dir.join("a.zip.002")).unwrap(), b"older set");
+        let mut single = VolumeWriter::new(&path, 100).unwrap();
+        single.write_all(b"fits").unwrap();
+        fs::write(&path, b"taken").unwrap();
+        assert!(single.finish().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"taken");
+        assert_eq!(names_in(&dir), ["a.zip", "a.zip.002"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

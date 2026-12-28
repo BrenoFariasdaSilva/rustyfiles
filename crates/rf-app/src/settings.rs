@@ -46,6 +46,7 @@ impl SettingsExt for Settings {
         // (before the tray icon is added at the start, so it is added with the chosen app icon and not swapped a moment later: issue 1721)
         rf_win::tray::set_icon_file(self.app_icon.as_deref());
         crate::background::sync_tray(self.run_in_background, self.hide_tray_icon);
+        CATCH_EXPLORER_WINDOWS.store(self.catch_explorer_windows, Ordering::Relaxed);
         crate::background::sync_explorer_catch(self.catch_explorer_windows);
         crate::cursor_blur::sync(self);
         crate::themes::set(&self.theme_folder);
@@ -73,6 +74,7 @@ impl SettingsExt for Settings {
         SOLID_CLEARTYPE.store(self.solid_cleartype, Ordering::Relaxed);
         EXPLORER_METRICS.store(self.windows_file_explorer_theme && self.explorer_metrics, Ordering::Relaxed);
         COMPACT_MENUS.store(self.compact_menus, Ordering::Relaxed);
+        rf_settings::set_menu_close_submenu_on_leave(self.menu_close_submenu_on_leave);
         HEATMAP_DATE.store(u8::from(self.heatmap_date == HeatDate::Modified), Ordering::Relaxed);
         self.apply_text_size();
         COMMAND_BAR_HEIGHT.store(self.command_bar_height, Ordering::Relaxed);
@@ -82,6 +84,7 @@ impl SettingsExt for Settings {
         let dock_still = self.dock_performance && crate::background::DOCK_PROCESS.load(Ordering::Relaxed);
         ANIM.store(if dock_still { AnimPref::Off as u8 } else { self.animations as u8 }, Ordering::Relaxed);
         FOLDER_ANIM.store(self.folder_animations.to_u8(), Ordering::Relaxed);
+        FOLDER_ANIM_SPEED.store(self.folder_animation_speed, Ordering::Relaxed);
         SCROLLBAR_ALWAYS.store(self.scrollbar_always, Ordering::Relaxed);
         DOCK_HYPERTASK.store(self.dock_hypertask, Ordering::Relaxed);
         TASK_MANAGER_PROGRAM.write().clone_from(&self.dock_task_manager_program);
@@ -94,6 +97,9 @@ impl SettingsExt for Settings {
         }
         rf_win::glass::set_freeze_when_behind(self.hg_freeze_behind);
         gpui_platform_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
+        // (not in the Dock: nothing to move there, and its middle clicks act on the press)
+        let hand = self.middle_drag_scroll && !crate::background::DOCK_PROCESS.load(Ordering::Relaxed);
+        rf_ui::wheel_pan::ON.store(hand, Ordering::Relaxed);
         WINDOWS_FILE_EXPLORER_THEME.store(self.windows_file_explorer_theme, Ordering::Relaxed);
         SHORTCUT_ARROWS_HIDDEN.store(self.hide_shortcut_arrows, Ordering::Relaxed);
         SHORT_SHORTCUT_NAMES.store(self.short_shortcut_names, Ordering::Relaxed);
@@ -322,6 +328,9 @@ pub(crate) fn window_theme_changed(old: &Settings, new: &Settings) -> bool {
         || old.windows_file_explorer_theme != new.windows_file_explorer_theme || old.explorer_metrics != new.explorer_metrics
 }
 
+/// Cached value of `Settings::catch_explorer_windows` so Dock click actions can check it without reading settings on the worker thread.
+pub(crate) static CATCH_EXPLORER_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// How many times the settings were changed through [`update`] or [`update_live`] in this process: what Settings compares before it
 /// serialises all of them again at a draw to see what changed (the Overview's "Recently changed", design 4.6), so that a draw with
 /// no change does no work. (The suggestions' card writes only bookkeeping, which nothing there records.)
@@ -368,14 +377,13 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     }
     let icon_pack_changed = s.icon_theme != old.icon_theme || s.icon_theme_pack != old.icon_theme_pack || s.theme_folder != old.theme_folder;
     let theme_changed = s.theme != old.theme;
-    std::thread::spawn(move || {
-        s.save();
+    s.save_in_background(move |s| {
         // after the save, or DirectLook reads the old value (two tray icons once background mode was turned on)
         if directlook_reload {
             crate::look::ipc::send(crate::look::ipc::Msg::Reload, false);
         }
         // after the save: the dock process reads the file when it is told to reload
-        crate::dock::control::sync_process(&s);
+        crate::dock::control::sync_process(s);
     });
     // (Ferry follows its settings: started, stopped, started anew, or shown to others differently)
     crate::ferry::apply(cx);
@@ -417,10 +425,9 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         if SERIAL.load(Ordering::Relaxed) == mine {
             cx.update(|cx| {
                 let snapshot = cx.global::<Settings>().clone();
-                std::thread::spawn(move || {
-                    snapshot.save();
+                snapshot.save_in_background(|snapshot| {
                     // the running dock takes the look from the file: tell it, or it hears of a slider only at its next look at the file
-                    crate::dock::control::sync_process(&snapshot);
+                    crate::dock::control::sync_process(snapshot);
                 });
             });
         }
@@ -1023,7 +1030,7 @@ show_hidden = true").unwrap();
         assert!(prefs.show_hidden, "Show hidden items should be visible by default");
         // issue 5203: a settings file from before these switches shows the rows as it did
         let old: MenuPrefs = toml::from_str("refresh = false").unwrap();
-        assert!(!old.refresh && old.sort && old.group_by && old.disk_usage && old.copy_name);
+        assert!(!old.refresh && old.layout && old.sort && old.group_by && old.disk_usage && old.copy_name);
         assert!(!prefs.open_in_background_tab, "Open in new tab in background is off by default: \"Open in new tab\" stays a side button");
     }
 
@@ -1339,6 +1346,16 @@ theme = \"dark\"
             assert_eq!(Settings::parse_lenient(&text).unwrap().folder_animations, mode);
             assert_eq!(FolderAnimPref::from_u8(mode.to_u8()), mode);
         }
+    }
+
+    #[test]
+    fn folder_transitions_keep_their_speed_until_another_is_chosen() {
+        // a file written before the setting: as they always ran
+        assert_eq!(toml::from_str::<Settings>("folder_animations = \"auto\"").unwrap().folder_animation_speed, 100);
+        let s = Settings { folder_animation_speed: 50, ..Default::default() };
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap().folder_animation_speed, 50);
+        assert_eq!(Settings::parse_lenient(&text).unwrap().folder_animation_speed, 50);
     }
 }
 
@@ -1764,6 +1781,14 @@ dock_own_notifications = 3
         assert!(s.show_hidden);
     }
 
+    /// It changes what Tab does in a split tab: off until the user turns it on.
+    #[test]
+    fn tab_switches_panes_defaults_off_and_round_trips() {
+        assert!(!Settings::default().tab_switches_panes);
+        let custom = Settings { tab_switches_panes: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().tab_switches_panes);
+    }
+
     /// The round of Tab over the tab bar, the tree and the panes changes what Tab does: off until the user turns it on.
     #[test]
     fn tab_focus_cycle_defaults_off_and_round_trips() {
@@ -1795,6 +1820,14 @@ dock_own_notifications = 3
         assert!(older.this_pc_opens_home);
         let custom = Settings { this_pc_opens_home: false, ..Default::default() };
         assert!(!Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().this_pc_opens_home);
+    }
+
+    /// The status bar is the active pane's alone until the user asks for both.
+    #[test]
+    fn dual_pane_status_defaults_off_and_round_trips() {
+        assert!(!Settings::default().dual_pane_status);
+        let custom = Settings { dual_pane_status: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dual_pane_status);
     }
 
     /// The panes' own Back and Up buttons are a new way of the strip: off until the user turns them on, and kept once on.
@@ -1920,6 +1953,32 @@ dock_own_notifications = 3
         let custom = Settings { middle_click_up: true, ..Default::default() };
         let text = toml::to_string_pretty(&custom).unwrap();
         assert!(Settings::parse_lenient(&text).unwrap().middle_click_up);
+    }
+
+    #[test]
+    fn middle_drag_scroll_defaults_off_and_round_trips() {
+        assert!(!Settings::default().middle_drag_scroll);
+        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().middle_drag_scroll);
+        let custom = Settings { middle_drag_scroll: true, ..Default::default() };
+        let text = toml::to_string_pretty(&custom).unwrap();
+        assert!(Settings::parse_lenient(&text).unwrap().middle_drag_scroll);
+    }
+
+    #[test]
+    fn the_click_for_the_convert_ring_is_the_wheel_until_a_key_is_chosen() {
+        use rf_settings::RingClick as R;
+        let click = |text: &str| Settings::parse_lenient(text).unwrap().menu.convert_ring_click;
+        assert_eq!(click("[menu]\nconvert_ring = true\n"), R::Wheel, "a file from before the choice");
+        let mut custom = Settings::default();
+        custom.menu.convert_ring_click = R::Ctrl;
+        assert_eq!(click(&toml::to_string_pretty(&custom).unwrap()), R::Ctrl);
+        // ctrl, shift, alt
+        let keys = [(false, false, false), (true, false, false), (false, true, false), (false, false, true), (true, true, false)];
+        let opens = |c: R| keys.map(|(ctrl, shift, alt)| c.is(ctrl, shift, alt));
+        assert_eq!(opens(R::Wheel), [true; 5], "as before, whatever is held");
+        assert_eq!(opens(R::Ctrl), [false, true, false, false, false]);
+        assert_eq!(opens(R::Shift), [false, false, true, false, false]);
+        assert_eq!(opens(R::Alt), [false, false, false, true, false]);
     }
 }
 

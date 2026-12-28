@@ -102,6 +102,8 @@ pub(crate) mod size_slider;
 mod search;
 mod start;
 mod start_button;
+// the menus over the Start panel, on a glass window of their own
+mod start_menu;
 mod sys_menu;
 mod sysstate;
 mod thin;

@@ -1,6 +1,9 @@
 //! rustyfiles ↔ DirectLook iletileri (tek örnek borusu üzerinden, satır başına bir ileti).
 
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use super::ShowOpts;
 
@@ -53,6 +56,11 @@ impl Msg {
     /// foreground permission when "Focus the window when it opens" is on (issue 4445).
     pub fn grants_foreground(&self) -> bool {
         matches!(self, Msg::Show(..) | Msg::Toggle(..) | Msg::Compare(..))
+    }
+
+    /// Messages that say what the preview shows now: the newest of them makes the ones before it void.
+    fn says_what_shows(&self) -> bool {
+        matches!(self, Msg::Show(..) | Msg::Toggle(..) | Msg::Follow(_) | Msg::Compare(..) | Msg::Close | Msg::AfterDelete(_))
     }
 
     pub fn encode(&self) -> String {
@@ -118,6 +126,8 @@ pub enum ToApp {
     OpenSettings,
     /// An arrow key in DirectLook: the list's selection moves to the next (true) or the previous item, and DirectLook shows that.
     Step(bool),
+    /// The preview was pressed with the pointer: letting go of the Space that opened it does not close it (issue 404).
+    Used,
     /// Delete in DirectLook (Shift+Delete: `true`, for good): the shown file is deleted from the list it was opened from, the way
     /// Delete deletes it there (the same question, the Recycle Bin), and DirectLook goes on to the next file (`Msg::AfterDelete`).
     Delete(PathBuf, bool),
@@ -130,6 +140,7 @@ impl ToApp {
             ToApp::OpenSettings => format!("{TO_APP_PREFIX}settings"),
             ToApp::Step(true) => format!("{TO_APP_PREFIX}next"),
             ToApp::Step(false) => format!("{TO_APP_PREFIX}prev"),
+            ToApp::Used => format!("{TO_APP_PREFIX}used"),
             ToApp::Delete(p, false) => format!("{TO_APP_PREFIX}delete|{}", p.display()),
             ToApp::Delete(p, true) => format!("{TO_APP_PREFIX}delete-permanently|{}", p.display()),
         }
@@ -151,6 +162,7 @@ impl ToApp {
             "settings" => Some(ToApp::OpenSettings),
             "next" => Some(ToApp::Step(true)),
             "prev" => Some(ToApp::Step(false)),
+            "used" => Some(ToApp::Used),
             _ => None,
         }
     }
@@ -176,6 +188,26 @@ pub fn start_with_windows_command() -> Option<(PathBuf, Vec<&'static str>)> {
     Some((exe()?, vec![super::app::DISPATCH_ARG, "--background"]))
 }
 
+/// How long after it was asked to start DirectLook may still not listen (a few hundredths of a second, longer on a busy PC).
+const START_TIME: Duration = Duration::from_secs(10);
+/// When DirectLook was last asked for by a message that starts it.
+static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+/// The number of the newest message that says what the preview shows.
+static NEWEST: AtomicU64 = AtomicU64::new(0);
+
+/// Tries `send` until it arrives, for as long as DirectLook is `starting` and no message newer than `turn` came. WHY: the next row,
+/// or the key that closes the preview, pressed while DirectLook was still starting found nobody and was dropped, and the preview
+/// then opened, and stayed, on the row before.
+fn send_once_it_listens(turn: u64, newest: &AtomicU64, starting: impl Fn() -> bool, mut send: impl FnMut() -> bool) -> bool {
+    while starting() && newest.load(Ordering::Relaxed) == turn {
+        std::thread::sleep(Duration::from_millis(25));
+        if newest.load(Ordering::Relaxed) == turn && send() {
+            return true;
+        }
+    }
+    false
+}
+
 /// İletiyi DirectLook'a gönderir; çalışmıyorsa (ve `start` ise) onu bu iletiyle başlatır.
 /// Hiç beklemez: arka planda yapılır.
 pub fn send(msg: Msg, start: bool) {
@@ -184,12 +216,20 @@ pub fn send(msg: Msg, start: bool) {
         // lock so DirectLook can activate its window after a previous auto-close (issue 4445).
         rf_win::look::win::allow_any_foreground();
     }
+    let turn = msg.says_what_shows().then(|| NEWEST.fetch_add(1, Ordering::Relaxed) + 1);
+    if start {
+        *ASKED.lock().unwrap() = Some(Instant::now());
+    }
     std::thread::spawn(move || {
         let text = msg.encode();
         if rf_win::single_instance::send_to(&app_name(), &text) {
             return;
         }
         if !start {
+            if let Some(turn) = turn {
+                let starting = || ASKED.lock().unwrap().is_some_and(|at| at.elapsed() < START_TIME);
+                send_once_it_listens(turn, &NEWEST, starting, || rf_win::single_instance::send_to(&app_name(), &text));
+            }
             return;
         }
         let Some(exe) = exe() else {
@@ -224,7 +264,7 @@ pub fn send(msg: Msg, start: bool) {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Msg, ToApp};
+    use super::{AtomicU64, Msg, ToApp, send_once_it_listens};
     use crate::look::ShowOpts;
 
     #[test]
@@ -253,9 +293,29 @@ mod tests {
     }
 
     #[test]
+    fn a_message_waits_for_a_directlook_that_starts() {
+        let newest = AtomicU64::new(5);
+        let mut tries = 0;
+        let mut third = || {
+            tries += 1;
+            tries == 3
+        };
+        assert!(send_once_it_listens(5, &newest, || true, &mut third));
+        assert_eq!(tries, 3);
+        // one that a newer message made void is not sent, nor one to a DirectLook nobody started
+        assert!(!send_once_it_listens(4, &newest, || true, || panic!("void")));
+        assert!(!send_once_it_listens(5, &newest, || false, || panic!("not starting")));
+        // (void while it waited)
+        assert!(!send_once_it_listens(5, &newest, || true, || {
+            newest.store(6, super::Ordering::Relaxed);
+            false
+        }));
+    }
+
+    #[test]
     fn messages_to_rustyfiles() {
         let p = PathBuf::from(r"C:\a b\ş|x.jpg");
-        for m in [ToApp::LookClosed, ToApp::OpenSettings, ToApp::Step(true), ToApp::Step(false), ToApp::Delete(p.clone(), false), ToApp::Delete(p, true)] {
+        for m in [ToApp::LookClosed, ToApp::OpenSettings, ToApp::Step(true), ToApp::Step(false), ToApp::Used, ToApp::Delete(p.clone(), false), ToApp::Delete(p, true)] {
             assert_eq!(ToApp::decode(&m.encode()), Some(m.clone()));
         }
         assert_eq!(ToApp::decode(r"C:\Windows"), None);

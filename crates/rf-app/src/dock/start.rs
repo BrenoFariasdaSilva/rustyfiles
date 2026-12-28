@@ -73,7 +73,7 @@ const INDEX_COLS: usize = 4;
 const ROW_H: f32 = 40.0;
 const RESULT_H: f32 = 46.0;
 const MENU_W: f32 = 236.0;
-const MENU_ROW: f32 = 34.0;
+const MENU_ROW: f32 = super::start_menu::ROW;
 #[cfg(test)]
 const PANEL_W: f32 = super::panel::START_SIZE.0;
 const PANEL_H: f32 = super::panel::START_SIZE.1;
@@ -694,6 +694,7 @@ impl StartView {
     /// are let go (they would pile up over weeks of searches); the apps' own pictures stay.
     pub fn on_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_drag(cx);
+        super::start_menu::put_away(cx);
         self.shown = false;
         self.closing = false;
         self.anim = None;
@@ -1178,6 +1179,15 @@ impl StartView {
     }
 
     /// A row of the app menu was chosen (clicked, or Enter on it).
+    /// A row of the menu in its own window was clicked (`start_menu`): the menu open now says what it does.
+    pub(super) fn menu_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        if let Some(item) = self.app_menu.as_ref().and_then(|m| m.items().get(row).copied()) {
+            self.app_menu_do(item, cx);
+        } else if self.power == PowerMenu::Open && let Some(&action) = self.power_items.get(row) {
+            self.choose_power(action, cx);
+        }
+    }
+
     fn app_menu_do(&mut self, item: AppMenuItem, cx: &mut Context<Self>) {
         if !self.live() {
             return;
@@ -1483,6 +1493,14 @@ impl StartView {
             TabStop::Power => window.focus(&self.power_focus, cx),
         }
         cx.notify();
+    }
+
+    /// Left and Right belong to the panel and not to the search field: the power question, the letters, a cursor among the pinned apps or
+    /// the recommended entries.
+    fn takes_sideways(&self) -> bool {
+        matches!(self.power, PowerMenu::Confirming(_))
+            || self.alphabet.is_some()
+            || (self.query.trim().is_empty() && self.page == Page::Home && self.spot.is_some())
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1939,6 +1957,15 @@ impl Render for StartView {
             .text_color(pal.text().hsla())
             .text_size(px(13.))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
+            // The field binds Left and Right to its own caret, and a key that a binding took never reaches `capture_key_down`: with a pinned
+            // app picked by Down, the two moved the caret of the empty field and the cursor stayed where it was.
+            .capture_action(cx.listener(|this, edit: &rf_ui::input::Edit, window, cx| {
+                let rf_ui::input::Edit::Move { key: key @ ("left" | "right"), extend: false } = *edit else { return };
+                if this.takes_sideways() {
+                    let keystroke = gpui::Keystroke { key: key.into(), ..Default::default() };
+                    this.on_key(&KeyDownEvent { keystroke, is_held: false, prefer_character_input: false }, window, cx);
+                }
+            }))
             // a click anywhere in the panel leaves the keyboard in the field: typing goes there wherever the click was
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_field(window, cx)))
             .children(wash)
@@ -2115,7 +2142,7 @@ impl StartView {
                         div()
                             .id("start-results")
                             .h_full()
-                            .when(has_pane, |d| d.w(px(rf_win::dock::startpane::LIST_W)).flex_shrink_0())
+                            .when(has_pane, |d| d.w(px(rf_win::dock::startpane::list_w(self.dims.w))).flex_shrink_0())
                             .when(!has_pane, |d| d.flex_1())
                             .min_h_0()
                             .overflow_y_scroll()
@@ -2148,6 +2175,8 @@ impl StartView {
     /// size (its window is shorter than the design size on a small screen), the power menu from the bottom edge.
     fn render_overlays(&mut self, pal: Palette, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
+        // (the menu that gets the window with a glass of its own; the panel then draws only what closes it)
+        let (own_window, mut menu) = (super::start_menu::wanted(), None);
         let dark = pal.mix < 0.5;
         let menu_fill = glass_watch::dock_panel_fill(dark, true);
         let (hover, pressed) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla());
@@ -2234,11 +2263,15 @@ impl StartView {
                 .border_color(border)
                 .shadow_lg()
                 .occlude();
-            for (i, it) in items.into_iter().enumerate() {
-                let (icon, label) = label_of(it);
-                col = col.child(item(("m", i), icon, label, i == hi).on_click(cx.listener(move |this, _, _, cx| this.app_menu_do(it, cx))));
+            if own_window {
+                menu = Some(super::start_menu::Menu { rows: items.iter().map(|&it| label_of(it)).collect(), hot: hi, at: (x, y, menu_w) });
+            } else {
+                for (i, it) in items.into_iter().enumerate() {
+                    let (icon, label) = label_of(it);
+                    col = col.child(item(("m", i), icon, label, i == hi).on_click(cx.listener(move |this, _, _, cx| this.app_menu_do(it, cx))));
+                }
+                out.push(col.into_any_element());
             }
-            out.push(col.into_any_element());
         }
 
         // ---- the power menu, above the power button at the bottom right
@@ -2301,6 +2334,7 @@ impl StartView {
             }
             PowerMenu::Open => {
                 out.push(backdrop(cx).into_any_element());
+                let w = fit_w(&self.power_items.iter().map(|&a| power_label(a)).collect::<Vec<_>>(), MENU_W);
                 let mut col = v_flex()
                     .id("start-power-menu")
                     .absolute()
@@ -2309,7 +2343,7 @@ impl StartView {
                         Some(h) => d.top(px(h.power_menu_top())),
                         None => d.bottom(px(BOTTOM_H + 6.0)),
                     })
-                    .w(px(fit_w(&self.power_items.iter().map(|&a| power_label(a)).collect::<Vec<_>>(), MENU_W)))
+                    .w(px(w))
                     .p(px(6.))
                     .rounded(theme::RADIUS)
                     .bg(menu_fill)
@@ -2317,12 +2351,23 @@ impl StartView {
                     .border_color(border)
                     .shadow_lg()
                     .occlude();
-                for (i, action) in self.power_items.clone().into_iter().enumerate() {
-                    col = col.child(item(("p", i), power_icon(action), power_label(action), i == self.power_hi).on_click(cx.listener(move |this, _, _, cx| this.choose_power(action, cx))));
+                if own_window {
+                    let y = match head {
+                        Some(h) => h.power_menu_top(),
+                        None => f32::from(size.height) - BOTTOM_H - 6.0 - super::start_menu::Menu::height(self.power_items.len()),
+                    };
+                    let rows = self.power_items.iter().map(|&a| (power_icon(a), power_label(a))).collect();
+                    menu = Some(super::start_menu::Menu { rows, hot: self.power_hi, at: (f32::from(size.width) - power_right - w, y, w) });
+                } else {
+                    for (i, action) in self.power_items.clone().into_iter().enumerate() {
+                        col = col.child(item(("p", i), power_icon(action), power_label(action), i == self.power_hi).on_click(cx.listener(move |this, _, _, cx| this.choose_power(action, cx))));
+                    }
+                    out.push(col.into_any_element());
                 }
-                out.push(col.into_any_element());
             }
         }
+        // (not once the panel is on its way out: the menu goes first)
+        super::start_menu::sync(menu.filter(|_| !self.closing), cx.weak_entity(), self.hwnd, window.scale_factor(), dark, cx);
         out
     }
 }

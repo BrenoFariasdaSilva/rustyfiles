@@ -44,6 +44,15 @@ pub(crate) fn step(forward: bool) {
     });
 }
 
+/// The preview was pressed with the pointer: a Space held meanwhile no longer closes it when it is let go (issue 404). The Space may
+/// be watched by the system-wide hook here or, for a preview opened from rustyfiles, by the list, which has the keyboard: both hear.
+pub(crate) fn pointer_used() {
+    rf_win::look::hook::pointer_in_preview();
+    std::thread::spawn(|| {
+        let _ = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::Used.encode());
+    });
+}
+
 /// Delete (Shift+Delete: `permanently`) on the shown file: rustyfiles deletes it from the list the preview was opened from, asking
 /// its own question, and answers with `Msg::AfterDelete`. Nothing is deleted here: the list holds the file and knows the user's
 /// way of deleting (the Recycle Bin, Total Commander's question). The window that asks may come in front of this one, so this

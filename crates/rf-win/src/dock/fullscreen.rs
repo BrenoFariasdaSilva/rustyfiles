@@ -636,7 +636,27 @@ fn topmost_on_monitor(monitor: Rect) -> bool {
 /// without breaking it (HyperIsland stays away then; over a borderless full-screen window it may show).
 pub fn exclusive_d3d() -> bool {
     use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
-    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+    // Windows' answer comes from Explorer, which reads the registry for every question; the key layer asks once per heartbeat, all day
+    // (issue 7115). A program in exclusive full screen covers its monitor, so with any other window in front there is nothing to ask.
+    foreground_covers_its_monitor() && unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// Whether the window in front reaches over its whole monitor, whatever kind of window it is. Three plain reads, no other process asked.
+/// What cannot be read counts as covering, so that a caller asks further instead of missing a game.
+fn foreground_covers_its_monitor() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+    // SAFETY: plain reads of the window in front and its monitor; a window that went meanwhile fails.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let (mut window, mut mi) = (RECT::default(), MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() });
+        if hwnd.is_invalid() || GetWindowRect(hwnd, &mut window).is_err() || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return true;
+        }
+        let m = mi.rcMonitor;
+        window.left <= m.left && window.top <= m.top && window.right >= m.right && window.bottom >= m.bottom
+    }
 }
 
 /// Whether a program in front holds the screen in exclusive full screen, read two ways: Windows says so ([`exclusive_d3d`]), or the
@@ -739,6 +759,23 @@ pub fn foreground_is_immersive_fullscreen() -> bool {
 pub fn on_primary() -> bool {
     let Some(m) = super::system::primary_monitor() else { return false };
     on_monitor(m.rect)
+}
+
+/// One line for the log each time the window in front, its place or the answer of [`on_primary`] changes, only with the log filter
+/// `rf_win::dock=info`. WHY: a Dock that hides seconds after a borderless game came back wrote only when it hid, so nobody could tell
+/// whether the game's window was late or our answer. The window's title stays out: people post this log.
+pub(super) fn log_front(fullscreen: bool) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(Option<Foreground>, bool)>> = Mutex::new(None);
+    if !log::log_enabled!(log::Level::Info) {
+        return;
+    }
+    let now = (foreground(), fullscreen);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if last.as_ref() != Some(&now) {
+        log::info!("dock: full screen on the primary monitor: {fullscreen}; in front: {:?}", now.0);
+        *last = Some(now);
+    }
 }
 
 /// Whether the window in front is a full screen application on its own monitor (issue 4248). The HyperSearch

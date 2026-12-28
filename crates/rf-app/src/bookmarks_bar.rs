@@ -1,5 +1,5 @@
 //! The bookmarks bar (`crate::bookmarks`, issue 694), under the address bar, as browsers have it: a button per bookmark (a folder of
-//! bookmarks opens as a menu), folders dropped on it become bookmarks, and its right-click menu opens, renames, moves and removes
+//! bookmarks opens as a menu), folders and tags dropped on it become bookmarks, and its right-click menu opens, renames, moves and removes
 //! them, adds the current folder, and imports or exports the bar as a browser's bookmark file.
 
 use crate::bookmarks::{self, Bookmark};
@@ -46,9 +46,11 @@ pub(super) struct BookmarkDrag {
 }
 
 impl Render for BookmarkDrag {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
+        let tag = self.target.as_deref().and_then(bookmarks::tag_id);
         let icon: AnyElement = match (&self.picture, self.folder, &self.target) {
+            _ if tag.is_some() => tag_dot(tag, &p, cx),
             (Some(picture), _, _) => img(picture.clone()).size(px(16.)).flex_shrink_0().into_any_element(),
             (None, true, _) => Icon::new(L::Folder).size(icon::MD).text_color(theme::kind_color(crate::icons::Category::Folder, p.dark)).into_any_element(),
             (None, false, Some(t)) if bookmarks::local_path(t).is_none() => Icon::new(L::Globe).size(icon::MD).text_color(p.text_secondary).into_any_element(),
@@ -71,6 +73,31 @@ impl Render for BookmarkDrag {
     }
 }
 
+/// A bookmarked tag's colour, as big as the other bookmarks' icons (grey: the tag is not there any more).
+fn tag_dot(id: Option<u32>, p: &Palette, cx: &App) -> AnyElement {
+    let color = id.and_then(|id| cx.global::<crate::tags::Tags>().0.def(id)).map_or(p.text_tertiary, |d| crate::tags::color(d.color));
+    h_flex().size(px(16.)).flex_shrink_0().justify_center().child(div().size(px(10.)).rounded_full().bg(color)).into_any_element()
+}
+
+/// The tag a bookmark leads to, while there is one.
+fn tag_of<'a>(b: &Bookmark, cx: &'a App) -> Option<&'a rf_core::tags::TagDef> {
+    let Bookmark::Link { target, .. } = b else { return None };
+    cx.global::<crate::tags::Tags>().0.def(bookmarks::tag_id(target)?)
+}
+
+/// A bookmark's name as it is shown: a tag's own name in the interface's language, as in the sidebar.
+fn shown_name(b: &Bookmark, cx: &App) -> String {
+    match tag_of(b, cx) {
+        Some(tag) if tag.name == b.name() => crate::i18n::td(&tag.name),
+        _ => b.name().to_string(),
+    }
+}
+
+/// The place in a tab a link leads to: a tag's list or a folder (or file), and `None` for a web address.
+fn place_of(target: &str) -> Option<Location> {
+    bookmarks::tag_id(target).map(Location::Tag).or_else(|| bookmarks::local_path(target).map(Location::Path))
+}
+
 /// The width kept at the bar's end for the » button that lists the bookmarks that do not fit.
 const OVERFLOW_W: Pixels = px(28.);
 
@@ -87,12 +114,18 @@ pub(super) struct DropPreview {
 }
 
 impl Workspace {
-    /// The bar, when Settings has it on (not in the Open / Save dialog).
-    pub(super) fn render_bookmarks_bar(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Whether this window has the bar: the setting is on, and in the Open / Save dialog its own setting too.
+    pub(super) fn has_bookmarks_bar(&self, cx: &App) -> bool {
         let s = cx.global::<crate::settings::Settings>();
-        if !s.bookmarks_bar || self.picker.is_some() {
+        s.bookmarks_bar && (self.picker.is_none() || s.bookmarks_bar_in_dialogs)
+    }
+
+    /// The bar, when `has_bookmarks_bar`.
+    pub(super) fn render_bookmarks_bar(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.has_bookmarks_bar(cx) {
             return None;
         }
+        let s = cx.global::<crate::settings::Settings>();
         let explorer_look = s.windows_file_explorer_theme;
         let live = s.bookmarks_live_drag;
         let m = Measures::now(window, cx);
@@ -123,6 +156,7 @@ impl Workspace {
                 d.drag_over::<ExternalPaths>(move |st, _, _, _| st.bg(drop_bg))
                     .drag_over::<BookmarkDrag>(move |st, _, _, _| st.bg(drop_bg))
                     .drag_over::<PinDrag>(move |st, _, _, _| st.bg(drop_bg))
+                    .drag_over::<TagDrag>(move |st, _, _, _| st.bg(drop_bg))
             })
             // live: what comes over the bar gets a place on it, which follows the pointer (`bookmark_drop_over`)
             .when(live, |d| {
@@ -136,13 +170,18 @@ impl Workspace {
                     let path = ev.drag(cx).path.clone();
                     this.bookmark_drop_track(inside, None, || (Some(Bookmark::for_path(&path)), 1), cx);
                 }))
+                .on_drag_move::<TagDrag>(cx.listener(|this, ev: &DragMoveEvent<TagDrag>, _, cx| {
+                    let inside = ev.bounds.contains(&ev.event.position);
+                    let tag = ev.drag(cx).bookmark.clone();
+                    this.bookmark_drop_track(inside, None, || (Some(tag), 1), cx);
+                }))
                 .on_drag_move::<ExternalPaths>(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
                     let inside = ev.bounds.contains(&ev.event.position);
                     let paths = ev.drag(cx).paths().to_vec();
                     this.bookmark_drop_track(inside, None, || (paths.first().map(|p| Bookmark::for_path(p)), paths.len()), cx);
                 }))
             })
-            // Let go of on the bar: folders and files (from the list, the desktop, Explorer) and the sidebar's pinned folders become
+            // Let go of on the bar: folders and files (from the list, the desktop, Explorer), the sidebar's pinned folders and tags become
             // bookmarks, a bookmark changes place. Where: the place shown while dragging, else the bar's end (without live dragging, a
             // bookmark takes what is let go of on it).
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -166,6 +205,11 @@ impl Workspace {
             .on_drop(cx.listener(|this, d: &PinDrag, _, cx| {
                 let at = this.bookmark_drop.take().filter(|pv| pv.from.is_none()).map(|pv| pv.to);
                 let b = Bookmark::for_path(&d.path);
+                bookmarks::update(cx, move |list| list.insert(at.unwrap_or(list.len()).min(list.len()), b));
+            }))
+            .on_drop(cx.listener(|this, d: &TagDrag, _, cx| {
+                let at = this.bookmark_drop.take().filter(|pv| pv.from.is_none()).map(|pv| pv.to);
+                let b = d.bookmark.clone();
                 bookmarks::update(cx, move |list| list.insert(at.unwrap_or(list.len()).min(list.len()), b));
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.bookmarks_bar_menu(None, ev.position, window, cx)));
@@ -266,22 +310,32 @@ impl Workspace {
                 let Some(rest) = items.get(from..) else { return };
                 let me = cx.entity().downgrade();
                 let pos = point(ev.position().x - px(8.), ev.position().y + px(16.));
-                crate::fluent_menu::show(Menu { quick: Vec::new(), items: bookmark_items(me, rest) }, pos, window, cx);
+                crate::fluent_menu::show(Menu { quick: Vec::new(), items: bookmark_items(me, rest, cx) }, pos, window, cx);
             }))
             .into_any_element()
     }
 
-    /// A bookmark's icon: a folder of bookmarks', the folder's (or file's) own as Windows draws it, a web address's.
+    /// A bookmark's icon: a folder of bookmarks', the folder's (or file's) own as Windows draws it, a tag's colour, a web address's.
     fn bookmark_icon(&mut self, b: &Bookmark, p: &Palette, cx: &mut Context<Self>) -> (AnyElement, Option<Arc<RenderImage>>) {
         let folder_color = theme::kind_color(crate::icons::Category::Folder, p.dark);
         match b {
-            Bookmark::Folder { .. } => (Icon::new(L::Folder).size(icon::MD).text_color(folder_color).into_any_element(), None),
+            // (the theme's picture for folders, when it has one, as in the file list)
+            Bookmark::Folder { .. } => {
+                let file = crate::themes::folder_icon_file(false);
+                match file.and_then(|f| self.images.update(cx, |im, cx| im.theme_icon(f, crate::image_cache::ui_px(16), cx))) {
+                    Some(picture) => (img(picture.clone()).size(px(16.)).flex_shrink_0().into_any_element(), Some(picture)),
+                    None => (Icon::new(L::Folder).size(icon::MD).text_color(folder_color).into_any_element(), None),
+                }
+            }
             Bookmark::Link { target, .. } => match bookmarks::local_path(target) {
                 Some(path) => match self.images.update(cx, |im, cx| im.shell_icon_ui(&path.to_string_lossy(), 16, cx)) {
                     Some(picture) => (img(picture.clone()).size(px(16.)).flex_shrink_0().into_any_element(), Some(picture)),
                     None => (Icon::new(L::Folder).size(icon::MD).text_color(folder_color).into_any_element(), None),
                 },
-                None => (Icon::new(L::Globe).size(icon::MD).text_color(p.text_secondary).into_any_element(), None),
+                None => match bookmarks::tag_id(target) {
+                    tag @ Some(_) => (tag_dot(tag, p, cx), None),
+                    None => (Icon::new(L::Globe).size(icon::MD).text_color(p.text_secondary).into_any_element(), None),
+                },
             },
         }
     }
@@ -293,7 +347,7 @@ impl Workspace {
             None => pv.new.clone(),
         };
         let (icon, name): (AnyElement, SharedString) = match (&shown, pv.count) {
-            (Some(b), 1) => (self.bookmark_icon(b, p, cx).0, b.name().to_string().into()),
+            (Some(b), 1) => (self.bookmark_icon(b, p, cx).0, shown_name(b, cx).into()),
             (_, count) => (Icon::new(L::Bookmark).size(icon::MD).text_color(p.accent).into_any_element(), crate::i18n::items(count).into()),
         };
         h_flex()
@@ -363,14 +417,15 @@ impl Workspace {
     fn bookmark_button(&mut self, i: usize, b: &Bookmark, slot: Option<(usize, bool)>, m: Measures, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let (icon, picture) = self.bookmark_icon(b, p, cx);
         let is_folder = matches!(b, Bookmark::Folder { .. });
+        let name = shown_name(b, cx);
         let tip: SharedString = match b {
-            Bookmark::Link { target, .. } => target.clone().into(),
-            Bookmark::Folder { children, .. } => t!("{n} yer imi").replace("{n}", &children.len().to_string()).into(),
+            Bookmark::Link { target, .. } => tag_of(b, cx).map_or_else(|| target.clone(), |tag| crate::i18n::td(&tag.name)).into(),
+            Bookmark::Folder { children, .. } => crate::organizer::plural(children.len(), t!("1 yer imi"), t!("{n} yer imi")).into(),
         };
         let accent = p.accent;
         let drag = BookmarkDrag {
             ix: i,
-            name: b.name().to_string().into(),
+            name: name.clone().into(),
             target: if let Bookmark::Link { target, .. } = b { Some(target.clone()) } else { None },
             picture,
             folder: is_folder,
@@ -399,7 +454,7 @@ impl Workspace {
                 }))
                 .child(RenameSize::label(m.text).single(crate::text_menu::input(input).appearance(false)))
                 .into_any_element(),
-            _ => div().max_w(px(180.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(b.name().to_string()).into_any_element(),
+            _ => div().max_w(px(180.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(name).into_any_element(),
         };
         let mut button = h_flex()
             .id(("bookmark", i))
@@ -422,6 +477,7 @@ impl Workspace {
             Some((k, last)) => button
                 .on_drag_move::<BookmarkDrag>(cx.listener(move |this, ev: &DragMoveEvent<BookmarkDrag>, _, cx| this.bookmark_drop_over(k, last, ev.bounds, ev.event.position, cx)))
                 .on_drag_move::<PinDrag>(cx.listener(move |this, ev: &DragMoveEvent<PinDrag>, _, cx| this.bookmark_drop_over(k, last, ev.bounds, ev.event.position, cx)))
+                .on_drag_move::<TagDrag>(cx.listener(move |this, ev: &DragMoveEvent<TagDrag>, _, cx| this.bookmark_drop_over(k, last, ev.bounds, ev.event.position, cx)))
                 .on_drag_move::<ExternalPaths>(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| this.bookmark_drop_over(k, last, ev.bounds, ev.event.position, cx))),
             // else a line where it will go, and the drop is the bookmark's
             None => button
@@ -444,6 +500,12 @@ impl Workspace {
                     cx.stop_propagation();
                     let b = Bookmark::for_path(&d.path);
                     bookmarks::update(cx, move |list| list.insert(i.min(list.len()), b));
+                }))
+                .drag_over::<TagDrag>(move |st, _, _, _| st.border_l_2().border_color(accent))
+                .on_drop(cx.listener(move |_, d: &TagDrag, _, cx| {
+                    cx.stop_propagation();
+                    let b = d.bookmark.clone();
+                    bookmarks::update(cx, move |list| list.insert(i.min(list.len()), b));
                 })),
         };
         button
@@ -462,7 +524,7 @@ impl Workspace {
                     Bookmark::Folder { children, .. } => {
                         let me = cx.entity().downgrade();
                         let pos = point(ev.position().x - px(8.), ev.position().y + px(16.));
-                        crate::fluent_menu::show(Menu { quick: Vec::new(), items: bookmark_items(me, children) }, pos, window, cx);
+                        crate::fluent_menu::show(Menu { quick: Vec::new(), items: bookmark_items(me, children, cx) }, pos, window, cx);
                     }
                 }
             }))
@@ -483,7 +545,7 @@ impl Workspace {
     /// A plain click on a bookmark: in this tab, or in a new one with Settings → "Open bookmarks in a new tab" on (issue 4478).
     fn click_bookmark(&mut self, target: &str, shift: bool, clicks: usize, window: &mut Window, cx: &mut Context<Self>) {
         let on = cx.global::<crate::settings::Settings>().bookmarks_in_new_tab;
-        let in_tab = bookmarks::local_path(target).is_some_and(|path| self.click_opens_tab(on, &Location::Path(path), cx));
+        let in_tab = place_of(target).is_some_and(|loc| self.click_opens_tab(on, &loc, cx));
         // (the second click of a double click: its tab was left behind by the first, and one is enough)
         if in_tab && clicks > 1 {
             return;
@@ -491,32 +553,52 @@ impl Workspace {
         self.open_bookmark(target, in_tab.then_some(shift), window, cx);
     }
 
-    /// Opens a bookmark: a folder in this tab (or a new one), a file with its program, a web address in the browser.
+    /// Opens a bookmark: a folder or a tag in this tab (or a new one), a file with its program, a web address in the browser.
     /// `new_tab`: `None` opens it in the active tab, `Some(shift)` in a new tab placed as the setting says (see `open_tab_as_set`).
     pub(super) fn open_bookmark(&mut self, target: &str, new_tab: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = bookmarks::tag_id(target) {
+            // (the Open / Save dialog has no tabs to add)
+            match new_tab.filter(|_| self.picker.is_none()) {
+                Some(shift) => self.open_tab_as_set(Location::Tag(id), shift, window, cx),
+                None => self.active_tab().update(cx, |tab, cx| tab.open_place(Location::Tag(id), cx)),
+            }
+            return;
+        }
         match bookmarks::local_path(target) {
             Some(path) => {
+                // The Open / Save dialog has no tabs to add, and a file there is what is being chosen, not something to start.
+                let dialog = self.picker.is_some();
+                let new_tab = new_tab.filter(|_| !dialog);
                 // Probe and shell-open off the UI thread so unreachable shares or slow disks never freeze the window.
                 let target_tab = new_tab.is_none().then(|| {
                     let tab = self.active_tab();
                     (tab.downgrade(), tab.read(cx).location().clone())
                 });
                 let probe = path.clone();
-                let opened = cx.background_spawn(async move {
-                    if probe.is_file() {
+                let is_file = cx.background_spawn(async move {
+                    let is_file = probe.is_file();
+                    if is_file && !dialog {
                         if let Err(e) = rf_win::shell::open(&probe) {
                             log::warn!("bookmark: {e:#}");
                         }
-                        true
-                    } else {
-                        false
                     }
+                    is_file
                 });
                 cx.spawn_in(window, async move |this, cx| {
-                    if opened.await {
+                    let is_file = is_file.await;
+                    if is_file && !dialog {
                         return;
                     }
                     let _ = this.update_in(cx, |ws, window, cx| {
+                        if is_file {
+                            if let Some((tab, start_loc)) = target_tab
+                                && let Some(tab) = tab.upgrade()
+                                && tab.read(cx).location() == &start_loc
+                            {
+                                crate::picker::pick_address_file(ws, tab, path, window, cx);
+                            }
+                            return;
+                        }
                         let loc = Location::Path(path);
                         if let Some(shift) = new_tab {
                             ws.open_tab_as_set(loc, shift, window, cx);
@@ -561,7 +643,7 @@ impl Workspace {
                 v.push(Item::action(t!("Aç"), icon(L::SquareArrowOutUpRight), move |w, cx| {
                     let _ = m.update(cx, |ws, cx| ws.open_bookmark(&t, None, w, cx));
                 }));
-                if bookmarks::local_path(target).is_some() {
+                if place_of(target).is_some() {
                     let (m, t) = (me.clone(), target.clone());
                     v.push(Item::action(t!("Yeni sekmede aç"), icon(L::Plus), move |w, cx| {
                         let _ = m.update(cx, |ws, cx| ws.open_bookmark(&t, Some(false), w, cx));
@@ -649,7 +731,7 @@ impl Workspace {
 
     /// Puts a text field in the place of bookmark `i`'s name: Enter, or a click elsewhere, keeps what was typed.
     fn start_bookmark_rename(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let name = bookmarks::items(cx).get(i).map(|b| b.name().to_string()).unwrap_or_default();
+        let name = bookmarks::items(cx).get(i).map(|b| shown_name(b, cx)).unwrap_or_default();
         let input = cx.new(|cx| InputState::new(window, cx));
         input.update(cx, |st, cx| st.set_value(name, window, cx));
         let sub = cx.subscribe_in(&input, window, |_, input, ev: &InputEvent, _, cx| {
@@ -670,7 +752,9 @@ impl Workspace {
     fn finish_bookmark_rename(&mut self, typed: String, cx: &mut Context<Self>) {
         let Some((i, _, _)) = self.bookmark_rename.take() else { return };
         let name = typed.trim().to_string();
-        if !name.is_empty() {
+        // (left as it was: a tag's bookmark keeps the tag's own name, and with it follows a rename)
+        let as_shown = bookmarks::items(cx).get(i).is_some_and(|b| shown_name(b, cx) == name);
+        if !name.is_empty() && !as_shown {
             bookmarks::update(cx, move |b| match b.get_mut(i) {
                 Some(Bookmark::Link { name: n, .. } | Bookmark::Folder { name: n, .. }) => *n = name,
                 None => {}
@@ -747,20 +831,26 @@ fn bookmarks_that_fit(edges: &[Option<Pixels>], right: Pixels, overflow: Pixels)
 }
 
 /// A folder of bookmarks as the rows of its menu (its folders as submenus).
-fn bookmark_items(me: WeakEntity<Workspace>, list: &[Bookmark]) -> Vec<Item> {
+fn bookmark_items(me: WeakEntity<Workspace>, list: &[Bookmark], cx: &App) -> Vec<Item> {
     if list.is_empty() {
         return vec![Item::action(t!("Boş"), MenuIcon::None, |_, _| {}).enabled(false)];
     }
     list.iter()
         .map(|b| match b {
-            Bookmark::Link { name, target } => {
+            Bookmark::Link { target, .. } => {
                 let (m, t) = (me.clone(), target.clone());
-                let icon = if bookmarks::local_path(target).is_some() { MenuIcon::Lucide(L::Folder) } else { MenuIcon::Lucide(L::Globe) };
-                Item::action(name.clone(), icon, move |w, cx| {
+                let icon = match tag_of(b, cx) {
+                    Some(tag) => MenuIcon::Dot(crate::tags::color(tag.color)),
+                    // (a tag that is not there any more)
+                    None if bookmarks::tag_id(target).is_some() => MenuIcon::Lucide(L::Tag),
+                    None if bookmarks::local_path(target).is_some() => MenuIcon::Lucide(L::Folder),
+                    None => MenuIcon::Lucide(L::Globe),
+                };
+                Item::action(shown_name(b, cx), icon, move |w, cx| {
                     let _ = m.update(cx, |ws, cx| ws.click_bookmark(&t, false, 1, w, cx));
                 })
             }
-            Bookmark::Folder { name, children } => Item::sub(name.clone(), MenuIcon::Lucide(L::Folder), bookmark_items(me.clone(), children)),
+            Bookmark::Folder { name, children } => Item::sub(name.clone(), MenuIcon::Lucide(L::Folder), bookmark_items(me.clone(), children, cx)),
         })
         .collect()
 }

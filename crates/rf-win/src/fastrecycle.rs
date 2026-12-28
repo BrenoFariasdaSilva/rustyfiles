@@ -25,7 +25,7 @@ use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, MOVE_FILE_FLAGS
 use windows::core::PCWSTR;
 
 use crate::fileops::Tracker;
-use crate::wide::{long_path, wide};
+use crate::wide::{exact, long_path, wide};
 
 /// The `$I` file's content for an item of `size` bytes that came from `original`, recycled at `deleted` (FILETIME).
 pub fn info_bytes(size: u64, deleted: u64, original: &str) -> Vec<u8> {
@@ -42,9 +42,11 @@ pub fn info_bytes(size: u64, deleted: u64, original: &str) -> Vec<u8> {
 }
 
 /// The name an item gets in the bin, from six characters: `$R` + them + the item's extension (as Windows names them; a folder
-/// with a dot in its name keeps that "extension" too).
+/// with a dot in its name keeps that "extension" too). A dot or a space at the end stays out of them: the bin's items are looked up
+/// by plain paths, which lose it, and then an item recycled as `$RABC123.` was not found again (Ctrl+Z said it was not in the bin).
 pub fn bin_names(item: &Path, six: &str) -> (String, String) {
     let ext = item.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let ext = ext.trim_end_matches(['.', ' ']);
     (format!("$R{six}{ext}"), format!("$I{six}{ext}"))
 }
 
@@ -75,7 +77,7 @@ fn attrs_of(m: &std::fs::Metadata) -> u32 {
 /// Bytes in a file or a folder and everything under it (links and junctions are not followed: their targets are not moved).
 /// The second answer says whether the item or anything under it lives only in the cloud. Such a folder is not entered.
 fn size_of(p: &Path) -> (u64, bool) {
-    let Ok(m) = std::fs::symlink_metadata(p) else { return (0, false) };
+    let Ok(m) = std::fs::symlink_metadata(exact(p)) else { return (0, false) };
     let cloud = online_only(attrs_of(&m));
     if !m.is_dir() || cloud {
         return (m.len(), cloud);
@@ -84,14 +86,14 @@ fn size_of(p: &Path) -> (u64, bool) {
     let mut cloud = false;
     let mut stack = vec![p.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(exact(&dir)) else { continue };
         for e in rd.flatten() {
             // (on Windows the entry's metadata comes from the directory listing itself: no extra call per file)
             let Ok(m) = e.metadata() else { continue };
             let entry_cloud = online_only(attrs_of(&m));
             cloud |= entry_cloud;
             if m.is_dir() && !m.file_type().is_symlink() && !entry_cloud {
-                stack.push(e.path());
+                stack.push(dir.join(e.file_name()));
             } else {
                 total += m.len();
             }
@@ -103,12 +105,12 @@ fn size_of(p: &Path) -> (u64, bool) {
 /// [`size_of`] with a folder's subfolders shared among a few threads (20 subfolders of 1,000 files: 4.5 ms on one thread, 2.1 ms
 /// on eight).
 pub(crate) fn size_of_parallel(p: &Path) -> (u64, bool) {
-    let Ok(m) = std::fs::symlink_metadata(p) else { return (0, false) };
+    let Ok(m) = std::fs::symlink_metadata(exact(p)) else { return (0, false) };
     let cloud = online_only(attrs_of(&m));
     if !m.is_dir() || cloud {
         return (m.len(), cloud);
     }
-    let Ok(rd) = std::fs::read_dir(p) else { return (0, false) };
+    let Ok(rd) = std::fs::read_dir(exact(p)) else { return (0, false) };
     let mut total = 0;
     let mut cloud = false;
     let mut dirs = Vec::new();
@@ -117,7 +119,7 @@ pub(crate) fn size_of_parallel(p: &Path) -> (u64, bool) {
         let entry_cloud = online_only(attrs_of(&m));
         cloud |= entry_cloud;
         if m.is_dir() && !m.file_type().is_symlink() && !entry_cloud {
-            dirs.push(e.path());
+            dirs.push(p.join(e.file_name()));
         } else {
             total += m.len();
         }
@@ -164,18 +166,19 @@ fn record_size(path: &Path) -> Option<u64> {
 /// Bytes in the bin folder `bin` (this user's on one drive): each `$R` item's size. A `$R` file is the item itself, so its size
 /// comes from the directory listing; only a `$R` folder's record is read (`$I`, at byte 8). On a bin of 90,000 files that was
 /// 9,000 reads instead of all 90,000 (the old way opened every `$I` record: 54 s on a slow D: here). A `$R` folder without a
-/// record is walked, and a record whose `$R` item is gone still counts, as before. `None` when the folder can't be read.
+/// record is walked. A loose `$I` describes an item that is gone (issue 3183). Its old size could fill an empty bin.
 fn held_in(bin: &Path) -> Option<u64> {
     let rd = std::fs::read_dir(bin).ok()?;
     let mut records: HashMap<String, PathBuf> = HashMap::new();
     let mut items: Vec<(String, PathBuf, bool, u64)> = Vec::new();
-    for e in rd.flatten() {
+    for e in rd {
+        let e = e.ok()?;
         let name = e.file_name();
         let name = name.to_string_lossy();
         if let Some(key) = name.strip_prefix("$I") {
             records.insert(key.to_string(), e.path());
         } else if let Some(key) = name.strip_prefix("$R") {
-            let Ok(m) = e.metadata() else { continue };
+            let m = e.metadata().ok()?;
             items.push((key.to_string(), e.path(), m.is_dir(), m.len()));
         }
     }
@@ -197,9 +200,6 @@ fn held_in(bin: &Path) -> Option<u64> {
     for dir in walked {
         total += size_of(&dir).0;
     }
-    for record in records.into_values() {
-        total += record_size(&record).unwrap_or(0);
-    }
     Some(total)
 }
 
@@ -213,10 +213,17 @@ pub fn set_cache_file(path: PathBuf) {
     let _ = CACHE_FILE.set(Some(path));
 }
 
+// Old totals include loose records and can outlive an update without the bin's time changing.
+const CACHE_HEADER: &str = "v2";
+
 fn load_cache(path: &Path) -> HashMap<String, (u128, u64)> {
     let mut map = HashMap::new();
     let Ok(text) = std::fs::read_to_string(path) else { return map };
-    for line in text.lines() {
+    let mut lines = text.lines();
+    if lines.next() != Some(CACHE_HEADER) {
+        return map;
+    }
+    for line in lines {
         let mut fields = line.split('\t');
         let (Some(key), Some(stamp), Some(bytes), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else { continue };
         if let (Ok(stamp), Ok(bytes)) = (stamp.parse::<u128>(), bytes.parse::<u64>()) {
@@ -227,7 +234,7 @@ fn load_cache(path: &Path) -> HashMap<String, (u128, u64)> {
 }
 
 fn save_cache(path: &Path, map: &HashMap<String, (u128, u64)>) {
-    let mut text = String::new();
+    let mut text = format!("{CACHE_HEADER}\n");
     for (key, (stamp, bytes)) in map {
         text.push_str(&format!("{key}\t{stamp}\t{bytes}\n"));
     }
@@ -422,7 +429,7 @@ struct Done {
 /// One item: its `$I` written first, then the item renamed to its `$R` name; when the rename fails the `$I` goes again and
 /// `None` says the engine is to try.
 fn recycle_one(p: &Path, original: &str, size: u64, deleted: u64, bin: &Path, seed: &mut u64) -> Option<Done> {
-    let is_dir = std::fs::symlink_metadata(p).ok()?.is_dir();
+    let is_dir = std::fs::symlink_metadata(exact(p)).ok()?.is_dir();
     for _ in 0..20 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let (r, i) = bin_names(p, &six_of(*seed >> 16));
@@ -483,6 +490,10 @@ pub(crate) fn notify_bin() {
 /// Tells open folder windows (Explorer's, the desktop) that the item is gone, as the engine does.
 fn notify_gone(p: &Path, is_dir: bool) {
     use windows::Win32::UI::Shell::{SHCNE_DELETE, SHCNE_RMDIR, SHCNF_PATHW, SHChangeNotify};
+    // (the shell would take the item beside it off its lists: it reads the folder again instead)
+    if matches!(exact(p), std::borrow::Cow::Owned(_)) {
+        return p.parent().map(crate::shell::notify_updated).unwrap_or_default();
+    }
     let w = wide(p);
     unsafe { SHChangeNotify(if is_dir { SHCNE_RMDIR } else { SHCNE_DELETE }, SHCNF_PATHW, Some(w.as_ptr().cast()), None) };
 }
@@ -503,7 +514,11 @@ mod tests {
         std::fs::write(dir.join("$RDEF456").join("inside.bin"), [0u8; 3]).unwrap();
         std::fs::write(dir.join("$IDEF456"), super::info_bytes(2500, 0, r"C:\b")).unwrap();
         std::fs::write(dir.join("$IGHI789"), super::info_bytes(300, 0, r"C:\c")).unwrap();
-        assert_eq!(super::held_in(&dir), Some(3800), "files from their $R listing, folders and loose records from their $I record");
+        assert_eq!(super::held_in(&dir), Some(3500), "only the two items still there count");
+        std::fs::create_dir(dir.join("$RJKL012")).unwrap();
+        std::fs::write(dir.join("$RJKL012").join("inside.bin"), [0u8; 17]).unwrap();
+        assert_eq!(super::held_in(&dir), Some(3517), "a folder without a record still takes space");
+        assert!(dir.join("$IGHI789").exists(), "measuring leaves loose records alone");
         let tree = dir.join("tree");
         for f in 0..5 {
             let d = tree.join(format!("part {f}"));
@@ -528,7 +543,9 @@ mod tests {
         super::save_cache(&path, &map);
         assert!(!path.with_extension("tmp").exists(), "no temporary file left behind");
         assert_eq!(super::load_cache(&path), map);
-        std::fs::write(&path, "bad line without fields\nd:\\$recycle.bin\\sid\tnotanumber\t5\n").unwrap();
+        std::fs::write(&path, "d:\\$recycle.bin\\sid\t123456789\t42\n").unwrap();
+        assert!(super::load_cache(&path).is_empty(), "recalculate totals from before the update");
+        std::fs::write(&path, format!("{}\nbad line without fields\nd:\\$recycle.bin\\sid\tnotanumber\t5\n", super::CACHE_HEADER)).unwrap();
         assert!(super::load_cache(&path).is_empty(), "bad lines are skipped");
         let _ = std::fs::remove_file(&path);
     }

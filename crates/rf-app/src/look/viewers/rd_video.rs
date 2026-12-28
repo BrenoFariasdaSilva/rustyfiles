@@ -1,4 +1,4 @@
-//! DirectLook's rustdecoder route (opt-in: `RUSTYFILES_RUSTDECODER=1`): MP4 / MOV files with H.264
+//! DirectLook's rustdecoder route (AV1 past what the CPU plays, else opt-in: `RUSTYFILES_RUSTDECODER=1`): MP4 / MOV files with H.264
 //! or HEVC play through `rustdecoder` (own container parser, GPU video decoder, WASAPI sound,
 //! flip-model swap chain) in a popup window owned by the viewer window and placed over the video
 //! area, the way the Media Foundation route does it. Whatever rustdecoder cannot open falls back
@@ -36,7 +36,7 @@ pub enum WindowEvent {
     Closed,
 }
 
-/// The route is on only when `RUSTYFILES_RUSTDECODER=1`.
+/// The route is on for every file only when `RUSTYFILES_RUSTDECODER=1`.
 pub fn enabled() -> bool {
     std::env::var("RUSTYFILES_RUSTDECODER").is_ok_and(|v| v == "1")
 }
@@ -92,6 +92,15 @@ pub struct RdVideo {
     win: Option<VideoWindow>,
 }
 
+/// The windows of the videos that are open, for the tooltips drawn under them ([`open_windows`]).
+#[cfg(windows)]
+static OPEN: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+pub fn open_windows() -> Vec<isize> {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 #[cfg(windows)]
 impl RdVideo {
     /// Opens `path` into a popup owned by `owner` (an HWND) at `rect` (left, top, right, bottom,
@@ -126,6 +135,7 @@ impl RdVideo {
         if !st.has_audio && !st.audio_note.is_empty() && st.audio_note != "no audio track" {
             log::warn!("directlook: no sound for {}: {}", path.display(), st.audio_note);
         }
+        OPEN.lock().unwrap_or_else(|e| e.into_inner()).push(win.hwnd());
         Ok(RdVideo { win: Some(win) })
     }
 
@@ -171,6 +181,7 @@ impl RdVideo {
 impl Drop for RdVideo {
     fn drop(&mut self) {
         if let Some(w) = self.win.take() {
+            OPEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| *h != w.hwnd());
             w.set_visible(false);
             let _ = std::thread::Builder::new().name("rd-video-teardown".into()).spawn(move || drop(w));
         }

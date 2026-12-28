@@ -217,6 +217,12 @@ fn shell_ask(need: u32) -> u32 {
     if need > SHELL_OK_PX { 256 } else { need }
 }
 
+/// An icon file on another computer, also one a pin saved by an earlier version still names: never opened, at any size
+/// (`folder_custom::icon_on_another_computer`).
+fn remote_resource(src: &IconSource) -> bool {
+    matches!(src, IconSource::Resource { file, .. } if crate::folder_custom::icon_on_another_computer(file, None))
+}
+
 /// The best picture one source has for an icon that needs `need` px, as it is stored (not resampled).
 pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
     // The shared LibreOffice process is not the module launcher. Asking the shell
@@ -226,6 +232,7 @@ pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
         anyhow::ensure!(!crate::folder_custom::icon_on_another_computer(path, None), "remote icon");
         return fetch(&IconSource::File(path.with_file_name("soffice.exe")), need);
     }
+    anyhow::ensure!(!remote_resource(src), "the icon file is on another computer");
     let shell = |used: Used| super::icons::raw_icon(src, shell_ask(need)).map(|b| (b, used));
     match src {
         IconSource::Packaged(id) => match package_logo(id, need) {
@@ -250,6 +257,9 @@ pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
 /// shell could answer (a place, a program up to 48 px, a package whose files cannot be read). The probe counts with it, because the
 /// shell route needs the shell thread's window and is not worth starting to count. The size is the picture's own side.
 pub fn fetch_without_shell(src: &IconSource, need: u32) -> Option<(Used, u32)> {
+    if remote_resource(src) {
+        return None;
+    }
     match src {
         IconSource::Packaged(id) => package_logo(id, need).map(|l| (Used::PackageAsset, l.bgra.width)),
         IconSource::File(p) if need > SHELL_OK_PX => from_file(p, 0, need).map(|(b, u)| (u, b.width.max(b.height))),
@@ -642,6 +652,18 @@ mod tests {
         assert_eq!(rank(&[]), Vec::<usize>::new());
         // an item with only its own icon keeps it
         assert_eq!(rank(&[IconSource::File("a.exe".into())]), vec![0]);
+    }
+
+    #[test]
+    fn an_icon_file_on_another_computer_is_not_opened_at_any_size() {
+        // (there on this disk, and refused by the same rule as a share: no network needed)
+        let far = IconSource::Resource { file: r"\\.\C:\Windows\System32\shell32.dll".into(), index: 3 };
+        let near = IconSource::Resource { file: r"C:\Windows\System32\shell32.dll".into(), index: 3 };
+        for need in [32, 64, 96] {
+            assert!(fetch(&far, need).is_err(), "{need}");
+            assert!(fetch_without_shell(&far, need).is_none(), "{need}");
+        }
+        assert!(fetch(&near, 64).is_ok());
     }
 
     fn group_bytes(entries: &[(u8, u8, u16, u16)]) -> Vec<u8> {

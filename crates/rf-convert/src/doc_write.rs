@@ -164,6 +164,13 @@ fn md_span(s: &Span, before: Option<char>, after: Option<char>) -> String {
     } else if s.italic {
         body = format!("*{body}*");
     }
+    if s.strike {
+        // (the same for the two `~`; inside them stand the marks of the look, which are signs too)
+        let marked = s.bold || s.italic || s.code;
+        let (first, last) = (marked || sign(first), marked || sign(last));
+        let beside = s.link.is_none() && ((lead.is_empty() && (before == Some('~') || first && letter(before))) || (trail.is_empty() && last && letter(after)));
+        body = if beside { format!("<del>{body}</del>") } else { format!("~~{body}~~") };
+    }
     if let Some(url) = &s.link {
         let url = if url.contains([' ', '(', ')']) { format!("<{}>", url.replace('>', "%3E")) } else { url.clone() };
         body = format!("[{body}]({url})");
@@ -301,6 +308,9 @@ fn html_spans(spans: &[Span]) -> String {
         }
         if s.bold {
             t = format!("<strong>{t}</strong>");
+        }
+        if s.strike {
+            t = format!("<del>{t}</del>");
         }
         if let Some(url) = s.link.as_ref().filter(|u| safe_href(u)) {
             t = format!("<a href=\"{}\">{t}</a>", escape_html(url));
@@ -458,6 +468,9 @@ impl DocxOut {
         }
         if s.italic {
             props.push_str("<w:i/>");
+        }
+        if s.strike {
+            props.push_str("<w:strike/>");
         }
         if s.code {
             props.push_str("<w:sz w:val=\"20\"/>");
@@ -993,6 +1006,30 @@ mod tests {
         let t = txt(&d, &mut notes);
         assert!(t.contains("[red]"));
         assert_eq!(notes, ["1 picture is not carried into plain text"]);
+    }
+
+    #[test]
+    fn crossed_out_words_stay_crossed_out() {
+        let span = |t: &str, bold: bool, strike: bool| Span { text: t.into(), bold, strike, ..Span::default() };
+        let look = |v: &[Span]| -> Vec<(char, bool, bool)> { v.iter().flat_map(|s| s.text.chars().filter(|c| *c != ' ').map(|c| (c, s.bold, s.strike)).collect::<Vec<_>>()).collect() };
+        let first = |d: &Document| match &d.blocks[0] {
+            Block::Para(s) => look(s),
+            other => panic!("{other:?}"),
+        };
+        for spans in [
+            vec![span("Price: ", false, false), span("20 euros", false, true), span(" 15 euros", false, false)],
+            vec![span("one", false, true), span("two", true, true), span("three", false, true)],
+            vec![span("un", false, false), span("(do)", false, true), span("ne", false, false)],
+            vec![span("a", false, false), span("b", true, true), span("c", true, false)],
+        ] {
+            let (d, notes) = (Document { blocks: vec![Block::Para(spans.clone())], ..Document::default() }, &mut Vec::new());
+            let md = markdown(&d, notes);
+            assert_eq!(first(&doc_read::markdown(&md, None)), look(&spans), "{md}");
+            assert_eq!(first(&doc_read::html(&html(&d), None)), look(&spans));
+            assert_eq!(first(&doc_read::docx(&docx(&d, notes).unwrap()).unwrap()), look(&spans));
+        }
+        assert_eq!(first(&doc_read::markdown("~~old~~ <del>**older**</del> new\n", None)), look(&[span("old", false, true), span("older", true, true), span("new", false, false)]));
+        assert_eq!(first(&doc_read::html("<p><s>a</s><strike>b</strike><del>c</del><ins>d</ins></p>", None)), look(&[span("abc", false, true), span("d", false, false)]));
     }
 
     #[test]

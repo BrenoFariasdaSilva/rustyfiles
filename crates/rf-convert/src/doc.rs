@@ -115,6 +115,8 @@ pub struct Span {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
+    /// Crossed out: words that no longer count.
+    pub strike: bool,
     pub link: Option<String>,
 }
 
@@ -580,5 +582,15 @@ text ![a picture](pic.png) and ![web](https://example.com/x.png)
         let drm = fonts_only.replace("http://www.idpf.org/2008/embedding", "http://www.w3.org/2001/04/xmlenc#aes128-cbc");
         let e = crate::doc_read::epub(&build(Some(&drm))).unwrap_err();
         assert!(format!("{e:#}").contains("protected"), "{e:#}");
+    }
+
+    #[test]
+    fn crossed_out_words_of_an_odt_file_stay_crossed_out() {
+        use std::io::Write;
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(br#"<o:document-content xmlns:o="o" xmlns:t="t" xmlns:s="s"><s:style s:name="T1"><s:text-properties s:text-line-through-style="solid"/></s:style><s:style s:name="T2"><s:text-properties s:text-line-through-style="none"/></s:style><o:body><o:text><t:p><t:span t:style-name="T1">20</t:span><t:span t:style-name="T2"> 15</t:span></t:p></o:text></o:body></o:document-content>"#).unwrap();
+        let doc = crate::doc_read::odt(&z.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(doc.blocks, [Block::Para(vec![Span { text: "20".into(), strike: true, ..Span::default() }, Span::plain(" 15")])]);
     }
 }

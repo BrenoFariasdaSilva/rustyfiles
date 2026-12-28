@@ -745,6 +745,27 @@ fn double_byte(byte: u8, codepage: u32) -> Option<(&'static encoding_rs::Encodin
     Some((enc, (0x81..=0xFE).contains(&byte) && !(codepage == 932 && (0xA0..=0xDF).contains(&byte))))
 }
 
+/// The code page of an RTF font's `\fcharsetN`. `None` where the document's own one stays: Western (0), the default (1), and the fonts
+/// of symbols (2).
+fn charset_codepage(charset: i32) -> Option<u32> {
+    Some(match charset {
+        128 => 932,
+        129 => 949,
+        134 => 936,
+        136 => 950,
+        161 => 1253,
+        162 => 1254,
+        163 => 1258,
+        177 => 1255,
+        178 => 1256,
+        186 => 1257,
+        204 => 1251,
+        222 => 874,
+        238 => 1250,
+        _ => return None,
+    })
+}
+
 /// Groups whose content is not the document's text.
 const RTF_SKIP: &[&str] = &[
     "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "header", "footer", "headerl", "headerr", "footerl", "footerr", "footnote", "themedata", "colorschememapping",
@@ -761,10 +782,19 @@ fn rtf(bytes: &[u8]) -> String {
         skip: bool,
         /// How many characters follow a `\uN` for readers that don't know Unicode.
         uc: usize,
+        /// The font in use, by its number in the font table; `None` is the document's own one.
+        font: Option<i32>,
+        /// The text is hidden, or was deleted while Word kept track of changes: Word shows neither on the page.
+        hidden: bool,
+        deleted: bool,
     }
     let mut stack: Vec<State> = Vec::new();
-    let mut st = State { bold: false, italic: false, skip: false, uc: 1 };
+    let mut st = State { bold: false, italic: false, skip: false, uc: 1, font: None, hidden: false, deleted: false };
     let mut codepage = 1252u32;
+    // the code pages of the fonts that name a script: WordPad writes the bytes of a Russian text in the one of its font, whatever the
+    // document says at its start
+    let mut fonts: std::collections::HashMap<i32, u32> = std::collections::HashMap::new();
+    let mut default_font = 0;
     let mut out = String::new();
     let mut para = Para::default();
     let mut pending_skip = 0usize;
@@ -775,7 +805,7 @@ fn rtf(bytes: &[u8]) -> String {
     let n = bytes.len();
     macro_rules! put {
         ($s:expr) => {
-            if !st.skip {
+            if !(st.skip || st.hidden || st.deleted) {
                 if pending_skip > 0 {
                     pending_skip -= 1;
                 } else {
@@ -788,8 +818,9 @@ fn rtf(bytes: &[u8]) -> String {
         ($b:expr) => {{
             let b: u8 = $b;
             let mut buf = [0u8; 4];
+            let codepage = fonts.get(&st.font.unwrap_or(default_font)).copied().unwrap_or(codepage);
             match double_byte(b, codepage) {
-                _ if st.skip => {}
+                _ if st.skip || st.hidden || st.deleted => {}
                 _ if pending_skip > 0 => pending_skip -= 1,
                 Some((enc, _)) if lead.is_some() => put!(&enc.decode_without_bom_handling(&[lead.take().unwrap_or(0), b]).0),
                 Some((_, true)) => lead = Some(b),
@@ -840,11 +871,23 @@ fn rtf(bytes: &[u8]) -> String {
                                 push_block(&mut out, &done);
                             }
                         }
+                        // so many bytes of a picture follow as they are: a brace among them is not the end of a group
+                        "bin" => i = i.saturating_add(num.unwrap_or(0).max(0) as usize).min(n),
                         "line" => put!("\n"),
                         "tab" | "cell" => put!("\t"),
                         "b" => st.bold = num != Some(0),
                         "i" => st.italic = num != Some(0),
-                        "plain" => (st.bold, st.italic) = (false, false),
+                        "plain" => (st.bold, st.italic, st.font, st.hidden, st.deleted) = (false, false, None, false, false),
+                        "v" => st.hidden = num != Some(0),
+                        "deleted" => st.deleted = num != Some(0),
+                        "deff" => default_font = num.unwrap_or(0),
+                        // (in the font table too, where it says which font the rest is about)
+                        "f" => st.font = num,
+                        "fcharset" => {
+                            if let (Some(font), Some(page)) = (st.font, num.and_then(charset_codepage)) {
+                                fonts.insert(font, page);
+                            }
+                        }
                         "ansicpg" => codepage = num.unwrap_or(1252).max(0) as u32,
                         "uc" => st.uc = num.unwrap_or(1).max(0) as usize,
                         "u" => {
@@ -864,7 +907,7 @@ fn rtf(bytes: &[u8]) -> String {
                                     let mut b = [0u8; 4];
                                     put!(ch.encode_utf8(&mut b));
                                 }
-                                if !st.skip {
+                                if !(st.skip || st.hidden || st.deleted) {
                                     pending_skip = st.uc;
                                 }
                             }
@@ -872,6 +915,9 @@ fn rtf(bytes: &[u8]) -> String {
                         "emdash" => put!("—"),
                         "endash" => put!("–"),
                         "bullet" => put!("•"),
+                        "emspace" => put!("\u{2003}"),
+                        "enspace" => put!("\u{2002}"),
+                        "qmspace" => put!("\u{2005}"),
                         "lquote" => put!("‘"),
                         "rquote" => put!("’"),
                         "ldblquote" => put!("“"),
@@ -892,6 +938,8 @@ fn rtf(bytes: &[u8]) -> String {
                         // "\*": a group newer readers know and older ones are told to ignore
                         b'*' => st.skip = true,
                         b'~' => put!("\u{a0}"),
+                        // a hyphen at which the line must not break ("\-" is one that only shows at the end of a line)
+                        b'_' => put!("-"),
                         b'\\' | b'{' | b'}' => {
                             let s = [c];
                             put!(std::str::from_utf8(&s).unwrap_or(""));
@@ -1323,11 +1371,32 @@ mod tests {
     }
 
     #[test]
+    fn rtf_steps_over_the_bytes_of_a_picture() {
+        assert_eq!(rtf(b"{\\rtf1\\ansi before {\\pict\\wmetafile8\\bin12 }}\\b x}\x00{\xff\\y}after}"), "before after\n\n");
+        // a picture that says it is longer than the file
+        assert_eq!(rtf(br"{\rtf1\ansi text{\pict\bin2000000000 abc}}"), "text\n\n");
+    }
+
+    #[test]
+    fn rtf_leaves_out_what_word_does_not_show() {
+        assert_eq!(rtf(br"{\rtf1\ansi price {\v internal \u351?\'e9 note}100\v secret\v0  EUR}"), "price 100 EUR\n\n");
+        assert_eq!(rtf(br"{\rtf1\ansi {\deleted\revauthdel1 old }{\revised new} text}"), "new text\n\n");
+        // \plain ends it too, and a paragraph that follows is there
+        assert_eq!(rtf(br"{\rtf1\ansi a\v b\plain c\par d}"), "ac\n\nd\n\n");
+    }
+
+    #[test]
     fn rtf_becomes_markdown() {
         let src = br"{\rtf1\ansi\ansicpg1254\deff0{\fonttbl{\f0 Arial;}}{\colortbl;\red0\green0\blue0;}{\*\generator Riched20;}\pard Merhaba {\b kal\'fdn} ve {\i e\u287?ik}\par \'dd\'fe \u8364?5 \{tamam\}\line ikinci sat\u305?r\par}";
         let md = rtf(src);
         assert_eq!(md, "Merhaba **kalın** ve *eğik*\n\nİş €5 {tamam}  \nikinci satır\n\n");
         assert_eq!(kind_of("rtf", br"{\rtf1\ansi"), Some(Kind::Rtf));
+    }
+
+    #[test]
+    fn rtf_keeps_the_hyphens_and_spaces_that_do_not_break() {
+        assert_eq!(rtf(br"{\rtf1\ansi e\_mail, 0532\_123, co\-operate}"), "e-mail, 0532-123, cooperate\n\n");
+        assert_eq!(rtf(br"{\rtf1\ansi a\emspace b\enspace c\qmspace d}"), "a\u{2003}b\u{2002}c\u{2005}d\n\n");
     }
 
     #[test]
@@ -1341,6 +1410,18 @@ mod tests {
         assert_eq!(rtf(b"{\\rtf1\\ansi\\ansicpg950 \xa4\xa4\xa4\xe5}"), "中文\n\n");
         // with both of them, the stand-in of two bytes is left out whole
         assert_eq!(rtf(br"{\rtf1\ansi\ansicpg932\uc2 \u26085\'93\'fa\u26412\'96\'7b.}"), "日本.\n\n");
+    }
+
+    #[test]
+    fn rtf_letters_are_read_as_their_font_has_them() {
+        // as WordPad writes it: the document is Western, the Russian and Greek words are in fonts of their own
+        let fonts = r"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fnil\fcharset0 Calibri;}{\f1\fnil\fcharset204 Calibri;}{\f2\fnil\fcharset161 Calibri;}{\f3\fnil\fcharset128 MS Gothic;}}";
+        let text = r"\f0 caf\'e9 \f1\'cf\'f0\'e8\'e2\'e5\'f2 {\f2\'e1\'e2} \'e4\'e0 \f3\'93\'fa\plain  \'e9}";
+        assert_eq!(rtf(format!("{fonts}{text}").as_bytes()), "café Привет αβ да 日 é\n\n");
+        // the font the document starts with
+        assert_eq!(rtf(br"{\rtf1\ansi\deff3{\fonttbl{\f3\fcharset238 Arial;}}\'b3\'f3d\'9f}"), "łódź\n\n");
+        // a Western font leaves the document's code page alone
+        assert_eq!(rtf(br"{\rtf1\ansi\ansicpg1254{\fonttbl{\f0\fcharset0 Arial;}}\f0 \'fe}"), "ş\n\n");
     }
 
     #[test]

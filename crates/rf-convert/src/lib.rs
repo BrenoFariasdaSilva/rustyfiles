@@ -636,9 +636,9 @@ mod tests {
 
     #[test]
     fn the_target_name_is_the_sources_name_with_the_new_extension() {
-        assert_eq!(target_name(Path::new(r"C:\p\IMG_0001.HEIC"), "jpg"), "IMG_0001.jpg");
+        assert_eq!(target_name(Path::new("p/IMG_0001.HEIC"), "jpg"), "IMG_0001.jpg");
         assert_eq!(target_name(Path::new("a.b.png"), "webp"), "a.b.webp");
-        assert_eq!(ext_of(Path::new(r"C:\p\IMG_0001.HEIC")), "heic");
+        assert_eq!(ext_of(Path::new("p/IMG_0001.HEIC")), "heic");
         assert_eq!(ext_of(Path::new("noext")), "");
     }
 }

@@ -1160,7 +1160,7 @@ pub mod drives {
             }
         }
         pub fn used_fraction(&self) -> f32 {
-            if self.total == 0 { return 0.0; }
+            if self.total == 0 || self.no_media { return 0.0; }
             (self.total.saturating_sub(self.free) as f64 / self.total as f64) as f32
         }
     }
@@ -1186,6 +1186,8 @@ pub mod drives {
 
     /// The mounted and mountable volumes (crate::devices: sysfs, udev and mountinfo).
     pub fn list_drives() -> Vec<Drive> { crate::devices::drives().into_iter().map(|(d, _)| d).collect() }
+    /// Mounts an unmounted block device volume (`/dev/<dev>`) through udisks2 and returns its real mount point.
+    pub fn mount(path: &Path) -> anyhow::Result<Option<PathBuf>> { crate::devices::mount_for(path) }
 
     pub fn share_label(_share: &str) -> Option<String> { None }
     pub fn mapped_label(_share: &str) -> Option<String> { None }
@@ -1301,6 +1303,18 @@ pub mod editors {
             .collect()
     }
 
+    /// The editors found by name, then the others that a `.desktop` file describes (a text editor or an IDE that opens folders), each
+    /// program once.
+    fn with_desktop_files(mut list: Vec<Editor>, path: &std::ffi::OsStr) -> Vec<Editor> {
+        let same = |a: &Path, b: &Path| a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
+        for (name, exe) in crate::editor_entries::found(path) {
+            if !list.iter().any(|e| same(&e.exe, &exe)) {
+                list.push(Editor { name, exe });
+            }
+        }
+        list
+    }
+
     /// The editors as last found, and whether that was just now. Never waits.
     pub fn peek() -> (Vec<Editor>, bool) {
         let found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
@@ -1309,7 +1323,7 @@ pub mod editors {
 
     /// Looks for them again (blocking): whether the list is another one now.
     pub fn refresh() -> bool {
-        let now = std::env::var_os("PATH").map(|p| on_path(&p)).unwrap_or_default();
+        let now = std::env::var_os("PATH").map(|p| with_desktop_files(on_path(&p), &p)).unwrap_or_default();
         let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
         let changed = found.0 != now;
         *found = (now, Some(Instant::now()));
@@ -1431,6 +1445,31 @@ pub mod fastcopy {
         pub files: usize,
         pub done: usize,
     }
+
+    /// The two answers of a job that is carried on, as on Windows ([`resume`] does nothing here yet).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SourceAway {
+        pub at: PathBuf,
+    }
+    impl std::fmt::Display for SourceAway {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} is not there; the job is kept", self.at.display())
+        }
+    }
+    impl std::error::Error for SourceAway {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ItemsGone {
+        pub kind: Transfer,
+        pub items: Vec<PathBuf>,
+        pub maybe_cut: Vec<PathBuf>,
+    }
+    impl std::fmt::Display for ItemsGone {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} items are no longer at the source, the rest was done", self.items.len())
+        }
+    }
+    impl std::error::Error for ItemsGone {}
 
     pub fn on_wsl(_p: &Path) -> bool { false }
     pub fn set_journal_dir(_dir: PathBuf) {}
@@ -1975,6 +2014,9 @@ pub mod fileops {
     }
     /// (Windows only: there a name such as `nul` is a device's; here it is a file like any other)
     pub fn device_named(_p: &Path) -> bool { false }
+    /// (Windows only: here a name that ends with a dot or a space is a name like any other)
+    pub fn refuse_look_alike(_p: &Path) -> anyhow::Result<()> { Ok(()) }
+    pub fn rename_back(path: &Path, new_name: &str) -> anyhow::Result<bool> { rename(path, new_name) }
     /// Gives `path` the name `new_name` in its own folder, as Windows' rename does without a shell window: an item that already
     /// has the name is not replaced (the app asks before; on Linux a change of case only is another name), and a name that would
     /// put the item into another folder is refused. Renaming in a folder, Undo of a rename and the desktop's rename all come here.
@@ -2280,7 +2322,7 @@ pub mod foldersize {
                         s.done.store(true, Ordering::Release);
                         s
                     } else {
-                        Slot { seed: shared_cache().provisional(d), ..Default::default() }
+                        Slot { seed: shared_cache().last_known(d), ..Default::default() }
                     }
                 })
                 .collect();
@@ -2422,6 +2464,12 @@ pub mod foldersize {
         pub fn provisional(&self, dir: &Path) -> Option<FolderSize> {
             let g = self.inner.lock().ok()?;
             g.map.get(dir).filter(|e| e.provisional).map(|e| e.size)
+        }
+
+        /// The last size known for `dir`, measured or remembered (issue 7295).
+        pub fn last_known(&self, dir: &Path) -> Option<FolderSize> {
+            let g = self.inner.lock().ok()?;
+            g.map.get(dir).map(|e| e.size)
         }
 
         pub fn insert(&self, dir: &Path, size: FolderSize) {
@@ -3936,6 +3984,14 @@ pub mod handover {
         dir.join(format!("{app}-{}.sock", unsafe { libc::getuid() }))
     }
 
+    /// Held from the last look for a first instance until this one has its socket. The kernel lets go of it when the process ends, however
+    /// it ends; the file stays. `None` (it cannot be made): the launch goes on without it.
+    fn start_lock(app: &str) -> Option<std::fs::File> {
+        let f = std::fs::File::options().create(true).truncate(false).write(true).open(socket_path(app).with_extension("lock")).ok()?;
+        f.lock().ok()?;
+        Some(f)
+    }
+
     pub struct Ack(Option<UnixStream>);
     impl Ack {
         fn answer(&mut self, word: &str) -> bool {
@@ -3944,6 +4000,9 @@ pub mod handover {
         /// (the return is whether a quit was held back for this request: never here, `Gate::try_leave` holds none back)
         pub fn done(mut self) -> bool { self.answer("ok\n"); false }
         pub fn refuse(mut self) -> bool { trace("first: request refused, the second launch shows it itself"); self.answer("no\n"); false }
+        /// Leaves the second launch waiting until this process has ended: the kernel closes the connection then, which reads as a "no",
+        /// and its next try finds nobody and becomes the first (issue 7293).
+        pub fn until_the_end(self) { std::mem::forget(self); }
     }
     impl Drop for Ack {
         fn drop(&mut self) { let _ = self.answer("ok\n"); }
@@ -3971,14 +4030,32 @@ pub mod handover {
         });
     }
 
-    fn send(app: &str, message: &str, lim: &Limits) -> Option<bool> {
-        let mut s = UnixStream::connect(socket_path(app)).ok()?;
+    fn send(app: &str, message: &str, lim: &Limits) -> Option<bool> { request(app, message, lim).ok()? }
+
+    /// `Ok(None)`: the message went over and no answer came in time. The other one is slow (starting on a busy disk), not gone: a gone
+    /// one closes the connection, which is heard at once.
+    fn request(app: &str, message: &str, lim: &Limits) -> std::io::Result<Option<bool>> {
+        let mut s = UnixStream::connect(socket_path(app))?;
         let _ = s.set_write_timeout(Some(lim.connect));
         let _ = s.set_read_timeout(Some(lim.stall));
-        s.write_all(format!("{}\n", message.replace('\n', " ")).as_bytes()).ok()?;
+        s.write_all(format!("{}\n", message.replace('\n', " ")).as_bytes())?;
         let mut reply = String::new();
-        BufReader::new(&s).read_line(&mut reply).ok()?;
-        Some(reply.trim() == "ok")
+        match BufReader::new(&s).read_line(&mut reply) {
+            Ok(_) => Ok(Some(reply.trim() == "ok")),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether an upgrade put another file in place of the program this process runs. A package replaces the file and leaves the process
+    /// alone, so the old version went on in the background and took every launch of the new one (issue 7293).
+    pub fn program_replaced() -> bool { std::env::current_exe().is_ok_and(|exe| replaced(&exe)) }
+    /// `exe` as /proc/self/exe names it: with " (deleted)" once its file is gone. Without a new file there (an uninstall) there is no
+    /// newer version to leave to.
+    fn replaced(exe: &std::path::Path) -> bool {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let Some(path) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") else { return false };
+        PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())).is_file()
     }
 
     /// Brings the running window forward: Wayland gives no program that right, Hyprland's own command does.
@@ -3993,26 +4070,39 @@ pub mod handover {
     pub fn acquire_in(app: &str, message: &str, lim: &Limits) -> Role {
         // A "no" is asked again for a moment: the running one may be between two states (a window closing, one being made). Going on
         // at once made a second rustyfiles with a window of its own, which then lived on in the background (issue 2).
-        let mut answer = send(app, message, lim);
+        let mut answer = request(app, message, lim);
         let mut tries = 0;
-        while answer == Some(false) && tries < 6 {
+        while matches!(answer, Ok(Some(false))) && tries < 6 {
             std::thread::sleep(Duration::from_millis(250));
             tries += 1;
-            answer = send(app, message, lim);
+            answer = request(app, message, lim);
+        }
+        // Nobody there: this one becomes the first, one launch at a time. Two launches from a cold disk wait for the same blocks and get
+        // here together; both found nobody and both stayed. The one that waited for the lock looks again and finds the other. (After
+        // the tries above: launches that waited for a leaving one get here together too.)
+        let _starting = answer.is_err().then(|| start_lock(app));
+        if answer.is_err() {
+            answer = request(app, message, lim);
         }
         match answer {
-            Some(true) => {
+            Ok(Some(true)) => {
                 trace(&format!("second: handed over (after {tries} retries)"));
                 std::thread::sleep(Duration::from_millis(150));
                 raise_running();
                 return Role::Forwarded;
             }
             // the running one is leaving: this one shows the folder itself (without the socket)
-            Some(false) => {
+            Ok(Some(false)) => {
                 trace("second: refused, showing it here");
                 return Role::Primary(InstanceGuard);
             }
-            None => trace("second: nobody answered, this one is the first"),
+            // the running one has the message and shows the folder when it gets to it, as on Windows: taking its socket over here
+            // left two processes, both with a window for the same folder
+            Ok(None) => {
+                trace("second: no answer in time, left to the running one");
+                return Role::Forwarded;
+            }
+            Err(_) => trace("second: nobody answered, this one is the first"),
         }
         // nobody answered: a socket left by a crash is taken over
         bind(app);
@@ -4042,6 +4132,19 @@ pub mod handover {
         }
 
         #[test]
+        fn a_replaced_program_is_noticed() {
+            let dir = std::env::temp_dir().join(format!("rf-test-replaced-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            // (what /proc/self/exe says before and after the file is replaced)
+            let (exe, gone) = (dir.join("rustyfiles"), dir.join("rustyfiles (deleted)"));
+            assert!(!replaced(&gone), "uninstalled: nothing newer to leave to");
+            std::fs::write(&exe, "new").unwrap();
+            assert!(!replaced(&exe), "the same file is still there");
+            assert!(replaced(&gone));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
         fn a_socket_left_by_a_crash_is_taken_over() {
             let app = format!("rf-test-stale-{}", std::process::id());
             let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_secs(1), exit_wait: Duration::from_secs(1) };
@@ -4049,6 +4152,68 @@ pub mod handover {
             drop(UnixListener::bind(socket_path(&app)).unwrap());
             assert!(matches!(acquire_in(&app, "", &lim), Role::Primary(_)));
             assert!(take_listener(&app).is_some());
+            let _ = std::fs::remove_file(socket_path(&app));
+        }
+
+        #[test]
+        fn launches_at_the_same_moment_leave_one_first_instance() {
+            let app = format!("rf-test-together-{}", std::process::id());
+            let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_millis(100), exit_wait: Duration::from_secs(1) };
+            for _ in 0..5 {
+                let gate = std::sync::Barrier::new(4);
+                let firsts = std::thread::scope(|s| {
+                    let all: Vec<_> = (0..4).map(|_| s.spawn(|| {
+                        gate.wait();
+                        matches!(acquire_in(&app, "/tmp/some folder", &lim), Role::Primary(_))
+                    })).collect();
+                    all.into_iter().map(|t| t.join().unwrap()).filter(|first| *first).count()
+                });
+                assert_eq!(firsts, 1);
+                assert!(take_listener(&app).is_some());
+            }
+            let _ = std::fs::remove_file(socket_path(&app));
+            let _ = std::fs::remove_file(socket_path(&app).with_extension("lock"));
+        }
+
+        #[test]
+        fn launches_that_wait_for_a_leaving_one_leave_one_first_instance() {
+            let app = format!("rf-test-leaving-{}", std::process::id());
+            let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_millis(100), exit_wait: Duration::from_secs(1) };
+            // it says "no" to all of them, then it is gone
+            let leaving = listen(&app).unwrap();
+            let gate = std::sync::Barrier::new(4);
+            let firsts = std::thread::scope(|s| {
+                let all: Vec<_> = (0..4).map(|_| s.spawn(|| {
+                    gate.wait();
+                    matches!(acquire_in(&app, "/tmp/some folder", &lim), Role::Primary(_))
+                })).collect();
+                let asked: Vec<_> = (0..4).map(|_| leaving.accept().unwrap().0).collect();
+                drop(leaving);
+                for mut launch in asked {
+                    let _ = launch.write_all(b"no\n");
+                }
+                all.into_iter().map(|t| t.join().unwrap()).filter(|first| *first).count()
+            });
+            assert_eq!(firsts, 1);
+            assert!(take_listener(&app).is_some());
+            let _ = std::fs::remove_file(socket_path(&app));
+            let _ = std::fs::remove_file(socket_path(&app).with_extension("lock"));
+        }
+
+        #[test]
+        fn a_slow_first_instance_keeps_its_socket() {
+            let app = format!("rf-test-slow-{}", std::process::id());
+            let lim = Limits { connect: Duration::from_secs(1), stall: Duration::from_millis(200), exit_wait: Duration::from_secs(1) };
+            // it holds its socket and does not serve it yet: still starting
+            assert!(matches!(acquire_in(&app, "", &lim), Role::Primary(_)));
+            assert!(matches!(acquire_in(&app, "/tmp/some folder", &lim), Role::Forwarded));
+            // once it serves, the message is there
+            let (tx, rx) = std::sync::mpsc::channel();
+            serve_with(&app, &TEST_GATE, move |m, ack| {
+                let _ = tx.send(m);
+                ack.done();
+            });
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "/tmp/some folder");
             let _ = std::fs::remove_file(socket_path(&app));
         }
     }
@@ -4342,7 +4507,7 @@ pub mod listing {
         on_batch: &mut dyn FnMut(Vec<Entry>),
     ) -> Result<usize, ListError> {
         // a drive in the list that is not mounted yet: opening it mounts it (udisks2)
-        if !dir.exists() {
+        if !dir.is_dir() {
             match crate::devices::mount_for(dir) {
                 Ok(Some(at)) if at != dir => return list_dir(&at, batch_size, cancel, on_batch),
                 Ok(Some(_)) => {}
@@ -4516,6 +4681,17 @@ pub mod look {
             pub height: u32,
         }
 
+        /// Why a JPEG XL picture cannot be shown.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum JxlProblem {
+            /// Windows has no JPEG XL codec that works: it comes from the Microsoft Store.
+            NoCodec,
+            /// Not a JPEG XL picture, a damaged one, or a file that cannot be opened.
+            Unreadable,
+        }
+        /// Windows' codec reads these there; nothing here does.
+        pub fn decode_jxl(_path: &Path, _max_side: u32) -> Result<Bgra, JxlProblem> { Err(JxlProblem::Unreadable) }
+
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
         pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
@@ -4567,6 +4743,7 @@ pub mod look {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
+        pub fn comparison_picture(_path: &Path, _max_side: u32) -> Option<Bgra> { None }
         pub fn decode_raw_detail(
             _path: &Path,
             _max_side: u32,
@@ -6268,6 +6445,7 @@ pub mod thumbs {
     pub struct Response {
         pub key: u64,
         pub image: Option<Arc<Bgra>>,
+        pub source: Option<rf_core::previewpane::PictureSource>,
         pub dropped: bool,
         pub waited: Duration,
         pub took: Duration,
@@ -6313,7 +6491,8 @@ pub mod thumbs {
                         };
                         let started = std::time::Instant::now();
                         let image = get_image(&req.path, req.fit.unwrap_or(req.size), req.kind).ok().map(Arc::new);
-                        on_done(Response { key: req.key, image, dropped: false, waited: started - queued, took: started.elapsed(), urgent: req.urgent });
+                        let source = image.as_ref().map(|_| rf_core::previewpane::PictureSource::Thumbnail);
+                        on_done(Response { key: req.key, image, source, dropped: false, waited: started - queued, took: started.elapsed(), urgent: req.urgent });
                     }
                 });
             }
@@ -6326,7 +6505,7 @@ pub mod thumbs {
             drop(q);
             self.queue.1.notify_one();
             for (d, at) in dropped {
-                (self.on_done)(Response { key: d.key, image: None, dropped: true, waited: at.elapsed(), took: Duration::ZERO, urgent: d.urgent });
+                (self.on_done)(Response { key: d.key, image: None, source: None, dropped: true, waited: at.elapsed(), took: Duration::ZERO, urgent: d.urgent });
             }
         }
         pub fn clear(&self) { self.queue.0.lock().clear(); }
@@ -6555,6 +6734,9 @@ pub mod wide {
         String::from_utf16_lossy(&buf[..end])
     }
     pub fn long_path(p: &Path) -> Vec<u16> { wide(p) }
+    /// Every path names its own item here.
+    pub fn exact(path: &Path) -> std::borrow::Cow<'_, Path> { path.into() }
+    pub fn typed_folder(path: &Path) -> std::path::PathBuf { path.to_path_buf() }
     pub fn shell_name<S: AsRef<OsStr>>(s: S) -> Vec<u16> { wide(s) }
 }
 
@@ -6598,6 +6780,8 @@ pub mod window {
     pub fn exists(_hwnd: isize) -> bool { false }
     pub fn foreground() -> isize { 0 }
     pub fn set_cloaked(_hwnd: isize, _cloaked: bool) {}
+    pub fn draw_cloaked_at(_hwnd: isize, _r: crate::dock::layout::Rect) {}
+    pub fn wait_until_composed() {}
     pub fn set_click_through(_hwnd: isize) {}
     pub fn rect_of(_hwnd: isize) -> Option<[i32; 4]> { None }
     pub fn look_active(_hwnd: isize) {}

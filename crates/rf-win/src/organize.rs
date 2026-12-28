@@ -187,7 +187,7 @@ impl Recycler for ShellRecycler {
     }
 }
 
-pub(crate) fn on_fixed_drive(path: &Path) -> bool {
+pub fn on_fixed_drive(path: &Path) -> bool {
     let s = path.to_string_lossy();
     let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
     let b = s.as_bytes();
@@ -287,6 +287,27 @@ pub fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 
 static COPY_TOKENS: AtomicU64 = AtomicU64::new(1);
 
+/// A previous run of the organizer (#12) may have left a partial copy and Windows can reuse
+/// its process ID. Only a successful copy gives us a file we may rename or clean up.
+fn copy_to_part(from: &Path, dir: &Path, tokens: &AtomicU64) -> std::io::Result<PathBuf> {
+    use windows::Win32::Storage::FileSystem::{COPY_FILE_FAIL_IF_EXISTS, CopyFileExW};
+    let src = long_path(from);
+    for _ in 0..60 {
+        let tmp = dir.join(format!(".rf-moving-{}-{}.part", std::process::id(), tokens.fetch_add(1, Ordering::Relaxed)));
+        let dst = long_path(&tmp);
+        match unsafe { CopyFileExW(PCWSTR(src.as_ptr()), PCWSTR(dst.as_ptr()), None, None, None, COPY_FILE_FAIL_IF_EXISTS) } {
+            Ok(()) => return Ok(tmp),
+            Err(e) => {
+                let err = std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF);
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Err(std::io::Error::other(tx("Hedefte aynı ad bulundu")))
+}
+
 /// A move to another drive. The shell's own copy-and-delete writes straight to the final name, so
 /// a crash leaves a half file there and a failed delete of the source leaves a second copy. This
 /// copies to a name nobody else uses (a `.part` file, which every organizer pass ignores), renames it
@@ -297,11 +318,7 @@ pub(crate) fn copy_then_remove(from: &Path, to: &Path) -> std::io::Result<()> {
         return Err(std::io::ErrorKind::AlreadyExists.into());
     }
     let dir = to.parent().unwrap_or(Path::new(""));
-    let tmp = dir.join(format!(".rf-moving-{}-{}.part", std::process::id(), COPY_TOKENS.fetch_add(1, Ordering::Relaxed)));
-    if let Err(e) = std::fs::copy(verbatim(from), verbatim(&tmp)) {
-        remove_own_file(&tmp);
-        return Err(e);
-    }
+    let tmp = copy_to_part(from, dir, &COPY_TOKENS)?;
     // (the same drive now: a plain rename that fails if the name is taken)
     if let Err(e) = move_no_replace(&tmp, to) {
         remove_own_file(&tmp);
@@ -1313,6 +1330,18 @@ mod tests {
         // reading the real settings of the temp folder's drive works (read only) and knows the drive's size
         let s = bin_settings(&d.0);
         assert!(s.drive_bytes > 0, "{s:?}");
+    }
+
+    #[test]
+    fn a_move_to_another_drive_leaves_an_existing_part_alone() {
+        let d = Dir::new("xcopy-part");
+        let old = d.write(&format!(".rf-moving-{}-1.part", std::process::id()), "old");
+        let src = d.write("a.txt", "new");
+        let tmp = copy_to_part(&src, &d.0, &AtomicU64::new(1)).unwrap();
+        assert_ne!(tmp, old);
+        assert_eq!(std::fs::read_to_string(tmp).unwrap(), "new");
+        assert!(copy_to_part(&d.p("missing"), &d.0, &AtomicU64::new(1)).is_err());
+        assert_eq!(std::fs::read_to_string(old).unwrap(), "old");
     }
 
     #[test]
