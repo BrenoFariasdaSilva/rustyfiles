@@ -146,7 +146,14 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     let hooked = req.hooked;
     // (read before the switcher's own window is there)
     let take_front = !hooked || rf_win::switcher::pointer_is_held();
-    let opened = cx.open_window_sync(opts, move |window, cx| cx.new(|cx| SwitcherView::new(session, plan, mon.work, previous, dark, hooked, window, cx)));
+    let only_monitor = (req.scope == Scope::AllWindows && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_switcher_this_monitor)).then_some(mon.handle);
+    let opened = cx.open_window_sync(opts, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = SwitcherView::new(session, plan, mon.work, previous, dark, hooked, window, cx);
+            view.only_monitor = only_monitor;
+            view
+        })
+    });
     let handle = match opened {
         Ok(h) => h,
         Err(e) => {
