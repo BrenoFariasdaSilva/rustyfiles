@@ -125,6 +125,7 @@ impl DupesView {
                         v.note = Some(t!("Arama durduruldu.").to_string());
                     } else {
                         v.ticks = out.groups.iter().map(|g| spare_system(&g.files, keep_newest(&g.files))).collect();
+                        v.note = nothing_ticked(&v.ticks).then(|| nothing_ticked_note().to_string());
                         v.state = State::Done { folder, out };
                         v.rebuild_rows();
                     }
@@ -184,7 +185,7 @@ impl DupesView {
                 .iter()
                 .map(|g| spare_system(&g.files, if newest { keep_newest(&g.files) } else { keep_oldest(&g.files) }))
                 .collect();
-            self.note = None;
+            self.note = nothing_ticked(&self.ticks).then(|| nothing_ticked_note().to_string());
             cx.notify();
         }
     }
@@ -386,6 +387,16 @@ pub(crate) fn spare_system(files: &[Dup], mut ticks: Vec<bool>) -> Vec<bool> {
         }
     }
     ticks
+}
+
+/// Whether there are groups and the choice ticked nothing in any of them: all their copies are protected ([`spare_system`]), and
+/// "Keep the newest" looked as if it did nothing (issue 8148). Pure.
+fn nothing_ticked(ticks: &[Vec<bool>]) -> bool {
+    !ticks.is_empty() && !ticks.iter().flatten().any(|&t| t)
+}
+
+fn nothing_ticked_note() -> &'static str {
+    t!("Bu kopyalar Windows'un ve programların klasörlerinde (AppData da bunlardan), bu yüzden kendiliğinden işaretlenmez. İstediklerini kendin işaretleyebilirsin.")
 }
 
 /// Whether file `i` may be ticked: never the last unticked copy of a group (one copy always stays).
@@ -659,6 +670,10 @@ mod tests {
         let all = vec![guarded(r"C:\Windows\a", 1), guarded(r"C:\ProgramData\a", 2)];
         assert_eq!(spare_system(&all, keep_newest(&all)), vec![false, false]);
         assert_eq!(spare_system(&all, keep_oldest(&all)), vec![false, false]);
+        // and the page says why (issue 8148); one ticked copy in any group is enough to say nothing
+        assert!(super::nothing_ticked(&[vec![false, false], vec![false, false, false]]));
+        assert!(!super::nothing_ticked(&[vec![false, false], vec![true, false]]));
+        assert!(!super::nothing_ticked(&[]));
         // a program's copy is no stand-in for the person's own: the program can clear it (a picture kept only in a chat program's cache)
         let mixed = vec![dup(r"C:\Users\me\a", 1), guarded(r"C:\Program Files\App\a", 2)];
         assert_eq!(spare_system(&mixed, keep_newest(&mixed)), vec![false, false]);

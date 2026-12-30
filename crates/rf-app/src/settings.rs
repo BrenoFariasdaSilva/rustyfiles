@@ -26,6 +26,8 @@ impl SettingsExt for Settings {
     fn apply_side_effects(&self) {
         rf_core::history::HOME_AS_THIS_PC.store(self.home_as_this_pc, Ordering::Relaxed);
         rf_win::dock::layout::set_radius(self.dock_corner_radius as f32);
+        rf_win::dock::layout::set_panel_radius(self.dock_panel_radius as f32);
+        rf_win::dock::layout::set_field_radius(self.dock_search_radius);
         rf_win::dock::layout::set_edge_gap(self.dock_edge_gap as f32);
         rf_win::dock::layout::set_icon_gap(self.dock_icon_gap as f32);
         rf_win::dock::preview::set_size(self.dock_preview_size.max(1) as f32 / 100.0);
@@ -35,7 +37,7 @@ impl SettingsExt for Settings {
         crate::i18n::set(self.language);
         crate::i18n::set_layout(self.layout_direction, self.language);
         crate::aliases::set(self.folder_aliases.clone());
-        crate::quick_search::set_file_search_options(self.show_hidden, self.quick_search_file_limit());
+        crate::quick_search::set_file_search_options(self.show_hidden, self.quick_search_file_limit(), self.quick_search_typos);
         rf_win::openrules::set(self.open_rules.clone());
         rf_win::openrules::set_open_alone(self.open_packaged_alone);
         rf_win::shell::set_terminal(&self.terminal_path, &self.terminal_profile, argument_list(&self.terminal_arguments));
@@ -57,6 +59,8 @@ impl SettingsExt for Settings {
         );
         crate::quick_search::sync(self);
         crate::usb_hotkey::sync(self);
+        #[cfg(windows)]
+        crate::dialog_jump::sync(self);
         // (the system's own short date and time for the "System" style and older dates, issue 59; set once)
         rf_core::format::set_system_format(rf_win::datefmt::short_date_time);
         rf_core::format::set_system_date(rf_win::datefmt::short_date);
@@ -71,6 +75,10 @@ impl SettingsExt for Settings {
         BACKDROP_KIND.store(match self.backdrop { BackdropPref::Mica => 0, BackdropPref::MicaAlt => 1, BackdropPref::Acrylic => 2, BackdropPref::Solid => 3, BackdropPref::Glass => 4 }, Ordering::Relaxed);
         HOME_RECENT_OWN_MENU.store(self.menu.home_recent_own_menu, Ordering::Relaxed);
         WINDOWS_PLACEHOLDER_ICONS.store(self.windows_placeholder_icons.as_u8(), Ordering::Relaxed);
+        rf_ui::set_icon_set(match self.interface_icons {
+            InterfaceIcons::Lucide => rf_ui::IconSet::Lucide,
+            InterfaceIcons::Hugeicons => rf_ui::IconSet::Hugeicons,
+        });
         SOLID_CLEARTYPE.store(self.solid_cleartype, Ordering::Relaxed);
         EXPLORER_METRICS.store(self.windows_file_explorer_theme && self.explorer_metrics, Ordering::Relaxed);
         COMPACT_MENUS.store(self.compact_menus, Ordering::Relaxed);
@@ -360,7 +368,8 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let directlook_reload = window_changed
         || s.run_in_background != old.run_in_background
         || s.hide_tray_icon != old.hide_tray_icon
-        || s.middle_drag_scroll != old.middle_drag_scroll;
+        || s.middle_drag_scroll != old.middle_drag_scroll
+        || s.preview_html_page != old.preview_html_page;
     // the dialog DLL reads its per-app list from a file of its own (issue 371; the built-in switch-offs of issue 3325 ride along)
     if s.dialog_windows_apps != old.dialog_windows_apps || s.dialog_windows_off != old.dialog_windows_off {
         crate::picker::mirror_windows_apps(s.dialog_windows_apps.clone(), s.dialog_windows_off.clone());
@@ -373,6 +382,11 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         crate::hyperdrive::apply(s.hyperdrive_enabled, cx);
     }
     s.apply_side_effects();
+    // GPUI's own animations (the message windows) ask GPUI, not `animations()`, and it was told only when a tab was opened: until then
+    // a change of Settings > Animations did nothing to them.
+    if s.animations != old.animations {
+        cx.set_reduce_motion(!animations());
+    }
     if window_changed {
         apply_window_theme(cx);
     }
@@ -400,6 +414,25 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     // (the material, HyperGlass' values and the language are in the add-ons' look too)
     crate::addon_look::refresh(cx);
     cx.refresh_windows();
+}
+
+/// What a press on a switch does: turns the setting `set` writes the other way round. `on` is what the switch showed when it was
+/// drawn, and `drawn` the [`changes`] of that moment.
+pub(crate) fn flip(cx: &mut App, drawn: u64, on: bool, set: fn(&mut Settings, bool)) {
+    let stale = drawn != changes();
+    update(cx, |s| flip_in(s, stale, on, set));
+}
+
+/// WHY NOT JUST `set(s, !on)`. The window is drawn at its next frame, and until then its switch still carries the value from before
+/// the first press: a second press in that time wrote the same value again and was lost. With a frame that comes late (a busy
+/// computer, a screen that draws seldom) that was every other press of a quick hand on "Merge the left island into the middle
+/// island". So when the settings changed since the switch was drawn and its press would change nothing, it turns the switch back.
+fn flip_in(s: &mut Settings, stale: bool, on: bool, set: fn(&mut Settings, bool)) {
+    let before = stale.then(|| toml::Table::try_from(&*s).ok()).flatten();
+    set(s, !on);
+    if before.is_some() && before == toml::Table::try_from(&*s).ok() {
+        set(s, on);
+    }
 }
 
 /// Like [`update`] for a control that changes on every step of a drag (a slider): the change is applied and drawn at once, the file is
@@ -444,6 +477,28 @@ pub fn starts_rename_after_create(s: &Settings) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A switch pressed again before its window is drawn anew still shows the old value: every press has to count.
+    #[test]
+    fn every_press_on_a_switch_counts_also_before_the_window_is_drawn_again() {
+        use super::flip_in;
+        let set: fn(&mut Settings, bool) = |s, v| s.dock_merge_left = v;
+        for first in [false, true] {
+            let mut s = Settings { dock_merge_left: first, ..Default::default() };
+            for press in 0..5 {
+                flip_in(&mut s, press > 0, first, set);
+                assert_eq!(s.dock_merge_left, first ^ (press % 2 == 0), "press {press} on a switch drawn as {first}");
+            }
+        }
+        // another setting changed meanwhile: one press still turns this one, once
+        let mut s = Settings { dock_side_tall: true, ..Default::default() };
+        flip_in(&mut s, true, false, set);
+        assert!(s.dock_merge_left && s.dock_side_tall);
+        // nothing changed since the switch was drawn: a press that changes nothing is not turned round
+        let mut s = Settings { dock_merge_left: true, ..Default::default() };
+        flip_in(&mut s, false, false, set);
+        assert!(s.dock_merge_left);
+    }
+
     #[test]
     fn duration_column_defaults_off_and_roundtrips_in_settings() {
         let def = Settings::default();
@@ -1031,7 +1086,7 @@ show_hidden = true").unwrap();
         assert!(prefs.show_hidden, "Show hidden items should be visible by default");
         // issue 5203: a settings file from before these switches shows the rows as it did
         let old: MenuPrefs = toml::from_str("refresh = false").unwrap();
-        assert!(!old.refresh && old.layout && old.sort && old.group_by && old.disk_usage && old.copy_name);
+        assert!(!old.refresh && old.layout && old.sort && old.group_by && old.disk_usage && old.rustytree && old.copy_name);
         assert!(!prefs.open_in_background_tab, "Open in new tab in background is off by default: \"Open in new tab\" stays a side button");
     }
 
@@ -1364,9 +1419,9 @@ theme = \"dark\"
 /// so it never competes with opening the window.
 fn sync_name_index(on: bool, excluded: &[String], let_in: &[String], hard_drives: bool, drives: &[String], clouds: &[String]) {
     use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-    // DirectLook reads these settings too: the index is rustyfiles' (a second indexer would walk
-    // every drive again and write the same index files)
-    if crate::background::side_process() {
+    // DirectLook reads these settings too, and so does a one-shot window beside another copy: the index is rustyfiles' (a second
+    // indexer would walk every drive again and write the same index files)
+    if crate::background::side_process() || crate::background::one_shot() {
         return;
     }
     // 0 = not decided yet, 1 = off, 2 = on
@@ -1829,6 +1884,22 @@ dock_own_notifications = 3
         assert!(!Settings::default().dual_pane_status);
         let custom = Settings { dual_pane_status: true, ..Default::default() };
         assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dual_pane_status);
+    }
+
+    /// The shared address bar is there until the user takes it away.
+    #[test]
+    fn dual_pane_own_address_defaults_off_and_round_trips() {
+        assert!(!Settings::default().dual_pane_own_address);
+        let custom = Settings { dual_pane_own_address: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dual_pane_own_address);
+    }
+
+    /// The shared command bar is there until the user takes it away.
+    #[test]
+    fn dual_pane_own_toolbar_defaults_off_and_round_trips() {
+        assert!(!Settings::default().dual_pane_own_toolbar);
+        let custom = Settings { dual_pane_own_toolbar: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().dual_pane_own_toolbar);
     }
 
     /// The panes' own Back and Up buttons are a new way of the strip: off until the user turns them on, and kept once on.

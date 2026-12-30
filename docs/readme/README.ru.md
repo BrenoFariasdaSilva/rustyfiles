@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Это перевод; основным считается английский <a href="../../README.md">README</a>.</sub></p>
@@ -85,6 +86,7 @@
 > [!IMPORTANT]
 > **Скачивайте rustyfiles только из [Releases](https://github.com/gelenmedya/rustyfiles/releases) этого репозитория, с [rustyfiles.com](https://rustyfiles.com) (он ведёт сюда), из его [Scoop-корзины](https://github.com/gelenmedya/scoop-rustyfiles) или с [зеркала на SourceForge](https://sourceforge.net/projects/rustyfiles/).**
 > Установленные копии обновляются сами из Releases. Сайты вроде rustyfiles.org и копии этого репозитория на других аккаунтах не мои, а загрузка, которую предлагал rustyfiles.org, не была нашим файлом. Никто из rustyfiles не попросит вас вставить команду в PowerShell или в окно «Выполнить», чтобы установить или починить программу: комментарий или сообщение, которое этого требует, — вредоносное ПО. GitHub показывает SHA-256 каждого файла релиза рядом с ним, а заметки каждого релиза заканчиваются отчётами VirusTotal.
+> У rustyfiles нет группы или канала в Telegram: группа, которая предлагает там «бету», не наша. Кроме GitHub, мы есть в [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) и [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -228,12 +230,12 @@ rustyfiles ведёт индекс имён локальных дисков и �
 
 С одного NVMe SSD на другой (C: на E:), каждая программа — до момента, когда она сообщает о завершении, медиана трёх запусков:
 
-|  | rustyfiles | File Explorer / Files (движок Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+|  | rustyfiles | File Explorer / Files (движок Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 мелких файлов (40 МБ) | **1.0 с** | 17.0 с | **1.0 с** | 5.1 с | 5.3 с |
-| 150 фотографий и роликов (3.3 ГБ) | **0.70 с** | 1.32 с | 0.82 с | 0.98 с | 3.02 с |
-| Один файл 4.3 ГБ | 1.53 с | 1.92 с | 1.66 с | **1.35 с** | 3.41 с |
-| 10,000 мелких файлов на SSD без DRAM (exFAT) | 3.9 с | 44.9 с | **2.0 с** | 32.5 с | 17.4 с |
+| 10,000 мелких файлов (40 МБ) | **1.0 с** | 17.0 с | 3.0 с | 5.1 с | 5.3 с |
+| 150 фотографий и роликов (3.3 ГБ) | **0.70 с** | 1.32 с | 1.11 с | 0.98 с | 3.02 с |
+| Один файл 4.3 ГБ | 1.53 с | 1.92 с | 1.73 с | **1.35 с** | 3.41 с |
+| 10,000 мелких файлов на SSD без DRAM (exFAT) | 3.9 с | 44.9 с | **3.6 с** | 32.5 с | 17.4 с |
 
 На жёстком диске с вращающимися пластинами (в том числе в USB-боксе) rustyfiles копирует по одному файлу за раз, как и File Explorer.
 
@@ -396,6 +398,7 @@ rustyfiles ведёт индекс имён локальных дисков и �
 - **Панель эмодзи и история буфера обмена.** <kbd>Win</kbd>+<kbd>.</kbd> открывает нашу собственную панель эмодзи, каомодзи и символов с поиском на вашем языке, в вашей теме и с материалом ваших окон. В режиме оболочки <kbd>Win</kbd>+<kbd>V</kbd> показывает историю буфера обмена с маленькой миниатюрой каждого скопированного изображения. Включаются в Настройки › Клавиатура и мышь › Сочетания везде.
 - **Как оболочка.** Без Explorer работают <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> и <kbd>Win</kbd>+<kbd>Space</kbd>, открываются Параметры Windows, а снимок экрана делается по <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, кнопкой центра управления или `rustyfiles --snip`; в его уведомлении можно скопировать текст с картинки, распознанный собственным OCR Windows.
 - **HyperMouse** (по умолчанию выключен): движение указателя размывается, а указатель увеличивается, когда вы встряхиваете мышь.
+  Размытие движения вдохновлено идеей [zox](https://github.com/Tcpzox).
 - **Яркость для каждого монитора.** Windows даёт ползунок только для встроенного экрана ноутбука; в центре управления Dock
   есть ползунок для каждого монитора. Внешние мониторы настраиваются по DDC/CI, который почти все настольные мониторы
   за последние пятнадцать лет понимают по DisplayPort, HDMI и DVI. Если у монитора нет ползунка, проверьте, что DDC/CI включён
@@ -601,6 +604,7 @@ rustyfiles молод, а его автор пользуется им кажды
 ## Где представлен
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), как альтернатива File Explorer
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), в разделе Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), в разделе File manager
 - [Scoop](https://scoop.sh), из собственного бакета (см. [Установка](#установка))
@@ -620,6 +624,7 @@ rustyfiles бесплатен и останется бесплатным. Эти
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Благодарности
 

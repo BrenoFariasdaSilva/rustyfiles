@@ -118,6 +118,31 @@ fn closes(key: &str, held: bool) -> bool {
     key == "escape" || (key == "space" && !held)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    CloseMenu,
+    CloseWindow,
+    Pass,
+}
+
+/// With the "More" menu open, Escape dismisses the menu first instead of closing the preview window.
+/// A held Escape repeat after dismissing the menu is ignored so holding the key does not also close the preview.
+fn close_action(key: &str, held: bool, more_open: bool) -> CloseAction {
+    if key == "escape" {
+        if more_open {
+            CloseAction::CloseMenu
+        } else if !held {
+            CloseAction::CloseWindow
+        } else {
+            CloseAction::Pass
+        }
+    } else if closes(key, held) {
+        CloseAction::CloseWindow
+    } else {
+        CloseAction::Pass
+    }
+}
+
 /// Whether fitting the next file changes the window size enough to see. A frame or two of
 /// difference is the window settling on the size it was asked for, not a new size.
 fn size_changes(cur: (f32, f32), size: (f32, f32)) -> bool {
@@ -247,15 +272,22 @@ impl LookWindow {
         let mut subs = vec![cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if window.is_window_active() {
                 this.was_active = true;
+                // (as the main window does, issue 6684: with a Ctrl taken for held Esc came as Ctrl+Esc and closed nothing, and a
+                // viewer's letter keys did nothing either)
+                rf_win::keys::let_go_of_stale_modifiers();
                 // tıklanınca ya da öne gelince tuşlar (Esc, Boşluk, F11…) bu pencereye gelsin
                 window.focus(&this.focus, cx);
                 return;
             }
-            if this.pinned {
+            if !this.pinned && cx.global::<LookSettings>().look_close_on_lost_focus {
+                window.remove_window();
                 return;
             }
-            if cx.global::<LookSettings>().look_close_on_lost_focus {
-                window.remove_window();
+            // A pinned preview (or one set to stay open on deactivation) still drops its open menu
+            // when another window takes focus.
+            if this.more_open {
+                this.more_open = false;
+                cx.notify();
             }
         })];
         // Windows' light / dark switch: the tooltips and the other toolkit widgets follow it (issue 954)
@@ -769,15 +801,17 @@ impl LookWindow {
             },
             |_, _, _, _| {},
         );
-        v_flex()
+        let menu = v_flex()
             .child(measure.absolute().inset_0())
             .absolute()
             .top(theme::TITLEBAR_H)
             .right(px(150.))
             .w(px(220.))
             .p_1()
-            // a press on the menu is not also a press on the content under it (a video would pause)
+            // a press inside the menu stays inside it instead of reaching the dismiss scrim or the content under it
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .bg(p.card_bg)
             .border_1()
             .border_color(p.border)
@@ -813,7 +847,23 @@ impl LookWindow {
                         }))
                     })
                     .child(m.label.clone())
-            }))
+            }));
+        let dismiss = |v: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+            v.more_open = false;
+            cx.stop_propagation();
+            cx.notify();
+        };
+        // A click anywhere outside the menu closes it without reaching the picture, video or title bar
+        // underneath (and occluding keeps the title bar's drag area from swallowing clicks on the bar).
+        div()
+            .id("look-more-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(dismiss))
+            .on_mouse_down(MouseButton::Right, cx.listener(dismiss))
+            .on_mouse_down(MouseButton::Middle, cx.listener(dismiss))
+            .child(menu)
     }
 
     /// Görüntüleyicinin içeriği; gövdeden sürükleme dosyayı dışarı sürükler.
@@ -912,8 +962,19 @@ impl Render for LookWindow {
                     }
                     return;
                 }
+                match close_action(k, ev.is_held, v.more_open) {
+                    CloseAction::CloseMenu => {
+                        v.more_open = false;
+                        cx.notify();
+                        return;
+                    }
+                    CloseAction::CloseWindow => {
+                        window.remove_window();
+                        return;
+                    }
+                    CloseAction::Pass => {}
+                }
                 match k {
-                    _ if closes(k, ev.is_held) => window.remove_window(),
                     "enter" => {
                         v.open_file();
                         window.remove_window();
@@ -970,7 +1031,7 @@ impl Render for LookWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{BAR_AWAY_LOOKS, BarAway, OpenerWatch, closes, opener_watch_step, should_reload, size_changes};
+    use super::{BAR_AWAY_LOOKS, BarAway, CloseAction, OpenerWatch, close_action, closes, opener_watch_step, should_reload, size_changes};
 
     #[test]
     fn a_space_still_held_from_the_list_does_not_close_the_preview() {
@@ -978,6 +1039,17 @@ mod tests {
         assert!(!closes("space", true), "held since the list: a click in the preview brought its repeats here");
         assert!(closes("escape", false) && closes("escape", true));
         assert!(!closes("enter", false) && !closes("a", false));
+    }
+
+    #[test]
+    fn escape_closes_the_open_more_menu_before_the_preview() {
+        assert_eq!(close_action("escape", false, true), CloseAction::CloseMenu);
+        assert_eq!(close_action("escape", true, true), CloseAction::CloseMenu);
+        assert_eq!(close_action("escape", false, false), CloseAction::CloseWindow);
+        assert_eq!(close_action("escape", true, false), CloseAction::Pass);
+        assert_eq!(close_action("space", false, true), CloseAction::CloseWindow);
+        assert_eq!(close_action("space", true, true), CloseAction::Pass);
+        assert_eq!(close_action("enter", false, true), CloseAction::Pass);
     }
 
     #[test]

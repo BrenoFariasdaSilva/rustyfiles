@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 <p align="center"><sub>Bu bir çeviridir; esas alınan metin İngilizce <a href="../../README.md">README</a>'dir.</sub></p>
 
@@ -84,6 +85,7 @@
 > [!IMPORTANT]
 > **rustyfiles'ı yalnızca bu deponun [Releases](https://github.com/gelenmedya/rustyfiles/releases) sayfasından, [rustyfiles.com](https://rustyfiles.com) adresinden (oradan buraya bağlanır), [Scoop bucket](https://github.com/gelenmedya/scoop-rustyfiles) ya da [SourceForge yansısı](https://sourceforge.net/projects/rustyfiles/) üzerinden edinin.**
 > Kurulu kopyalar kendilerini Releases'ten günceller. rustyfiles.org gibi siteler ve bu deponun başka hesaplardaki kopyaları bana ait değildir; rustyfiles.org'un sunduğu indirme de bizim dosyamız değildi. rustyfiles'tan hiç kimse sizden kurmak ya da düzeltmek için PowerShell'e ya da Çalıştır kutusuna bir komut yapıştırmanızı istemez: bunu isteyen bir yorum ya da mesaj kötü amaçlı yazılımdır. GitHub her sürüm dosyasının SHA-256 değerini yanında gösterir ve her sürümün notları VirusTotal taramalarıyla biter.
+> rustyfiles'ın Telegram grubu ya da kanalı yoktur: orada "beta" sunan bir grup bizim değildir. GitHub dışında bizi [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) ve [YouTube](https://www.youtube.com/@rustyfilesapp) üzerinde bulabilirsiniz.
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -227,12 +229,12 @@ denetle, arşivler dosya önbelleğinde):
 
 Bir NVMe SSD'den diğerine (C:'den E:'ye), her araç bittiğini bildirene kadar, üç çalıştırmanın medyanı:
 
-|  | rustyfiles | File Explorer / Files (Windows'un motoru) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+|  | rustyfiles | File Explorer / Files (Windows'un motoru) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 küçük dosya (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 fotoğraf ve klip (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| Tek bir 4.3 GB dosya | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 küçük dosya, DRAM'siz bir SSD'ye (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 küçük dosya (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 fotoğraf ve klip (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| Tek bir 4.3 GB dosya | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 küçük dosya, DRAM'siz bir SSD'ye (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 Dönen bir diskte (USB kutu içinde de olsa) rustyfiles, File Explorer gibi her seferinde tek bir dosya kopyalar.
 
@@ -399,6 +401,7 @@ Varsayılan olarak kapalı, her birinin kendi anahtarı var. Dock ve masaüstü 
 - **Emoji paneli ve pano geçmişi.** <kbd>Win</kbd>+<kbd>.</kbd> emoji, kaomoji ve sembollerden oluşan kendi panelimizi açar; kendi dilinizde arama yapılır, temanız ve pencere malzemeniz kullanılır. Kabuk modunda <kbd>Win</kbd>+<kbd>V</kbd> pano geçmişini, kopyalanan her görselin küçük bir resmiyle gösterir. İkisini Ayarlar › Klavye ve fare › Her yerdeki kısayollar içinden açın.
 - **Kabuk olarak.** Explorer olmadan <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> ve <kbd>Win</kbd>+<kbd>Space</kbd> çalışır, Windows Ayarları açılır, ekran alıntısı <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, denetim merkezinin düğmesi ya da `rustyfiles --snip` ile alınır; bildirimi resimdeki metni, Windows'un kendi OCR'ıyla okuyarak kopyalayabilir.
 - **HyperMouse** (varsayılan olarak kapalı): imlecin hareketi bulanıklaşır ve fareyi salladığınızda imleç büyür.
+  Hareket bulanıklığı [zox](https://github.com/Tcpzox)'un bir fikrinden esinlendi.
 - **Her monitör için parlaklık.** Windows yalnızca dizüstü bilgisayarın kendi ekranında kaydırıcı sunar; Dock'un denetim
   merkezinde her monitör için bir tane vardır. Harici monitörler, son on beş yılın hemen hemen her masaüstü monitörünün
   DisplayPort, HDMI ve DVI üzerinden konuştuğu DDC/CI ile ayarlanır. Bir monitörde kaydırıcı yoksa, DDC/CI'nin monitörün kendi
@@ -608,6 +611,7 @@ beta sürümü; bir Linux portu main'de büyüyor. Hata raporları ve pull reque
 ## Listelendiği yerler
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), File Explorer'a alternatif olarak
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), Productivity bölümünde
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), File manager bölümünde
 - [Scoop](https://scoop.sh), kendi bucket'ından ([Kurulum](#kurulum) bölümüne bakın)
@@ -627,6 +631,7 @@ rustyfiles ücretsiz ve ücretsiz kalacak. Bu kişiler gelişimini [GitHub Spons
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Teşekkürler
 

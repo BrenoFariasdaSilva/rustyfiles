@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center" dir="rtl"><sub>این متن ترجمه است؛ مرجع اصلی، فایل <a href="../../README.md">README</a> انگلیسی است.</sub></p>
@@ -99,6 +100,7 @@
 > مال من نیستند، و فایلی که rustyfiles.org برای دانلود می‌گذاشت فایل ما نبود. هیچ‌کس از طرف rustyfiles از شما نمی‌خواهد برای نصب یا
 > تعمیر آن دستوری را در PowerShell یا پنجره‌ی Run بچسبانید: هر نظر یا پیامی که چنین بخواهد بدافزار است. GitHub کنار هر فایل
 > مقدار SHA-256 آن را نشان می‌دهد و یادداشت‌های هر نسخه با نتیجه‌ی اسکن VirusTotal تمام می‌شود.
+> rustyfiles هیچ گروه یا کانالی در Telegram ندارد: گروهی که آنجا نسخه‌ی «بتا» پیشنهاد می‌دهد از ما نیست. بیرون از GitHub ما را در [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) و [YouTube](https://www.youtube.com/@rustyfilesapp) پیدا می‌کنید.
 >
 > </div>
 
@@ -255,12 +257,12 @@ CRCها، با آرشیوها در حافظه‌ی نهان فایل):
 
 از یک NVMe SSD به دیگری (C: به E:)، هر ابزار تا وقتی خودش بگوید تمام شد، میانه‌ی سه اجرا:
 
-| | rustyfiles | File Explorer / Files (موتور Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | File Explorer / Files (موتور Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 فایل کوچک (40 مگابایت) | **1.0 ثانیه** | 17.0 ثانیه | **1.0 ثانیه** | 5.1 ثانیه | 5.3 ثانیه |
-| 150 عکس و کلیپ (3.3 گیگابایت) | **0.70 ثانیه** | 1.32 ثانیه | 0.82 ثانیه | 0.98 ثانیه | 3.02 ثانیه |
-| یک فایل 4.3 گیگابایت | 1.53 ثانیه | 1.92 ثانیه | 1.66 ثانیه | **1.35 ثانیه** | 3.41 ثانیه |
-| 10,000 فایل کوچک به یک SSD بدون DRAM ‏(exFAT) | 3.9 ثانیه | 44.9 ثانیه | **2.0 ثانیه** | 32.5 ثانیه | 17.4 ثانیه |
+| 10,000 فایل کوچک (40 مگابایت) | **1.0 ثانیه** | 17.0 ثانیه | 3.0 ثانیه | 5.1 ثانیه | 5.3 ثانیه |
+| 150 عکس و کلیپ (3.3 گیگابایت) | **0.70 ثانیه** | 1.32 ثانیه | 1.11 ثانیه | 0.98 ثانیه | 3.02 ثانیه |
+| یک فایل 4.3 گیگابایت | 1.53 ثانیه | 1.92 ثانیه | 1.73 ثانیه | **1.35 ثانیه** | 3.41 ثانیه |
+| 10,000 فایل کوچک به یک SSD بدون DRAM ‏(exFAT) | 3.9 ثانیه | 44.9 ثانیه | **3.6 ثانیه** | 32.5 ثانیه | 17.4 ثانیه |
 
 روی دیسک چرخان (در قاب USB هم) rustyfiles مثل File Explorer فایل‌ها را یکی‌یکی کپی می‌کند.
 
@@ -464,6 +466,7 @@ Windows (آزمایشی)، هنگام ورود Explorer اجرا نمی‌شود
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>، دکمه‌ی مرکز کنترل یا `rustyfiles --snip` می‌شود از صفحه عکس گرفت؛ اعلان آن می‌تواند
   متن داخل تصویر را که OCR خود Windows خوانده کپی کند.
 - **HyperMouse** (پیش‌فرض خاموش): حرکت اشاره‌گر محو می‌شود، و وقتی ماوس را تکان بدهید اشاره‌گر بزرگ می‌شود.
+  محوشدگی حرکت از ایده‌ی [zox](https://github.com/Tcpzox) الهام گرفته است.
 - **روشنایی برای هر نمایشگر.** Windows فقط برای نمایشگر خود لپ‌تاپ لغزنده دارد؛ مرکز کنترل Dock برای هر نمایشگر یکی دارد.
   نمایشگرهای بیرونی با DDC/CI تنظیم می‌شوند که تقریباً همه‌ی نمایشگرهای رومیزی پانزده سال اخیر از راه DisplayPort، HDMI و DVI
   می‌فهمند. اگر نمایشگری لغزنده ندارد، ببینید DDC/CI در منوی خودش روشن باشد؛ بعضی داک‌ها، سوییچ‌های KVM و مبدل‌ها آن را عبور
@@ -692,6 +695,7 @@ rustyfiles جوان است و سازنده‌اش هر روز به جای Explor
 ## فهرست‌شده در
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/)، به‌عنوان جایگزین File Explorer
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity)، در بخش Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager)، در بخش File manager
 - [Scoop](https://scoop.sh)، از مخزن خودش (بخش [نصب](#نصب) را ببینید)
@@ -711,6 +715,7 @@ rustyfiles رایگان است و رایگان می‌ماند. این افرا�
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## سپاس
 

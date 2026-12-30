@@ -337,9 +337,7 @@ fn read_workbook(source: &Path) -> Result<Workbook> {
                         Data::String(s) => Cell::Text(s.clone()),
                         // (beyond 2^53 a number would lose digits: it stays the text it is)
                         Data::Int(i) => Cell::Int(*i),
-                        // (Excel keeps every number as a float: a whole one is the integer it shows)
-                        Data::Float(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 => Cell::Int(*f as i64),
-                        Data::Float(f) if f.is_finite() => Cell::Number(*f),
+                        Data::Float(f) if f.is_finite() => float_cell(without_noise(*f)),
                         Data::Float(f) => Cell::Text(f.to_string()),
                         Data::Bool(b) => Cell::Bool(*b),
                         Data::DateTime(dt) => excel_date(dt),
@@ -354,6 +352,18 @@ fn read_workbook(source: &Path) -> Result<Workbook> {
     }
     anyhow::ensure!(!sheets.is_empty(), "the workbook has no sheet with cells");
     Ok(sheets)
+}
+
+/// A number of a workbook. (Excel keeps every number as a float: a whole one is the integer it shows)
+fn float_cell(f: f64) -> Cell {
+    if f.fract() == 0.0 && f.abs() < 1e15 { Cell::Int(f as i64) } else { Cell::Number(f) }
+}
+
+/// `1.1 + 2.2` is stored as 3.3000000000000003, and Excel shows its first 15 digits: 3.3. The same here when that drops a tail of
+/// zeros or nines; a number that uses its digits (a third, pi) and a whole one (a long ID) keep them all.
+pub fn without_noise(f: f64) -> f64 {
+    let short = format!("{f:.14e}").parse().unwrap_or(f);
+    if f.fract() != 0.0 && number_text(short).len() + 2 < number_text(f).len() { short } else { f }
 }
 
 /// The time of an ODS cell (`PT13H30M00S`) as `excel_date` writes one: `13:30:00`, hours past 24 counted. `None` for what is no such text.
@@ -384,10 +394,13 @@ fn iso_duration(s: &str) -> Option<String> {
 /// An Excel date or time as a cell: a date (with its time when it has one), a time of day alone or a duration as text.
 fn excel_date(dt: &calamine::ExcelDateTime) -> Cell {
     let v = dt.as_f64();
-    if dt.is_duration() || (0.0..1.0).contains(&v) {
+    // (below zero there are no dates, and calamine gives its first one for all of it)
+    if dt.is_duration() || v < 1.0 {
         // (a time of day or a length of time: `hh:mm:ss`, hours past 24 counted)
         let secs = (v * 86400.0).round() as i64;
-        return Cell::Text(format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60));
+        // (one minus in front, not one in each part: `-01:30:00`, not `-1:-30:00`)
+        let (sign, secs) = (if secs < 0 { "-" } else { "" }, secs.unsigned_abs());
+        return Cell::Text(format!("{sign}{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60));
     }
     let (year, month, day, hour, minute, second, _) = dt.to_ymd_hms_milli();
     let time = v.fract() != 0.0 && (hour, minute, second) != (0, 0, 0);
@@ -739,6 +752,46 @@ mod tests {
     }
 
     #[test]
+    fn a_long_number_keeps_every_digit_in_an_ods_file() {
+        let dir = tmp("longods");
+        let src = dir.join("data.json");
+        std::fs::write(&src, r#"[{"id":1234567890123456789},{"id":-9007199254740993}]"#).unwrap();
+        let made = convert_table_file(&src, TableFormat::Ods, &TableOptions::default()).unwrap();
+        let read = read_table(&made[0]).unwrap();
+        let ids: Vec<String> = read[0].rows.iter().skip(1).map(|r| r[0].text()).collect();
+        assert_eq!(ids, ["1234567890123456789", "-9007199254740993"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sum_in_a_workbook_reads_as_excel_shows_it() {
+        let numbers = [
+            (1.1 + 2.2, "3.3"),
+            (-(1.1 + 2.2), "-3.3"),
+            (0.1 + 0.2, "0.3"),
+            (19.99 * 3.0, "59.97"),
+            (1.0 - 0.9, "0.1"),
+            (2.9999999999999996, "3"),
+            (1e-7 * 3.0, "0.0000003"),
+            // these use all their digits
+            (1.0 / 3.0, "0.3333333333333333"),
+            (std::f64::consts::PI, "3.141592653589793"),
+            (9007199254740991.0, "9007199254740991"),
+            (123456789.12, "123456789.12"),
+            (0.0, "0"),
+        ];
+        let dir = tmp("noise");
+        let workbook = vec![Sheet { name: "S".into(), rows: numbers.iter().map(|(n, _)| vec![Cell::Number(*n)]).collect() }];
+        for (name, bytes) in [("a.xlsx", table_out::xlsx(&workbook).unwrap()), ("a.ods", table_out::ods(&workbook).unwrap())] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            let read = read_table(&dir.join(name)).unwrap();
+            let read: Vec<String> = read[0].rows.iter().map(|r| r[0].text()).collect();
+            assert_eq!(read, numbers.map(|(_, shown)| shown), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_time_in_an_ods_file_reads_as_a_time() {
         use std::io::Write as _;
         assert_eq!(iso_duration("PT13H30M00S").as_deref(), Some("13:30:00"));
@@ -761,6 +814,27 @@ mod tests {
         let book = read_table(&path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(book.unwrap()[0].rows, [[Cell::Text("13:30:00".into())]]);
+    }
+
+    #[test]
+    fn a_time_below_zero_in_an_excel_file_keeps_one_minus() {
+        use rust_xlsxwriter::{Format, Workbook as Book};
+        let dir = tmp("minus");
+        let times = [(-0.0625, "-01:30:00"), (-1.25, "-30:00:00"), (-1.0 / 86400.0, "-00:00:01"), (-1e-9, "00:00:00"), (0.0625, "01:30:00")];
+        for shown_as in ["[h]:mm:ss", "h:mm"] {
+            let mut book = Book::new();
+            let format = Format::new().set_num_format(shown_as);
+            let sheet = book.add_worksheet();
+            for (row, (days, _)) in times.iter().enumerate() {
+                sheet.write_number_with_format(row as u32, 0, *days, &format).unwrap();
+            }
+            let path = dir.join("times.xlsx");
+            book.save(&path).unwrap();
+            let read = read_table(&path).unwrap();
+            let read: Vec<String> = read[0].rows.iter().map(|r| r[0].text()).collect();
+            assert_eq!(read, times.map(|(_, text)| text), "{shown_as}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn tmp(name: &str) -> PathBuf {

@@ -2,7 +2,7 @@
 //! operations on files are `operations.rs`, the menus are `menus.rs`; all of them are `impl DesktopView`.
 //!
 //! COST. Nothing runs at rest: no timer, no per-frame work, unless the seasonal falling snow is on (`seasonal`): then one
-//! 33 ms timer asks for frames while the desktop is not covered by a full-screen program, and stops with the switch. The view repaints when something changed (a message from a worker, a
+//! 31 ms timer asks for frames while the desktop is not covered by a full-screen program, and stops with the switch. The view repaints when something changed (a message from a worker, a
 //! mouse or key event, an icon that arrived). The wallpaper is one bitmap, made on a worker thread for the size it is shown at and
 //! uploaded once. Icons are asked of the shared `ImageCache` as they are drawn, which fetches them lazily and keeps them under its
 //! own budget, as the file list does. A label's line breaking is remembered by name, width, font size, family and line limit.
@@ -31,7 +31,8 @@ use rf_core::entry::{Entry, EntryKind};
 use super::args::PreviewArgs;
 use super::drop::{self, Accepts, DropAction, Over, Where};use super::geometry::Mapping;
 use super::label;
-use super::label_shadow::{self, Area, LightGrid, Shadow, Strength};
+use super::label_halo;
+use super::label_shadow::{self, Area, LightGrid, Shadow};
 use super::names;
 use super::select::{Placed, Selection, rect_of};
 use super::shared::{Peers, SharedStore};
@@ -67,6 +68,10 @@ pub(super) struct Band {
     pub cur: (i32, i32),
     pub base: BTreeSet<ItemId>,
     pub additive: bool,
+    /// True when this background press was a plain click (not closing a menu, ending a rename, or clearing an active desktop selection).
+    pub can_toggle_desktop: bool,
+    /// Set once the pointer has dragged out a marquee so dragging back to the start does not trigger a click.
+    pub moved: bool,
 }
 
 /// The rubber band after the button comes up: the rectangle it had, fading out instead of vanishing at once. The look follows
@@ -76,6 +81,19 @@ pub(super) struct Band {
 pub(super) struct BandFade {
     pub rect: Rect,
     pub started: Instant,
+}
+
+/// How long one picture of the falling snow stays: two ticks of Windows' ordinary timer (15.6 ms). The 33 ms of before were rounded up to
+/// three, and the snow fell at 21 pictures a second.
+const SNOW_FRAME: Duration = Duration::from_millis(31);
+/// How often a desktop whose snow rests under a full-screen program is looked at.
+const SNOW_LOOK: Duration = Duration::from_millis(500);
+
+/// When the snow has its next turn: `wait` after the last one was `due`, not after it was done, or every frame would come later by its own
+/// work. A picture that `took` long (no graphics card, a busy one, a 30 Hz screen) is followed by a rest three times as long: it is drawn on
+/// the thread the whole shell runs on, and a turn that never waits would never give that thread back.
+fn snow_next(due: Instant, wait: Duration, now: Instant, took: Duration) -> Instant {
+    (due + wait).max(now + took * 3)
 }
 
 /// How long the released rubber band takes to fade by default (Kirigami's short duration, Plasma's rubber band).
@@ -208,6 +226,15 @@ impl PictureShadows {
     }
 }
 
+/// The names are a little heavier than the program's other texts: white letters over a picture look thinner than on a plain ground.
+const LABEL_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+
+/// A name's shadow picture (`label_halo`); none while it is being made. `seen`: the last frame that drew it.
+struct Halo {
+    image: Option<Arc<RenderImage>>,
+    seen: u64,
+}
+
 struct LabelLayout {
     hit: Rect,
     area: Option<Area>,
@@ -223,14 +250,15 @@ struct Wrapped {
 struct WrapKey {
     name: String,
     width: u32,
+    one_line: u32,
     font: u32,
     family: SharedString,
     limit: usize,
 }
 
 impl WrapKey {
-    fn new(name: &str, width: f32, font: f32, family: &SharedString, limit: usize) -> Self {
-        Self { name: name.to_string(), width: (width * 4.0) as u32, font: (font * 4.0) as u32, family: family.clone(), limit }
+    fn new(name: &str, width: f32, one_line_w: f32, font: f32, family: &SharedString, limit: usize) -> Self {
+        Self { name: name.to_string(), width: (width * 4.0) as u32, one_line: (one_line_w * 4.0) as u32, font: (font * 4.0) as u32, family: family.clone(), limit }
     }
 }
 
@@ -258,6 +286,8 @@ struct Frame {
     font: f32,
     family: SharedString,
     icon_px: u32,
+    /// The names without the extra room (`crowded_names`).
+    crowded: BTreeSet<ItemId>,
 }
 
 /// What the host of a cover window gives its view: everything the preview's own loader would have read, read once for all the
@@ -314,8 +344,8 @@ pub struct DesktopView {
     /// The released rubber band, fading out (`None` at rest: no timer, no frames asked for).
     pub(super) band_fade: Option<BandFade>,
     pub(super) drag: Option<Drag>,
-    /// The dragged icons as last drawn: the picture, its left upper corner on the canvas and its side (see `drag_picture`).
-    pub(super) drag_icons: Vec<(Arc<RenderImage>, (i32, i32), u32)>,
+    /// The dragged icons as last drawn (see `drag_picture`).
+    pub(super) drag_icons: Vec<super::drag_picture::Shown>,
     /// Where the dragged icon would land, as the one box that glides there (`None`: no such box now).
     pub(super) landing: Option<Landing>,
     pub(super) ext_hover: Option<(i32, i32)>,
@@ -348,8 +378,14 @@ pub struct DesktopView {
     /// Cover mode: a live wallpaper app is actively drawing behind this monitor's cover window, so
     /// this view leaves its background transparent instead of drawing the static wallpaper.
     live_active: bool,
+    /// Cover mode: opacity (`0.0..=1.0`) mirrored from `SHELLDLL_DefView`'s layered alpha while a
+    /// live wallpaper app draws behind the desktop (`1.0` otherwise).
+    icon_opacity: f32,
     // misc
     wrap: HashMap<WrapKey, Wrapped>,
+    halos: HashMap<label_halo::Key, Halo>,
+    halos_wanted: Vec<label_halo::Key>,
+    halo_frame: u64,
     /// Painted last and tested first, without changing the grid order used for keyboard navigation.
     pub(super) expanded: Option<ItemId>,
     /// The click area follows the line count. The next wallpaper can arrive with the shadows already in place.
@@ -367,6 +403,8 @@ pub struct DesktopView {
     /// Whether a full-screen program covered this monitor at the last look, and when that look was (the snow pauses).
     snow_covered: bool,
     snow_checked: Option<Instant>,
+    /// When the snow was drawn last.
+    snow_drawn: Instant,
     pub(super) load_note: Option<String>,
     pub(super) tx: mpsc::UnboundedSender<Msg>,
 }
@@ -520,7 +558,11 @@ impl DesktopView {
             wall_busy: false,
             wall_gen: 0,
             live_active: false,
+            icon_opacity: 1.0,
             wrap: HashMap::new(),
+            halos: HashMap::new(),
+            halos_wanted: Vec::new(),
+            halo_frame: 0,
             expanded: None,
             label_layout: HashMap::new(),
             touched: false,
@@ -531,6 +573,7 @@ impl DesktopView {
             snow_task: None,
             snow_covered: false,
             snow_checked: None,
+            snow_drawn: Instant::now(),
             load_note: None,
             tx,
         }
@@ -539,9 +582,12 @@ impl DesktopView {
     /// The falling snow's timer, kept in line with its switch. The switch is explicit opt-in, so it is not gated by the
     /// Animations setting: with Animations on System and Windows animation effects off, an On switch silently drew nothing.
     /// Started when the snow should fall, dropped when it should not.
-    /// The timer asks for a frame every 33 ms (about 30 a second, half the usual refresh: snow does not need more),
+    /// The timer has a frame drawn every `SNOW_FRAME` (about 30 a second, half the usual refresh: snow does not need more),
     /// except while a full-screen program covers this monitor, looked at twice a second instead of every frame. With "Smooth
-    /// snow" the frames come from the screen (`render` asks for the next one, issue 5099) and the timer only looks, twice a second.
+    /// snow" the frames come from the screen (`render` asks for the next one, issue 5099) and the timer only fills in for late ones.
+    ///
+    /// The desktop is drawn at once and does not wait for its turn: it lies under every other window, and while the pointer was on
+    /// the Dock, which then wants every frame, the snow stood still for up to a second.
     fn sync_snow(&mut self, cx: &mut Context<Self>) {
         let want = crate::seasonal::desktop_snow_on(cx);
         if !want {
@@ -552,30 +598,37 @@ impl DesktopView {
             return;
         }
         self.snow_task = Some(cx.spawn(async move |this, cx| {
+            let (mut next, mut wait, mut took) = (Instant::now(), SNOW_FRAME, Duration::ZERO);
             loop {
-                let Ok(smooth) = this.update(cx, |_, cx| cx.global::<crate::settings::Settings>().seasonal_snow_smooth) else { break };
-                cx.background_executor().timer(Duration::from_millis(if smooth { 500 } else { 33 })).await;
-                let more = this.update(cx, |v, cx| {
+                next = snow_next(next, wait, Instant::now(), took);
+                cx.background_executor().timer(next.saturating_duration_since(Instant::now())).await;
+                let turn = this.update(cx, |v, cx| {
                     if !crate::seasonal::desktop_snow_on(cx) {
                         v.snow_task = None;
                         cx.notify();
-                        return false;
+                        return None;
                     }
-                    if v.cover.is_some() && v.snow_checked.is_none_or(|at| at.elapsed() >= Duration::from_millis(500)) {
+                    if v.cover.is_some() && v.snow_checked.is_none_or(|at| v.snow_covered || at.elapsed() >= SNOW_LOOK) {
                         v.snow_checked = Some(Instant::now());
                         v.snow_covered = v.backend.as_ref().and_then(|b| b.specs.get(b.canvas)).is_some_and(|spec| {
                             let r = spec.rect;
                             rf_win::dock::fullscreen::on_monitor(rf_win::dock::layout::Rect::new(r.left, r.top, r.right, r.bottom))
                         });
                     }
-                    if !v.snow_covered {
-                        cx.notify();
+                    if v.snow_covered {
+                        return Some((SNOW_LOOK, 0));
                     }
-                    true
+                    if cx.global::<crate::settings::Settings>().seasonal_snow_smooth && v.snow_drawn.elapsed() < SNOW_FRAME {
+                        return Some((SNOW_FRAME, 0));
+                    }
+                    cx.notify();
+                    Some((SNOW_FRAME, v.cover.unwrap_or(0)))
                 });
-                if !matches!(more, Ok(true)) {
-                    break;
-                }
+                let Ok(Some((then, hwnd))) = turn else { break };
+                wait = then;
+                let start = Instant::now();
+                rf_win::window::draw_now(hwnd);
+                took = start.elapsed();
             }
         }));
     }
@@ -609,6 +662,17 @@ impl DesktopView {
         if active {
             self.drop_wallpaper(cx);
         }
+        cx.notify();
+    }
+
+    /// Cover mode: sets the desktop icons' opacity (`0.0..=1.0`), mirrored from `SHELLDLL_DefView`
+    /// while a live wallpaper app is active (`1.0` otherwise).
+    pub fn set_icon_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let opacity = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 };
+        if self.icon_opacity == opacity {
+            return;
+        }
+        self.icon_opacity = opacity;
         cx.notify();
     }
 
@@ -994,8 +1058,9 @@ impl DesktopView {
                     if let Some(image) = to_render_image(&rendered.bitmap)
                         && let Some(old) = v.wall.replace(WallImage { image, size: want, shadows })
                     {
-                        // the GPU atlas keeps an uploaded image until it is told to let go
-                        cx.defer(move |cx| cx.drop_image(old.image, None));
+                        // the GPU atlas keeps an uploaded image until it is told to let go; the pieces of the old picture go with it
+                        let pieces: Vec<_> = v.halos.extract_if(|k, _| k.place.is_some()).filter_map(|(_, h)| h.image).collect();
+                        cx.defer(move |cx| pieces.into_iter().chain([old.image]).for_each(|i| cx.drop_image(i, None)));
                     }
                 } else if v.wall_asked.is_some()
                     && (v.wall_asked.is_some_and(|a| a != want && v.wall.as_ref().is_none_or(|w| w.size != a)) || v.wall_gen != gen_now)
@@ -1032,8 +1097,7 @@ impl DesktopView {
     // ---------- text ----------
 
     fn wrap_label(&mut self, name: &str, width: f32, one_line_w: f32, limit: usize, frame: &Frame, window: &Window) -> Wrapped {
-        // (the slack is a fixed share of the layout, so the width and the font already tell a cached wrap apart)
-        let key = WrapKey::new(name, width, frame.font, &frame.family, limit);
+        let key = WrapKey::new(name, width, one_line_w, frame.font, &frame.family, limit);
         if let Some(l) = self.wrap.get(&key) {
             return l.clone();
         }
@@ -1044,6 +1108,7 @@ impl DesktopView {
         // The label column's style has not been applied yet when we measure the name.
         let mut style_font = window.text_style().font();
         style_font.family = frame.family.clone();
+        style_font.weight = LABEL_WEIGHT;
         let measure = move |s: &str| -> f32 {
             if s.is_empty() {
                 return 0.0;
@@ -1090,37 +1155,87 @@ impl DesktopView {
 
     // ---------- drawing ----------
 
-    /// The shadow and the white letters share the same text and centring on every line.
-    fn label_line(text: &SharedString, w: f32, h: f32, frame: &Frame, strength: Strength) -> Div {
+    /// The name's shadow, once its picture is made; asks for it the first time.
+    /// `place`: where on the wallpaper it lies, for a name that stands on a piece of it.
+    fn halo(&mut self, lines: &Arc<[SharedString]>, line: (u32, u32), place: Option<(u64, (i32, i32))>, frame: &Frame) -> Option<Arc<RenderImage>> {
+        let key = label_halo::Key { lines: lines.clone(), family: frame.family.clone(), font: self.map.picture_px(frame.tl.font), line, place };
+        let now = self.halo_frame;
+        match self.halos.get_mut(&key) {
+            Some(h) => {
+                h.seen = now;
+                h.image.clone()
+            }
+            None => {
+                self.halos.insert(key.clone(), Halo { image: None, seen: now });
+                self.halos_wanted.push(key);
+                None
+            }
+        }
+    }
+
+    /// Makes the shadows this frame was the first to ask for, and lets go of the ones no name uses any more.
+    fn make_halos(&mut self, cx: &mut Context<Self>) {
+        let now = self.halo_frame;
+        self.halo_frame += 1;
+        if self.halos.len() > self.label_layout.len() * 2 + 128 {
+            let gone: Vec<_> = self.halos.extract_if(|_, h| h.seen != now).filter_map(|(_, h)| h.image).collect();
+            // the GPU atlas keeps an uploaded image until it is told to let go
+            cx.defer(move |cx| gone.into_iter().for_each(|i| cx.drop_image(i, None)));
+        }
+        if self.halos_wanted.is_empty() {
+            return;
+        }
+        let wanted = std::mem::take(&mut self.halos_wanted);
+        let grid = self.wall.as_ref().and_then(|w| w.shadows.as_ref()).map(|s| s.grid.clone());
+        cx.spawn(async move |this, cx| {
+            let made = cx.background_spawn(async move {
+                wanted.into_iter().filter_map(|k| Some((label_halo::draw(&k, grid.as_deref()).and_then(|p| to_render_image(&p))?, k))).collect::<Vec<_>>()
+            }).await;
+            let _ = this.update(cx, |v, cx| {
+                for (image, key) in made {
+                    if let Some(h) = v.halos.get_mut(&key) {
+                        h.image = Some(image);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The names that keep to their own cell in this frame, because the extra room of a one-line name would run into a neighbour's.
+    fn crowded_names(&mut self, order: &[(usize, DesktopItem)], frame: &Frame, window: &Window) -> BTreeSet<ItemId> {
+        let tl = frame.tl;
+        let (text_w, one_line_w) = self.name_room(&tl);
+        let unit = self.map.unit();
+        let mut spread = Vec::with_capacity(order.len());
+        let mut ids = Vec::with_capacity(order.len());
+        for (_, it) in order {
+            let Some(cell) = self.cell_rect_of(&it.id) else { continue };
+            let name = self.shown_name(it, frame.show_ext);
+            let width = self.wrap_label(&name, text_w, one_line_w, label::NORMAL_LINES, frame, window).width / unit;
+            spread.push(label::Spread { middle: (cell.left + cell.right) as f32 / 2.0, top: cell.top as f32, width });
+            ids.push(&it.id);
+        }
+        // (the gap two names of the normal width have between them in neighbouring cells)
+        let gap = (2 * (tl.text_pad + tl.margin)) as f32;
+        let crowded = label::crowded(&spread, tl.text_w() as f32, (tl.line_h * label::NORMAL_LINES as u32) as f32, gap);
+        ids.into_iter().zip(crowded).filter(|(_, c)| *c).map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The width of a line of a name, and of one that stands alone on its line. The second may run a few pixels into the tile's side
+    /// room and the cell's margin (`label::wrap_with_slack`); it is drawn centred and unwrapped, so it stands out a little on both sides.
+    fn name_room(&self, tl: &TileLayout) -> (f32, f32) {
+        let text_w = self.map.len(tl.text_w() as f32);
+        (text_w, text_w + self.map.len((4 * (tl.text_pad + tl.margin)) as f32))
+    }
+
+    /// The stand-in shadow and the white letters share the same text and centring on every line.
+    fn label_line(text: &SharedString, w: f32, h: f32, frame: &Frame, copy: Option<f32>) -> Div {
         let one = || div().absolute().w(px(w)).h(px(h)).flex().justify_center().whitespace_nowrap().text_size(px(frame.font)).line_height(px(h)).child(text.clone());
         let mut line = div().relative().w(px(w)).h(px(h));
-        if frame.drop_y.is_some() && strength.glow > 0.0 {
-            // the soft glow first, under everything: the words' own width, blurred (label_shadow::glow)
-            let (blur, spread, pad) = label_shadow::glow(frame.font);
-            let glow = gpui::BoxShadow {
-                color: black(strength.glow),
-                offset: gpui::point(px(0.), px(label_shadow::glow_drop(frame.font))),
-                blur_radius: px(blur),
-                spread_radius: px(spread),
-                inset: false,
-            };
-            line = line.child(
-                div().absolute().left(px(0.)).top(px(0.)).w(px(w)).h(px(h)).flex().justify_center().items_center().child(
-                    div()
-                        .px(px(pad))
-                        .h(px(h * 0.7))
-                        .rounded(px(h))
-                        .shadow(vec![glow])
-                        .whitespace_nowrap()
-                        .text_size(px(frame.font))
-                        .line_height(px(h * 0.7))
-                        .text_color(black(0.0))
-                        .child(text.clone()),
-                ),
-            );
-        }
-        if let Some(dy) = frame.drop_y {
-            line = line.child(one().left(px(0.)).top(px(dy)).text_color(black(strength.copy)));
+        if let (Some(dy), Some(copy)) = (frame.drop_y, copy) {
+            line = line.child(one().left(px(0.)).top(px(dy)).text_color(black(copy)));
         }
         line.child(one().left(px(0.)).top(px(0.)).text_color(white(label_shadow::TEXT_ALPHA)))
     }
@@ -1185,11 +1300,9 @@ impl DesktopView {
         let selected = self.sel.is_selected(&it.id) && !ghost;
         let renaming = self.renaming.as_ref().filter(|r| r.id == it.id).map(|r| r.input.clone());
         let name = self.shown_name(it, frame.show_ext);
-        let text_w = self.map.len(tl.text_w() as f32);
+        let (text_w, one_line_w) = self.name_room(&tl);
+        let one_line_w = if frame.crowded.contains(&it.id) { text_w } else { one_line_w };
         let limit = if self.expanded.as_ref() == Some(&it.id) { label::FOCUSED_LINES } else { label::NORMAL_LINES };
-        // a one-line name may run a few pixels into the tile's side room and the cell's margin (label::wrap_with_slack); the
-        // line is drawn centred and unwrapped, so it simply stands out a little on both sides
-        let one_line_w = text_w + self.map.len((4 * (tl.text_pad + tl.margin)) as f32);
         let lines = if renaming.is_some() { None } else { Some(self.wrap_label(&name, text_w, one_line_w, limit, frame, window)) };
         let nlines = lines.as_ref().map_or(label::NORMAL_LINES, |l| l.lines.len());
         let bounds = tl.bounds(cell, nlines, frame.work);
@@ -1209,7 +1322,21 @@ impl DesktopView {
 
         let image = self.icon_for(it, frame, cx);
         if let (true, Some(im)) = (ghost, &image) {
-            self.drag_icons.push((im.clone(), (bounds.rect.left + icon_x as i32, bounds.rect.top + icon_y as i32), frame.icon_px));
+            // (a one-line name may stand out on both sides, as `one_line_w` lets it)
+            let out = 2 * (tl.text_pad + tl.margin);
+            let name = super::drag_picture::Name {
+                lines: lines.as_ref().map(|l| l.lines.iter().cloned().collect()).unwrap_or_default(),
+                family: frame.family.clone(),
+                font: tl.font,
+                at: (bounds.rect.left + tl.text_pad as i32 - out as i32, bounds.rect.top + bounds.label_y as i32),
+                line: (tl.text_w() + 2 * out, tl.line_h),
+            };
+            self.drag_icons.push(super::drag_picture::Shown {
+                image: im.clone(),
+                at: (bounds.rect.left + icon_x as i32, bounds.rect.top + icon_y as i32),
+                side: frame.icon_px,
+                name,
+            });
         }
         let visual: AnyElement = match image {
             Some(im) => img(im).size(px(icon_l)).object_fit(ObjectFit::Contain).into_any_element(),
@@ -1233,7 +1360,7 @@ impl DesktopView {
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .child(rf_ui::input::Textarea::rename(inp, crate::text_menu::show_at, RenameSize::caption(), Some(line), px(0.)));
+                    .child(rf_ui::input::Textarea::rename(inp, crate::text_menu::show_at, RenameSize::caption(), Some(line), px(0.)).ink(p.text));
                 deferred(box_el).with_priority(1).into_any_element()
             }
             (None, Some(l)) => {
@@ -1244,6 +1371,7 @@ impl DesktopView {
                 let strength = if selected || drop_target { shadow.selected } else { shadow.normal };
                 let mut col = div()
                     .font_family(frame.family.clone())
+                    .font_weight(LABEL_WEIGHT)
                     .absolute()
                     .left(px(self.map.len(tl.text_pad as f32)))
                     .top(px(label_top))
@@ -1253,8 +1381,37 @@ impl DesktopView {
                     .flex_col()
                     // (a press on the name, for the slow second click that renames: the tile's own handler runs after this one)
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.label_hit = true));
+                // (as wide as a one-line name may stand out on both sides, as `name_room` lets it)
+                let out = 2 * (tl.text_pad + tl.margin);
+                let line = (self.map.picture_px(tl.text_w() + 2 * out), self.map.picture_px(tl.line_h));
+                // A piece of the wallpaper fits one place, and would hide the fill of a selected icon.
+                let place = if selected || drop_target || ghost || (self.cover.is_some() && self.live_active) { None } else {
+                    self.wall.as_ref().and_then(|w| w.shadows.as_ref()).map(|s| {
+                        let room = label_halo::room(self.map.picture_px(tl.font)) as i32;
+                        let on_picture = |canvas: i32| (canvas as f32 * self.map.shown).round() as i32 - room;
+                        (s.grid.id, (on_picture(bounds.rect.left + tl.text_pad as i32 - out as i32), on_picture(bounds.rect.top + bounds.label_y as i32)))
+                    })
+                };
+                let halo = frame.drop_y.and_then(|_| self.halo(&l.lines, line, place, frame));
+                let copy = halo.is_none().then_some(strength.copy);
+                let opacity = if place.is_some() { 1.0 } else { label_halo::opacity(strength.glow) };
+                if let Some(im) = halo {
+                    let logical = |physical: u32| physical as f32 / self.map.window_scale;
+                    let room = logical(label_halo::room(self.map.picture_px(tl.font)));
+                    let size = im.size(0);
+                    col = col.child(
+                        img(im)
+                            .absolute()
+                            .left(px(-self.map.len(out as f32) - room))
+                            .top(px(-room))
+                            .w(px(logical(size.width.0 as u32)))
+                            .h(px(logical(size.height.0 as u32)))
+                            .object_fit(ObjectFit::Fill)
+                            .opacity(opacity),
+                    );
+                }
                 for line in l.lines.iter() {
-                    col = col.child(Self::label_line(line, text_w, lh, frame, strength));
+                    col = col.child(Self::label_line(line, text_w, lh, frame, copy));
                 }
                 col.into_any_element()
             }
@@ -1286,6 +1443,12 @@ impl DesktopView {
         let sel_bg = Hsla { a: label_shadow::SELECTION_ALPHA, ..p.accent };
         // (an item that was cut is faded until it is pasted, as in the file list and on Explorer's desktop)
         let dimmed = it.dimmed || (crate::cut_marks::any() && self.path_of(&it.id).is_some_and(|path| crate::cut_marks::is_cut(&path)));
+        let base_opacity = if dimmed || look != Look::Normal {
+            match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }
+        } else {
+            1.0
+        };
+        let tile_opacity = base_opacity * self.icon_opacity;
         let mut el = div()
             .id(("dtile", ix + if ghost { 100_000 } else { 0 }))
             .absolute()
@@ -1296,12 +1459,12 @@ impl DesktopView {
             .rounded(radius)
             .border_1()
             .border_color(transparent_black())
-            .when(dimmed || look != Look::Normal, |d| d.opacity(match look { Look::Ghost => 0.6, Look::Faded => 0.35, Look::Normal => 0.6 }))
+            .when(tile_opacity < 1.0, |d| d.opacity(tile_opacity))
             // (no accent bar at the left edge here: that is the file list's mark; on the desktop a selected icon has the quiet fill
             // and outline only, as on Explorer's desktop)
             .when(selected, |d| d.bg(sel_bg).border_color(p.selection_border))
             .when(drop_target, |d| d.bg(Hsla { a: 0.45, ..p.accent }).border_color(p.accent))
-            .when(!selected && !ghost && !drop_target, |d| d.hover(|s| s.bg(white(0.10))))
+            .when(!selected && !ghost && !drop_target && tile_opacity > 0.0, |d| d.hover(|s| s.bg(white(0.10))))
             .child(div().absolute().left(px(self.map.len(icon_x as f32))).top(px(self.map.len(icon_y as f32))).size(px(icon_l)).flex().items_center().justify_center().child(visual))
             .children(badge)
             .child(label);
@@ -1311,6 +1474,8 @@ impl DesktopView {
             let (id1, id2) = (id.clone(), id.clone());
             el = el
                 .when(nlines > label::NORMAL_LINES, |d| d.block_mouse_except_scroll())
+                // (the hand says that one click opens it, as in the file list: issue 5013)
+                .when(super::input::opens_on_single_click(cx.global::<crate::settings::Settings>().single_click, it.is_dir), |d| d.cursor_pointer())
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| this.on_tile_down(&id1, ev, window, cx)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_tile_right(&id2, window, cx)));
             // (a folder that would refuse the files is not lit as a target: the drop falls through to the desktop's own decision, which
@@ -1485,12 +1650,12 @@ impl Render for DesktopView {
         } else {
             None
         };
-        let frame = match (self.tl, self.backend.as_ref()) {
+        let mut frame = match (self.tl, self.backend.as_ref()) {
             (Some(tl), Some(b)) => {
                 let family = cx.global::<crate::settings::InterfaceFont>().0.clone();
                 let drop_y = label_shadow::drop_offset(b.label_shadow, self.map.window_scale);
                 let work = b.specs.get(b.canvas).map_or(Rect::from_size(0, 0, canvas_px.w, canvas_px.h), |s| s.work);
-                Some(Frame { p, tl, work, show_ext, thumbs, folder_thumbs, drop_y, font: self.map.len(tl.font as f32), family, icon_px: self.map.picture_px(tl.icon) })
+                Some(Frame { p, tl, work, show_ext, thumbs, folder_thumbs, drop_y, font: self.map.len(tl.font as f32), family, icon_px: self.map.picture_px(tl.icon), crowded: BTreeSet::new() })
             }
             _ => None,
         };
@@ -1507,7 +1672,8 @@ impl Render for DesktopView {
         // the season's falling snow, over the wallpaper and under the icons; the time is the view's own clock, so the
         // flakes are where they should be after a pause instead of jumping
         let snow: Option<AnyElement> = crate::seasonal::desktop_snow_on(cx)
-            .then(|| crate::seasonal::falling_snow(cx.global::<crate::settings::Settings>().snow(), self.boot.elapsed().as_secs_f32()));
+            .then(|| crate::seasonal::falling_snow(cx.global::<crate::settings::Settings>().snow(), self.boot.elapsed().as_secs_f64()));
+        self.snow_drawn = Instant::now();
         // (not while a full-screen program covers it: the timer draws again once it is gone)
         if snow.is_some() && !self.snow_covered && cx.global::<crate::settings::Settings>().seasonal_snow_smooth {
             window.request_animation_frame();
@@ -1522,13 +1688,16 @@ impl Render for DesktopView {
         // (the landing box's place for this frame: x, y, width, height in the window, and its colour)
         let mut land_at: Option<(f32, f32, f32, f32, Hsla)> = None;
         let align = self.store.get().align_to_grid;
+        let order: Vec<(usize, DesktopItem)> = self.placed.iter().filter_map(|pl| self.by_id.get(&pl.id).map(|i| (*i, self.items[*i].clone()))).collect();
+        if let Some(frame) = &mut frame {
+            frame.crowded = self.crowded_names(&order, frame, window);
+        }
         if let Some(frame) = &frame {
             let dragging: BTreeSet<ItemId> = self.drag.as_ref().map(|d| d.ids.iter().cloned().collect()).unwrap_or_default();
             // (an item is lit only when dropping on it would hand it the files; files dragged in from other programs light the tile they
             // are over through GPUI's own drag-over style, which clears itself when they leave)
             let ro = self.read_only();
             let hot: Option<ItemId> = self.drag.as_ref().and_then(|d| d.over.as_ref().filter(|o| drop::lights_up(&d.ids, o, d.files, ro)).map(|o| o.id.clone()));
-            let order: Vec<(usize, DesktopItem)> = self.placed.iter().filter_map(|pl| self.by_id.get(&pl.id).map(|i| (*i, self.items[*i].clone()))).collect();
             crate::shell::timing::frame_begin();
             self.drag_icons.clear();
             for (ix, it) in &order {
@@ -1548,6 +1717,7 @@ impl Render for DesktopView {
             }
             crate::shell::timing::frame_done(order.len());
             self.update_label_shadows(cx);
+            self.make_halos(cx);
             // where the grabbed icon would land, outlined, unless the pointer is over something that takes the files
             if let (Some(d), Some(g)) = (self.drag.as_ref(), self.grid.as_ref())
                 && let Some(cell) = self.cell_rect_of(&d.grabbed)
@@ -1707,7 +1877,8 @@ impl Drop for DesktopView {
 
 #[cfg(test)]
 mod label_tests {
-    use super::{Area, LightGrid, PictureShadows, Rect, Size, Shadow, Strength, WrapKey};
+    use super::super::label_shadow::Strength;
+    use super::{Area, LightGrid, PictureShadows, Rect, Size, Shadow, WrapKey};
 
     #[test]
     fn a_move_uses_the_last_shadow_until_the_new_position_has_been_measured_once() {
@@ -1740,11 +1911,12 @@ mod label_tests {
 
     #[test]
     fn only_the_same_name_width_size_family_and_line_limit_reuse_the_line_breaks() {
-        let key = |name: &str, width, size, family: &'static str| WrapKey::new(name, width, size, &family.into(), 2);
+        let key = |name: &str, width, size, family: &'static str| WrapKey::new(name, width, 79.0, size, &family.into(), 2);
         let mut cache = std::collections::HashSet::new();
         assert!(cache.insert(key("Notes.txt", 71.0, 12.0, "Segoe UI")));
         assert!(!cache.insert(key("Notes.txt", 71.0, 12.0, "Segoe UI")));
-        assert!(cache.insert(WrapKey::new("Notes.txt", 71.0, 12.0, &"Segoe UI".into(), 8)));
+        assert!(cache.insert(WrapKey::new("Notes.txt", 71.0, 79.0, 12.0, &"Segoe UI".into(), 8)));
+        assert!(cache.insert(WrapKey::new("Notes.txt", 71.0, 71.0, 12.0, &"Segoe UI".into(), 2)), "beside a long neighbour");
         assert!(cache.insert(key("Notes.txt", 71.0, 12.0, "Inal Sans")));
         assert!(cache.insert(key("Notes.txt", 71.0, 13.0, "Segoe UI")));
         assert!(cache.insert(key("Notes.txt", 70.0, 12.0, "Segoe UI")));
@@ -1754,8 +1926,19 @@ mod label_tests {
 
 #[cfg(test)]
 mod landing_tests {
-    use super::{BAND_FADE_MS, Landing, band_fade_left, band_radius, landing_progress};
+    use super::{BAND_FADE_MS, Landing, SNOW_FRAME, band_fade_left, band_radius, landing_progress, snow_next};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_snow_keeps_its_pace_and_rests_after_a_slow_picture() {
+        let (due, ms) = (Instant::now(), Duration::from_millis);
+        // a picture of 2 ms that began 5 ms late does not move the next one
+        assert_eq!(snow_next(due, SNOW_FRAME, due + ms(7), ms(2)), due + SNOW_FRAME);
+        // one that took longer than a picture stays leaves the thread to the others for three times as long, and never no time at all
+        assert_eq!(snow_next(due, SNOW_FRAME, due + ms(40), ms(40)), due + ms(160));
+        // after a long pause (sleep) the missed pictures are not made up for
+        assert_eq!(snow_next(due, SNOW_FRAME, due + ms(60_000), Duration::ZERO), due + ms(60_000));
+    }
 
     /// The landing box glides: it starts where it was, is most of the way soon, and arrives; with no time to glide in it is there
     /// at once.

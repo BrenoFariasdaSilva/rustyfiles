@@ -12,7 +12,7 @@
 //! radio (issue 2745).
 
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice};
 use windows::Devices::Enumeration::{DeviceInformation, DeviceWatcher};
@@ -134,6 +134,15 @@ enum Msg {
 }
 
 const BURST: Duration = Duration::from_millis(200);
+/// The longest a burst is waited out: a headset that reports something several times a second (its battery, its signal) never lets it
+/// end, and the list then went on showing it as connected long after it was switched off (issue 8002).
+const BURST_MOST: Duration = Duration::from_secs(1);
+
+/// How long to wait for the next word of a burst that has gone on for `burst`; `None` when it is time to read.
+fn burst_wait(burst: Duration) -> Option<Duration> {
+    let left = BURST_MOST.saturating_sub(burst);
+    (!left.is_zero()).then(|| left.min(BURST))
+}
 
 /// How often the list is read again while it is followed with the panel open.
 const REFRESH: Duration = Duration::from_secs(3);
@@ -144,19 +153,25 @@ const REFRESH: Duration = Duration::from_secs(3);
 const HOLD_READS: u32 = 8;
 const HOLD_WAIT: Duration = Duration::from_secs(1);
 
-/// What to tell after a reading. `transient` says the reading saw no radio, or a radio whose state was not known yet; `held` counts
-/// the readings in a row that were not believed (kept by the caller). Pure, so the rule is tested without a radio.
-fn steady(last: Option<&BluetoothSnapshot>, now: BluetoothSnapshot, transient: bool, held: &mut u32) -> BluetoothSnapshot {
+/// What to tell after a reading, and whether the reading was accepted (not held back by `last`). `transient` says the reading saw
+/// no radio, or a radio whose state was not known yet; `held` counts the readings in a row that were not believed (kept by the
+/// caller). Pure, so the rule is tested without a radio.
+fn steady_settled(last: Option<&BluetoothSnapshot>, now: BluetoothSnapshot, transient: bool, held: &mut u32) -> (BluetoothSnapshot, bool) {
     if let Some(last) = last
         && transient
         && last.available
         && *held < HOLD_READS
     {
         *held += 1;
-        return last.clone();
+        return (last.clone(), false);
     }
     *held = if transient { (*held).max(1) } else { 0 };
-    now
+    (now, true)
+}
+
+#[cfg(test)]
+fn steady(last: Option<&BluetoothSnapshot>, now: BluetoothSnapshot, transient: bool, held: &mut u32) -> BluetoothSnapshot {
+    steady_settled(last, now, transient, held).0
 }
 
 /// Whether a reading is in doubt: the reading itself was (`transient`: no radio, or one that does not know its state yet), or
@@ -203,7 +218,6 @@ pub fn subscribe_paced(pace: Pace, callback: impl Fn(&BluetoothSnapshot) + Send 
     let wake = tx.clone();
     let spawned = std::thread::Builder::new().name("rf-bluetooth".into()).spawn(move || {
         init_mta();
-        let mut keep = Follow::new(&wake);
         let mut shown: Option<BluetoothSnapshot> = None;
         let mut good: Option<BluetoothSnapshot> = cached();
         let tell = |shown: &mut Option<BluetoothSnapshot>, s: BluetoothSnapshot| {
@@ -219,14 +233,17 @@ pub fn subscribe_paced(pace: Pace, callback: impl Fn(&BluetoothSnapshot) + Send 
         let mut read_and_tell = |shown: &mut Option<BluetoothSnapshot>, good: &mut Option<BluetoothSnapshot>, held: &mut u32| {
             let (now, transient) = read_with_doubt();
             let transient = doubtful(good.as_ref(), &now, transient);
-            let s = steady(good.as_ref(), now, transient, held);
-            if !transient {
+            let (s, settled) = steady_settled(good.as_ref(), now, transient, held);
+            if settled {
                 *good = Some(s.clone());
+                remember(&s);
             }
             tell(shown, s);
         };
+        // Read before starting the WinRT watchers so an open Control Centre gets fresh state at once.
         read_and_tell(&mut shown, &mut good, &mut held);
-        let mut heard = std::time::Instant::now();
+        let mut keep = Follow::new(&wake);
+        let mut heard = Instant::now();
         loop {
             // (a reading that was not believed is looked at again soon)
             let wait = if held > 0 && held < HOLD_READS { HOLD_WAIT } else { wait_for(pace, heard.elapsed()) };
@@ -234,6 +251,8 @@ pub fn subscribe_paced(pace: Pace, callback: impl Fn(&BluetoothSnapshot) + Send 
                 Ok(msg) => msg,
                 // (music or voice can come or go with no word from the connection watchers: look again; the same reading is not told)
                 Err(RecvTimeoutError::Timeout) => {
+                    // the radio may have appeared or been recreated since the last read
+                    keep.refresh_radio(&wake);
                     read_and_tell(&mut shown, &mut good, &mut held);
                     continue;
                 }
@@ -242,9 +261,9 @@ pub fn subscribe_paced(pace: Pace, callback: impl Fn(&BluetoothSnapshot) + Send 
             if matches!(msg, Msg::Quit) {
                 break;
             }
-            heard = std::time::Instant::now();
-            loop {
-                match rx.recv_timeout(BURST) {
+            heard = Instant::now();
+            while let Some(wait) = burst_wait(heard.elapsed()) {
+                match rx.recv_timeout(wait) {
                     Ok(Msg::Quit) => {
                         keep.stop();
                         return;
@@ -277,17 +296,25 @@ fn radio() -> Option<Radio> {
     super::radio::find(super::radio::Kind::Bluetooth)
 }
 
-/// The last real reading that saw the radio, kept across follower threads: a new panel's thread starts from it, so a
+/// How long a cached reading stays fresh across panel reopenings: long enough to bridge a brief glitch right after closing or
+/// switching, short enough that Bluetooth turned off in Windows is not hidden by an old connected snapshot.
+const CACHE_FRESH: Duration = Duration::from_secs(10);
+
+/// The last settled reading, kept across follower threads with its timestamp: a new panel's thread starts from it while fresh, so a
 /// listing that misses the radio on its first reading does not show the tile as unavailable while the connection is still there.
-static LAST: std::sync::Mutex<Option<BluetoothSnapshot>> = std::sync::Mutex::new(None);
+static LAST: std::sync::Mutex<Option<(BluetoothSnapshot, Instant)>> = std::sync::Mutex::new(None);
+
+fn fresh_cached(slot: Option<&(BluetoothSnapshot, Instant)>, now: Instant) -> Option<BluetoothSnapshot> {
+    slot.filter(|(_, at)| now.saturating_duration_since(*at) < CACHE_FRESH).map(|(s, _)| s.clone())
+}
 
 fn cached() -> Option<BluetoothSnapshot> {
-    LAST.lock().ok().and_then(|slot| slot.clone())
+    LAST.lock().ok().and_then(|slot| fresh_cached(slot.as_ref(), Instant::now()))
 }
 
 fn remember(snapshot: &BluetoothSnapshot) {
     if let Ok(mut slot) = LAST.lock() {
-        *slot = Some(snapshot.clone());
+        *slot = Some((snapshot.clone(), Instant::now()));
     }
 }
 
@@ -462,6 +489,15 @@ fn poke(wake: &Sender<Msg>) -> impl Fn() + Send + 'static {
 mod tests {
     use super::*;
 
+    /// Issue 8002: words that never stop coming do not put the reading off for good.
+    #[test]
+    fn a_burst_that_does_not_end_is_read_after_a_second() {
+        assert_eq!(burst_wait(Duration::ZERO), Some(BURST));
+        assert_eq!(burst_wait(Duration::from_millis(900)), Some(Duration::from_millis(100)));
+        assert_eq!(burst_wait(BURST_MOST), None);
+        assert_eq!(burst_wait(Duration::from_secs(40)), None);
+    }
+
     #[test]
     fn a_device_gets_its_battery_and_its_sound_by_its_address() {
         let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -606,5 +642,29 @@ mod tests {
         let s = BluetoothSnapshot::default();
         assert!(!s.available && s.connected.is_empty());
         assert_eq!(s.power, Power::Off);
+    }
+
+    #[test]
+    fn expired_cache_does_not_hold_stale_connected_state() {
+        let on = BluetoothSnapshot { available: true, power: Power::On, connected: vec!["Buds".into()], ..Default::default() };
+        let t0 = Instant::now();
+        let slot = Some((on.clone(), t0));
+        assert_eq!(fresh_cached(slot.as_ref(), t0 + CACHE_FRESH - Duration::from_millis(1)), Some(on));
+        assert_eq!(fresh_cached(slot.as_ref(), t0 + CACHE_FRESH), None, "stale cache must expire");
+    }
+
+    #[test]
+    fn settled_disabled_reading_marks_state_as_settled() {
+        let on = BluetoothSnapshot { available: true, power: Power::On, connected: vec!["Buds".into()], ..Default::default() };
+        let gone = without_radio(true, None);
+        let mut held = 0;
+        for _ in 0..HOLD_READS {
+            let (snap, settled) = steady_settled(Some(&on), gone.clone(), true, &mut held);
+            assert_eq!(snap, on);
+            assert!(!settled);
+        }
+        let (snap, settled) = steady_settled(Some(&on), gone.clone(), true, &mut held);
+        assert_eq!(snap, gone);
+        assert!(settled, "after HOLD_READS the settled state replaces the old cached snapshot");
     }
 }

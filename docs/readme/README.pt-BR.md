@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Esta é uma tradução; a referência é o <a href="../../README.md">README</a> em inglês.</sub></p>
@@ -85,6 +86,7 @@
 > [!IMPORTANT]
 > **Baixe o rustyfiles somente pelas [Releases](https://github.com/gelenmedya/rustyfiles/releases) deste repositório, em [rustyfiles.com](https://rustyfiles.com) (que leva até aqui), pelo seu [bucket do Scoop](https://github.com/gelenmedya/scoop-rustyfiles) ou pelo [espelho no SourceForge](https://sourceforge.net/projects/rustyfiles/).**
 > As cópias instaladas se atualizam sozinhas pelas Releases. Sites como rustyfiles.org e cópias deste repositório em outras contas não são meus, e o download que o rustyfiles.org oferecia não era o nosso arquivo. Ninguém do rustyfiles vai pedir que você cole um comando no PowerShell ou na caixa Executar para instalar ou consertar algo: um comentário ou mensagem que faça isso é malware. O GitHub mostra o SHA-256 de cada arquivo de release ao lado dele, e as notas de cada release terminam com os relatórios do VirusTotal.
+> O rustyfiles não tem grupo nem canal no Telegram: um que ofereça um "beta" por lá não é nosso. Fora do GitHub, estamos no [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) e [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -231,12 +233,12 @@ UnRAR oficial (decodificar e verificar cada CRC, arquivos no cache do sistema):
 
 De um SSD NVMe para outro (C: para E:), cada ferramenta até dizer que terminou, mediana de três execuções:
 
-|  | rustyfiles | Explorador de Arquivos / Files (motor do Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+|  | rustyfiles | Explorador de Arquivos / Files (motor do Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10.000 arquivos pequenos (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 fotos e clipes (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| Um arquivo de 4.3 GB | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10.000 arquivos pequenos para um SSD sem DRAM (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10.000 arquivos pequenos (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 fotos e clipes (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| Um arquivo de 4.3 GB | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10.000 arquivos pequenos para um SSD sem DRAM (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 Em um disco giratório (também em uma caixa USB), o rustyfiles copia um arquivo por vez, como o Explorador de Arquivos.
 
@@ -403,6 +405,7 @@ Desligados por padrão, cada um com sua própria chave. O Dock e a área de trab
 - **Painel de emojis e histórico da área de transferência.** <kbd>Win</kbd>+<kbd>.</kbd> abre o nosso próprio painel de emojis, kaomojis e símbolos, com busca no seu idioma, no seu tema e no material das janelas. No modo shell, <kbd>Win</kbd>+<kbd>V</kbd> mostra o histórico da área de transferência, com uma pequena miniatura de cada imagem copiada. Ligue em Configurações › Teclado e mouse › Atalhos em toda parte.
 - **Como shell.** Sem o Explorer, <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> e <kbd>Win</kbd>+<kbd>Space</kbd> funcionam, as Configurações do Windows abrem, e uma captura de tela sai com <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, o botão da central de controle ou `rustyfiles --snip`; o aviso dela pode copiar o texto da imagem, lido pelo OCR do próprio Windows.
 - **HyperMouse** (desligado por padrão): o movimento do ponteiro fica borrado, e o ponteiro cresce quando você sacode o mouse.
+  O desfoque de movimento foi inspirado em uma ideia de [zox](https://github.com/Tcpzox).
 - **Brilho para cada monitor.** O Windows tem um controle deslizante só para a tela de um notebook; a
   central de controle do Dock tem um para cada monitor. Monitores externos são ajustados por DDC/CI, que quase todo
   monitor de mesa dos últimos quinze anos fala por DisplayPort, HDMI e DVI. Se um monitor não tiver
@@ -613,6 +616,7 @@ beta sobre o mesmo núcleo, e uma versão para Linux está crescendo no main. Re
 ## Listado em
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), como alternativa ao Explorador de Arquivos
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), na seção Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), na seção de gerenciadores de arquivos
 - [Scoop](https://scoop.sh), pelo seu próprio bucket (veja [Instalação](#instalação))
@@ -632,6 +636,7 @@ O rustyfiles é gratuito e continuará sendo. Estas pessoas apoiam o desenvolvim
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Agradecimentos
 

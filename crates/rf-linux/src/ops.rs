@@ -186,6 +186,49 @@ fn reached_the_disk(synced: std::io::Result<()>) -> std::io::Result<()> {
     }
 }
 
+/// Keeps a copy's writes close to what the destination has really taken (issue 6006). The kernel's write cache takes gigabytes at
+/// once: with a slow share or stick behind it the bar was at 100 % within seconds and then stood there, with no way to pause or
+/// cancel, until the last sync was through. Each full window is handed to the disk at once, and the one before it waited for, so at
+/// most two are on their way while a fast disk always has one to work on.
+struct WriteBehind {
+    at: u64,
+    works: bool,
+}
+
+impl WriteBehind {
+    const WINDOW: u64 = 8 << 20;
+
+    fn new() -> Self {
+        Self { at: 0, works: true }
+    }
+
+    /// `written`: how much of the file has been written so far. An error here is one of the copy: the last sync may not tell of it again.
+    fn follow(&mut self, to: &std::fs::File, written: u64) -> std::io::Result<()> {
+        const START: libc::c_uint = libc::SYNC_FILE_RANGE_WRITE;
+        const FINISH: libc::c_uint = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+        while self.works && written - self.at >= Self::WINDOW {
+            self.ask(to, self.at, START)?;
+            if self.at >= Self::WINDOW {
+                self.ask(to, self.at - Self::WINDOW, FINISH)?;
+            }
+            self.at += Self::WINDOW;
+        }
+        Ok(())
+    }
+
+    fn ask(&mut self, to: &std::fs::File, from: u64, flags: libc::c_uint) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a plain call on a file that stays open.
+        if unsafe { libc::sync_file_range(to.as_raw_fd(), from as libc::off64_t, Self::WINDOW as libc::off64_t, flags) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        // (a file system without this call: the last sync alone, as before)
+        self.works = false;
+        if e.raw_os_error() == Some(libc::ESPIPE) { Ok(()) } else { reached_the_disk(Err(e)) }
+    }
+}
+
 /// Copies one file's bytes, permissions and times; a link as a link.
 fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     let md = std::fs::symlink_metadata(src)?;
@@ -220,6 +263,7 @@ fn write_part(src: &Path, mut from: std::fs::File, mut to: std::fs::File, md: &s
     let limit = run.tracker.limit.load(Ordering::Relaxed);
     let started = std::time::Instant::now();
     let mut copied: u64 = 0;
+    let mut behind = WriteBehind::new();
     loop {
         if run.cancelled() {
             return Ok(false);
@@ -230,6 +274,7 @@ fn write_part(src: &Path, mut from: std::fs::File, mut to: std::fs::File, md: &s
         }
         to.write_all(&buf[..n])?;
         copied += n as u64;
+        behind.follow(&to, copied)?;
         run.add_chunk(n as u64, src);
         // the speed limit from Settings (bytes per second, 0 = none)
         if limit > 0 {
@@ -723,6 +768,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Issue 6006: a file of several write-behind windows and a bit more arrives whole.
+    #[test]
+    fn a_file_longer_than_the_write_behind_windows_arrives_whole() {
+        let d = scratch("behind6006");
+        std::fs::create_dir(d.join("out")).unwrap();
+        let data: Vec<u8> = (0..(WriteBehind::WINDOW * 3 + 12_345) as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        std::fs::write(d.join("big"), &data).unwrap();
+        assert!(transfer(Transfer::Copy, &[d.join("big")], &d.join("out"), &tracker()).unwrap());
+        assert!(std::fs::read(d.join("out/big")).unwrap() == data);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue 6006: a place that cannot be synced in parts is no failed copy, and is asked only once.
+    #[test]
+    fn write_behind_gives_up_quietly_where_there_is_no_such_call() {
+        let null = std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
+        let mut behind = WriteBehind::new();
+        behind.follow(&null, WriteBehind::WINDOW * 3).unwrap();
+        assert!(!behind.works);
     }
 
     #[test]

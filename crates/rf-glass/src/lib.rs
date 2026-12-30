@@ -372,6 +372,10 @@ pub(crate) enum Cmd {
     /// The process-wide look changed (`set_look`): every window draws again.
     LookChanged,
     Shown { hwnd: isize },
+    /// One window's glass comes on the screen in the same frame as another one's leaves it ([`take_over`]).
+    TakeOver { from: isize, to: isize },
+    /// A window with glass is about to open: the graphics device is made ready ([`warm`]).
+    Warm,
     /// A window's glass may (or may not) freeze while the window is not in front, see [`set_freezable`].
     Freezable { hwnd: isize, on: bool },
     /// Something that decides what a window is owed changed (the setting [`set_freeze_when_behind`], the foreground window, the pointer
@@ -399,6 +403,8 @@ impl Cmd {
             Cmd::SetLens { .. } => "set_lens",
             Cmd::LookChanged => "look",
             Cmd::Shown { .. } => "shown",
+            Cmd::TakeOver { .. } => "take_over",
+            Cmd::Warm => "warm",
             Cmd::Freezable { .. } => "freezable",
             Cmd::CareChanged => "care",
             Cmd::ScanNow => "scan",
@@ -425,6 +431,23 @@ pub fn set_opening(hwnd: isize, on: bool) {
     } else {
         s.remove(&hwnd);
     }
+}
+
+/// Says that a window with glass is about to open: the engine makes its graphics device now, on its own thread, beside the making of the
+/// window, and not only when the window is attached. The device is most of what a first glass waits for (40 to 130 ms, measured
+/// 2026-12-29), and it goes away with the last glass window, so every window that opens alone needs a new one. When no window comes it
+/// is let go again a few seconds later. Costs nothing while some glass is on.
+pub fn warm() {
+    if !any_active() {
+        send(Cmd::Warm);
+    }
+}
+
+/// Whether a window whose `DWMWA_CLOAKED` is `value` is off the screen for another reason than waiting for its first glass
+/// ([`set_opening`]). For code that waits for a window to be seen: one that is opening with the glass uncloaks by itself, and only once
+/// the interface thread is free to do it.
+pub fn is_hidden_by_cloak(hwnd: isize, value: u32) -> bool {
+    engine::counts_as_cloaked(value, is_opening(hwnd))
 }
 
 pub(crate) fn is_opening(hwnd: isize) -> bool {
@@ -787,6 +810,7 @@ pub fn detach(hwnd: isize) {
     lumas().remove(&hwnd);
     present_seqs().remove(&hwnd);
     crossproc::mark(hwnd, false);
+    held().remove(&hwnd);
     set_rim_cap(hwnd, None);
     forget_lenses(hwnd);
     // The engine lifts the window's capture exclusion itself, AFTER it has taken its target off the window: lifted earlier, one more
@@ -842,6 +866,30 @@ pub fn set_look(params: LookParams) {
     }
     // without a running engine nothing is drawn; the thread that starts later reads the value itself
     send_if_running(Cmd::LookChanged);
+}
+
+/// Windows whose glass is drawn but not put on the screen yet ([`hold`]).
+static HELD: Mutex<BTreeSet<isize>> = Mutex::new(BTreeSet::new());
+
+fn held() -> std::sync::MutexGuard<'static, BTreeSet<isize>> {
+    HELD.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The glass this window gets next is drawn (its state becomes `Running`) and stays off the screen until [`take_over`]. Call it before
+/// [`attach_with`].
+pub fn hold(hwnd: isize) {
+    held().insert(hwnd);
+}
+
+pub(crate) fn is_held(hwnd: isize) -> bool {
+    held().contains(&hwnd)
+}
+
+/// The glass of `to` ([`hold`]) comes on the screen and the glass of `from` leaves it, in one frame of the compositor: two panels over
+/// each other never show both tints or none. `from` keeps its (unseen) glass until it is detached.
+pub fn take_over(from: isize, to: isize) {
+    held().remove(&to);
+    send_if_running(Cmd::TakeOver { from, to });
 }
 
 /// Ask for a fresh frame after showing a previously hidden glass window.

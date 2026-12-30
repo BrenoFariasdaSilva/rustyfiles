@@ -15,13 +15,40 @@ enum FileOp: Sendable {
     typealias Missed = (url: URL, to: URL?, why: String)
 
     /// Does what it can (nothing is overwritten), and returns what undoes that and the items it had to leave.
-    func perform() -> (inverse: FileOp, missed: [Missed]) {
+    /// `mover`: carries what goes back to another disk (its progress and Stop); one without a card when nil.
+    func perform(_ mover: Transfer? = nil) -> (inverse: FileOp, missed: [Missed]) {
         var missed: [Missed] = []
-        let inverse = perform(&missed)
+        let inverse = perform(&missed, mover ?? Transfer.forUndo())
         return (inverse, missed)
     }
 
-    private func perform(_ missed: inout [Missed]) -> FileOp {
+    /// What it would copy to another disk: that can take minutes.
+    var goingAcross: [URL] {
+        switch self {
+        case .moves(let pairs):
+            let across = Self.across(pairs)
+            return pairs.map(\.from).filter { across.contains($0.path) }
+        case .trash: return []
+        case .group(let ops): return ops.flatMap(\.goingAcross)
+        }
+    }
+
+    /// The paths (`from`) that go to another disk. (Asked once per folder, not per item.)
+    private static func across(_ pairs: [(from: URL, to: URL)]) -> Set<String> {
+        var disks: [String: dev_t] = [:]
+        func disk(_ u: URL) -> dev_t {
+            let dir = u.deletingLastPathComponent().path
+            if let d = disks[dir] { return d }
+            var st = stat(), path = dir
+            // (one that is not there yet is where the nearest folder above it is)
+            while stat(path, &st) != 0, path != "/" { path = (path as NSString).deletingLastPathComponent }
+            disks[dir] = st.st_dev
+            return st.st_dev
+        }
+        return Set(pairs.filter { disk($0.from) != disk($0.to) }.map(\.from.path))
+    }
+
+    private func perform(_ missed: inout [Missed], _ mover: Transfer) -> FileOp {
         let fm = FileManager.default
         // (not fileExists, which looks where a link points: a link to nothing is moved back too)
         func number(_ url: URL) -> String? {
@@ -50,6 +77,7 @@ enum FileOp: Sendable {
         switch self {
         case .moves(let pairs):
             var done: [(from: URL, to: URL)] = [], stuck = false
+            let across = Self.across(pairs)
             let taken = unfilled.filter(isThere)
             for p in pairs where !isOther(p.from) && !holdsLeft(p.from) {
                 // its folder could not come back because another one has the name: it does not go into that one
@@ -58,7 +86,7 @@ enum FileOp: Sendable {
                 if missed.contains(where: { $0.to?.path == p.from.path }) && !isThere(p.from) { continue }
                 if attempt(p.from, to: p.to, {
                     try fm.createDirectory(at: p.to.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try fm.moveItem(at: p.from, to: p.to)
+                    if across.contains(p.from.path) { try mover.carry(p.from, to: p.to) } else { try fm.moveItem(at: p.from, to: p.to) }
                 }) {
                     done.append((from: p.to, to: p.from))
                     // (a later step may start there again)
@@ -87,7 +115,7 @@ enum FileOp: Sendable {
             return .moves(back)
         case .group(let ops):
             var inverses: [FileOp] = []
-            for op in ops { inverses.append(op.perform(&missed)) }
+            for op in ops { inverses.append(op.perform(&missed, mover)) }
             return .group(inverses.reversed())
         }
     }
@@ -123,16 +151,26 @@ final class FileUndo: NSObject {
     /// The same, with the undo worked out when the user asks for it.
     func record(title: String, undo: @escaping () -> FileOp) {
         manager.beginUndoGrouping()
-        manager.registerUndo(withTarget: self) { me in me.run(undo(), title: title) }
+        manager.registerUndo(withTarget: self) { me in me.run(title: title, undo) }
         manager.setActionName(title)
         manager.endUndoGrouping()
     }
 
-    private func run(_ op: FileOp, title: String) {
+    /// How many undos and redos are running off the main thread, and the last of them.
+    private(set) var running = 0
+    private var last: Task<Void, Never>?
+
+    /// `work`: what to do, asked for when its turn comes (nil: nothing, because what it was to take back was not done).
+    private func run(title: String, _ work: @escaping () -> FileOp?) {
+        // One that copies to another disk (a move between disks taken back) runs off the main thread, with a card of its own and
+        // Stop. What is undone after it waits for it, as it may need what that one brings back.
+        if running > 0 { return runAside(title: title, work) }
+        guard let op = work() else { return }
+        if !op.goingAcross.isEmpty { return runAside(title: title) { op } }
         let (inverse, missed) = op.perform()
         if !inverse.affectedFolders.isEmpty {
             // registered while undoing, this becomes the redo (and the other way round)
-            manager.registerUndo(withTarget: self) { me in me.run(inverse, title: title) }
+            manager.registerUndo(withTarget: self) { me in me.run(title: title) { inverse } }
             manager.setActionName(title)
         }
         FileOps.notifyChanged(op.affectedFolders + inverse.affectedFolders)
@@ -141,6 +179,45 @@ final class FileUndo: NSObject {
         // (after the undo manager is done with this one; a block of the main queue would keep the
         // lists from refreshing while the message is open)
         RunLoop.main.perform { MainActor.assumeIsolated { Self.tell(missed, title: what) } }
+    }
+
+    /// `run` off the main thread, after those that were asked for before it. Its redo is registered now, as undoing requires, and
+    /// filled in at the end: asked for before that, it waits for its turn too.
+    private func runAside(title: String, _ work: @escaping () -> FileOp?) {
+        final class Inverse { var op: FileOp? }
+        let inverse = Inverse()
+        manager.registerUndo(withTarget: self) { me in me.run(title: title) { inverse.op } }
+        manager.setActionName(title)
+        let undoing = manager.isUndoing, before = last
+        let mover = Transfer.forUndo()
+        running += 1
+        last = Task { @MainActor in
+            await before?.value
+            guard let op = work() else {
+                running -= 1
+                return
+            }
+            let across = op.goingAcross
+            var card: StatusCenter.Card?
+            if !across.isEmpty {
+                let doing = undoing ? String(localized: "Undoing: \(title)") : String(localized: "Redoing: \(title)")
+                card = StatusCenter.shared.add(title: doing, folder: nil) { mover.cancelled = true }
+            }
+            let (inv, missed) = await Task.detached(priority: .userInitiated) { [card] in
+                mover.expect(across, card: card)
+                return op.perform(mover)
+            }.value
+            running -= 1
+            if mover.cancelled { card?.cancelled() } else if let m = missed.first { card?.fail(m.why) } else { card?.succeed() }
+            // (what was done before or after a failure keeps its redo)
+            if !inv.affectedFolders.isEmpty { inverse.op = inv }
+            FileOps.notifyChanged(op.affectedFolders + inv.affectedFolders)
+            // (a Stop is no news to who asked for it)
+            if !mover.cancelled {
+                let what = undoing ? String(localized: "Not everything could be undone.") : String(localized: "Not everything could be redone.")
+                RunLoop.main.perform { MainActor.assumeIsolated { Self.tell(missed, title: what) } }
+            }
+        }
     }
 
     /// Says which items an operation left as they were, and why.
@@ -281,6 +358,47 @@ final class Transfer: @unchecked Sendable {
         }
     }
 
+    /// One that takes things back to another disk for an undo (`carry`).
+    static func forUndo() -> Transfer { Transfer(.move, [], into: URL(fileURLWithPath: "/")) }
+
+    /// What `carry` is about to take, for the card's progress.
+    func expect(_ urls: [URL], card: StatusCenter.Card?) {
+        currentCard = card
+        total = urls.reduce(0) { $0 + Self.size(of: $1) }
+    }
+
+    /// Moves an item back to another disk: copied, compared, then removed there, as a move is made
+    /// (FileManager's own move can't be stopped, and one cut short leaves half an item under the real name).
+    func carry(_ from: URL, to: URL) throws {
+        let name = from.lastPathComponent
+        let stopped = FileOps.Failure(message: String(localized: "“\(name)” was left where it is: stopped."))
+        if cancelled { throw stopped }
+        guard Self.identity(to.path) == nil else {
+            throw FileOps.Failure(message: String(localized: "There is already an item named “\(to.lastPathComponent)”."))
+        }
+        Self.arrive(to, true)
+        defer { Self.arrive(to, false) }
+        // (as Stop does: only what this copy wrote is deleted)
+        func removeCopy() { if !holdsOthers(to.path), wrote(to.path) { try? FileManager.default.removeItem(at: to) } }
+        do {
+            try copy(from, to: to, card: currentCard)
+            if !cancelled, !Self.same(from, to, full: false) {
+                throw FileOps.Failure(message: String(localized: "The copy of “\(name)” does not match the original."))
+            }
+        } catch {
+            removeCopy()
+            throw error
+        }
+        if cancelled {
+            removeCopy()
+            throw stopped
+        }
+        try FileManager.default.removeItem(at: from)
+    }
+
+    /// What quitting stops.
+    private var work: RunningWork?
+
     init(_ kind: Kind, _ sources: [URL], into dest: URL) {
         self.kind = kind
         self.sources = sources
@@ -311,7 +429,9 @@ final class Transfer: @unchecked Sendable {
         limit = Double(AppSettings.copyLimit) * 1_000_000
         verify = AppSettings.verifyCopies
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try self.run(card: card, window: window) }
+            let result = Result { try self.run(card: card, window: window, title: title) }
+            // (here, not on the main thread: a quit waits there for this)
+            self.work?.end()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     // (the last report may have come too soon to reach the card)
@@ -351,9 +471,11 @@ final class Transfer: @unchecked Sendable {
         let source: URL
         var target: URL
         var replace: Bool
+        /// Keep both: it gets a number.
+        var numbered = false
     }
 
-    private func run(card: StatusCenter.Card, window: NSWindow?) throws -> [URL] {
+    private func run(card: StatusCenter.Card, window: NSWindow?, title: String) throws -> [URL] {
         let fm = FileManager.default
         var steps: [Step] = []
         for src in sources {
@@ -396,12 +518,33 @@ final class Transfer: @unchecked Sendable {
                 switch answer {
                 case .skip: steps.remove(at: i)
                 case .replace: steps[i].replace = true
-                case .keepBoth:
-                    let t = steps[i].target
-                    steps[i].target = FileOps.unique(t.deletingPathExtension().lastPathComponent, ext: t.pathExtension, in: t.deletingLastPathComponent())
+                case .keepBoth: steps[i].numbered = true
                 }
             }
         }
+
+        // Two items of one name, from two folders, both arrive, the later one with a number. (It took the other's place in a
+        // Replace, and in Keep both they got one name.)
+        let caseSensitive = (try? dest.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) == true
+        var given: Set<String> = []
+        func key(_ u: URL) -> String {
+            let name = u.lastPathComponent.precomposedStringWithCanonicalMapping
+            return caseSensitive ? name : name.lowercased()
+        }
+        for i in steps.indices {
+            let t = steps[i].target, stem = t.deletingPathExtension().lastPathComponent, ext = t.pathExtension
+            var n = 1
+            while given.contains(key(steps[i].target)) || steps[i].numbered && Self.identity(steps[i].target.path) != nil {
+                n += 1
+                steps[i].numbered = true
+                steps[i].replace = false
+                steps[i].target = t.deletingLastPathComponent().appendingPathComponent(ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)")
+            }
+            given.insert(key(steps[i].target))
+        }
+
+        // (not before the names are settled: while that question is open there is nothing to stop)
+        work = RunningWork(title) { [weak self] in self?.cancelled = true }
 
         // out of an archive: their links were made elsewhere, and are looked at again here (also after an error or Stop).
         // Only what this run put there: a link in an item that was there before, and stays, is not its to delete.
@@ -705,7 +848,7 @@ final class Transfer: @unchecked Sendable {
         return "\(st.st_size > 0 ? id : "")/\(st.st_size)/\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
     }
 
-    private func copy(_ src: URL, to dst: URL, card: StatusCenter.Card) throws {
+    private func copy(_ src: URL, to dst: URL, card: StatusCenter.Card?) throws {
         currentCard = card
         written = []
         nextFile()

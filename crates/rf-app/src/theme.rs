@@ -729,7 +729,8 @@ fn selected_item_at(p: &Palette, percent: u8) -> Hsla {
 }
 
 /// The selection marker shared by every list (sidebar, details, columns, menus): a short
-/// rounded accent bar on the left edge of a selected row. The row must be `relative()`.
+/// rounded accent bar on the leading edge of a selected row: the left one, or the right one, beside the icon, when the layout is
+/// right to left (issue 7499: a `left` of its own is not mirrored with the rest). The row must be `relative()`.
 pub fn selection_pill(p: &Palette) -> Div {
     selection_pill_joined(p, false, false)
 }
@@ -742,7 +743,7 @@ pub fn selection_pill_joined(p: &Palette, above: bool, below: bool) -> Div {
     let r = px(1.5);
     div()
         .absolute()
-        .left(px(0.))
+        .map(|d| if gpui::layout_rtl() { d.right(px(0.)) } else { d.left(px(0.)) })
         .top(px(top))
         .bottom(px(bottom))
         .w(px(3.))

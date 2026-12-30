@@ -64,9 +64,9 @@ const X_SIZE: f32 = 28.0;
 /// How often the ages ("5 dk") are written again while the panel is open (they change at most once a minute).
 const AGE_EVERY: Duration = Duration::from_secs(20);
 
-/// Cache key for a notification app icon at a given physical pixel size.
-fn icon_key(app_id: &str, px_size: u32) -> String {
-    format!("n:{app_id}@{px_size}")
+/// Cache key for a notification app icon at a given physical pixel size, in the dark theme or the light one.
+fn icon_key(app_id: &str, px_size: u32, dark: bool) -> String {
+    format!("n:{app_id}@{px_size}@{dark}")
 }
 
 pub struct NotifView {
@@ -233,7 +233,7 @@ impl NotifView {
             // an island growing into this panel: its glass is a shape in the window that the growth moves (grow_host.rs)
             self.popup = Some(match super::grow_host::shape_for_attach(super::panel::NOTIFICATIONS, cx) {
                 Some((shape, radius)) => PopupGlass::start_dock_panel_shaped(self.hwnd, dark, shape, radius),
-                None => PopupGlass::start_dock_panel(self.hwnd, dark),
+                None => PopupGlass::start_island_panel(self.hwnd, dark),
             });
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
@@ -249,13 +249,13 @@ impl NotifView {
 
     /// Hidden: the glass comes off, the reader ends and the user's texts are dropped. The count was told to the dot at each reading.
     pub fn on_hidden(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let (scale, dark) = cx.try_global::<Env>().map_or((1.0, true), |e| (e.scale, e.dark));
         let px_size = (ICON * scale.max(1.0)).ceil() as u32;
         let keep: HashSet<String> = self
             .groups
             .iter()
             .filter(|g| !g.app_id.is_empty())
-            .map(|g| icon_key(&g.app_id, px_size))
+            .map(|g| icon_key(&g.app_id, px_size, dark))
             .collect();
         self.shown = false;
         self.anim = None;
@@ -505,9 +505,9 @@ impl NotifView {
 
     /// A program's picture at `logical` px, a first-letter box until it has arrived.
     fn picture(&mut self, app_id: &str, name: &str, look: &Look, cx: &mut Context<Self>) -> AnyElement {
-        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let (scale, dark) = cx.try_global::<Env>().map_or((1.0, true), |e| (e.scale, e.dark));
         let px_size = (ICON * scale.max(1.0)).ceil() as u32;
-        let key = icon_key(app_id, px_size);
+        let key = icon_key(app_id, px_size, dark);
         if !app_id.is_empty() {
             if let Some(img) = self.icons.get(&key) {
                 return gpui::img(img).size(px(ICON)).into_any_element();

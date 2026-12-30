@@ -20,7 +20,8 @@
   <a href="docs/readme/README.uk.md">Українська</a> ·
   <a href="docs/readme/README.id.md">Bahasa Indonesia</a> ·
   <a href="docs/readme/README.vi.md">Tiếng Việt</a> ·
-  <a href="docs/readme/README.nl.md">Nederlands</a>
+  <a href="docs/readme/README.nl.md">Nederlands</a> ·
+  <a href="docs/readme/README.uz.md">Oʻzbekcha</a>
 </p>
 
 <img alt="rustyfiles: a file manager for Windows and macOS that never freezes. Written in Rust. Drawn as a rustyfiles window on a folder of 100,000 files, opened in 105 ms" src="docs/readme/cover.png" width="100%">
@@ -74,11 +75,11 @@
 </table>
 
 > [!WARNING]
-> **Microsoft Defender and some other antivirus programs may flag the download as a trojan (for example "Trojan:Win32/Wacatac.B!ml").
+> **Microsoft Defender and some other antivirus programs may flag the download as a trojan (for example "Trojan:Win32/Wacatac.B!ml" or "Trojan:Win32/Malgent").
 > This is a false positive.** It is a machine-learning guess about the small launcher that the installer (Velopack) puts next to the
 > app. Since 1.1.6 that launcher is our own, built from this repository (`crates/rf-launcher`), in the installer, the portable zip and
 > every updated copy. We are still waiting for a code-signing certificate from SignPath Foundation to sign every release. The files have
-> been reported to Microsoft. Details and updates are in [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200). If Defender or your browser removes the download, try the [SourceForge mirror](https://sourceforge.net/projects/rustyfiles/): several people report that the same release downloads there without the warning.
+> been reported to Microsoft. Details and updates are in [#1200](https://github.com/gelenmedya/rustyfiles/issues/1200) and [#3698](https://github.com/gelenmedya/rustyfiles/issues/3698). If Defender or your browser removes the download, try the [SourceForge mirror](https://sourceforge.net/projects/rustyfiles/): several people report that the same release downloads there without the warning.
 
 > [!IMPORTANT]
 > **Get rustyfiles only from this repository's [Releases](https://github.com/gelenmedya/rustyfiles/releases), from
@@ -87,6 +88,7 @@
 > are not mine, and the download rustyfiles.org offered was not our file. Nobody from rustyfiles will ask you to paste a command into
 > PowerShell or the Run box to install or fix it: a comment or message that does is malware. GitHub shows each release file's SHA-256
 > next to it, and every release's notes end with its VirusTotal scans.
+> There is no rustyfiles group or channel on Telegram: one that offers a "beta" there is not ours. Outside GitHub, find us on [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) and [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -243,12 +245,12 @@ official UnRAR (decode and check every CRC, archives in the file cache):
 
 From one NVMe SSD to another (C: to E:), each tool until it says it is done, median of three:
 
-| | rustyfiles | File Explorer / Files (Windows' engine) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | File Explorer / Files (Windows' engine) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 small files (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 photos and clips (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| One 4.3 GB file | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 small files to a DRAM-less SSD (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 small files (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 photos and clips (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| One 4.3 GB file | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 small files to a DRAM-less SSD (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 On a spinning disk (also in a USB enclosure) rustyfiles copies one file at a time, as File Explorer does.
 
@@ -264,7 +266,8 @@ timed from the Delete key until the folder is gone. Arke 0.12 took 22 ms on the 
 
 The copy engine handles name conflicts itself
 (replace, skip or keep both), pauses and resumes, can verify every copy byte by byte and can cap its
-speed. The copy test script is `crates/rf-win/examples/copybench.rs`.
+speed. `rustyfiles copy <items> --to <folder>` runs it from a terminal. The copy test script is
+`crates/rf-win/examples/copybench.rs`.
 
 All numbers: one machine (Ryzen 7 9800X3D, 32 GB, NVMe SSD, Windows 11), November and December 2026.
 
@@ -472,7 +475,7 @@ back if something goes wrong, and uninstalling puts everything back.
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, the control centre's button or `rustyfiles --snip`; its
   notice can copy the text of the picture, read by Windows' own OCR.
 - **HyperMouse** (off by default): the pointer's motion blurs, and the pointer grows
-  when you shake the mouse.
+  when you shake the mouse. The motion blur was inspired by an idea from [zox](https://github.com/Tcpzox).
 - **Brightness for every monitor.** Windows has a slider only for a laptop's own screen; the Dock's
   control centre has one for each monitor. External monitors are set over DDC/CI, which almost every
   desktop monitor of the last fifteen years speaks over DisplayPort, HDMI and DVI. If a monitor has
@@ -690,6 +693,7 @@ beta on the same core, and a Linux port is growing on main. Bug reports and pull
 ## Listed on
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), as an alternative to File Explorer
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), in the Productivity section
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), in the File manager section
 - [Scoop](https://scoop.sh), from its own bucket (see [Install](#install))
@@ -709,6 +713,7 @@ rustyfiles is free and stays free. These people support its work on [GitHub Spon
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Thanks
 

@@ -726,6 +726,24 @@ fn taken_out(dir: &Path, inner: &Path) -> Option<PathBuf> {
     inner.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)).then(|| dir.join(inner))
 }
 
+/// The path `inner` is taken out under. The extractor renames what Windows cannot call a file (`10:00.log` to `10_00.log`,
+/// `con.txt` to `con_.txt`), and both its selection and the copy looked for afterwards go by that name. When another member is
+/// written under the same name, `inner` is left as listed, so that the other one's file is never handed over for it.
+fn written_inside(archive: &Path, inner: &Path) -> PathBuf {
+    let listed = inner.to_string_lossy().replace('\\', "/");
+    let listed = listed.trim_matches('/');
+    let Some(written) = rf_archive::written_as(listed).filter(|w| w != Path::new(listed)) else { return inner.to_path_buf() };
+    let slashed = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let under = |path: &str, dir: &str| path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    let taken = slashed(&written);
+    let another = |e: &rf_archive::ArchiveEntry| {
+        let path = e.path.replace('\\', "/");
+        let path = path.trim_matches('/');
+        !under(path, listed) && rf_archive::written_as(path).is_some_and(|w| under(&slashed(&w), &taken))
+    };
+    if listing(archive).is_ok_and(|es| es.iter().any(another)) { inner.to_path_buf() } else { written }
+}
+
 /// The real file a nested archive member was taken out to. It is kept while the outer
 /// archive is unchanged. None when it cannot be taken out for example without its password.
 fn nested_copy(archive: &Path, inner: &Path, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> Option<PathBuf> {
@@ -740,7 +758,8 @@ fn nested_copy(archive: &Path, inner: &Path, cancelled: &dyn Fn() -> bool, progr
     let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = temp_root().join(format!("{stem}-nested-{stamp:x}{n}"));
     let mut opts = options(archive);
-    opts.only = vec![inner.to_string_lossy().replace('\\', "/")];
+    let written = written_inside(archive, inner);
+    opts.only = vec![written.to_string_lossy().replace('\\', "/")];
     opts.only_case_sensitive = true;
     // WHY (issue 3173): this copy was made with no way to stop it, so a Cancel pressed while a big archive inside an archive was
     // being taken out did nothing until the whole copy was done. A stopped copy is removed, never kept for the next time.
@@ -748,7 +767,7 @@ fn nested_copy(archive: &Path, inner: &Path, cancelled: &dyn Fn() -> bool, progr
         let _ = std::fs::remove_dir_all(&dir);
         return None;
     }
-    let Some(real) = taken_out(&dir, inner).filter(|p| p.exists()) else {
+    let Some(real) = taken_out(&dir, &written).filter(|p| p.exists()) else {
         let _ = std::fs::remove_dir_all(&dir);
         return None;
     };
@@ -921,14 +940,60 @@ pub(crate) fn temp_root() -> PathBuf {
     std::env::temp_dir().join("rustyfiles-arsiv")
 }
 
-/// The copies the last drag out of an archive was made of, each with the member it was extracted from. A drop only sees the
-/// copies in TEMP; let go in the archive's folder they came from they were added to it again as "x (2)".
-static DRAGGED: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+/// The copies the last drag out of an archive was made of, each with the member it was extracted from, and the stamp (change
+/// time and size) of each archive they came from. A drop only sees the copies in TEMP; let go in the archive's folder they came
+/// from they were added to it again as "x (2)".
+struct DraggedCopies {
+    pairs: Vec<(PathBuf, PathBuf)>,
+    archives: Vec<(PathBuf, i64, u64)>,
+    stamps: Vec<Option<Vec<(PathBuf, i64, u64)>>>,
+}
+
+static DRAGGED: Mutex<Option<DraggedCopies>> = Mutex::new(None);
+
+/// An archive's stamp for [`DraggedCopies`]: when it last changed and how big it is.
+fn archive_stamp(p: &Path) -> (i64, u64) {
+    (mtime_ms(p), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+}
+
+/// The stamp of a copy right after extraction: its change time and size and for a folder the same for everything inside it.
+/// None when any part cannot be read. A copy edited or thinned out after extraction stamps differently and is not reused.
+fn copy_stamp(root: &Path) -> Option<Vec<(PathBuf, i64, u64)>> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        let changed = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        out.push((path.clone(), changed, if meta.is_dir() { 0 } else { meta.len() }));
+        if meta.is_dir() {
+            let mut kids: Vec<PathBuf> = std::fs::read_dir(&path).ok()?.map(|e| e.map(|e| e.path())).collect::<Result<_, _>>().ok()?;
+            kids.sort();
+            stack.extend(kids);
+        }
+    }
+    out.sort();
+    Some(out)
+}
 
 /// Remembers that `copies` were extracted from `members` (in order) for a drag out of an archive.
 pub(crate) fn note_dragged(members: &[PathBuf], copies: &[PathBuf]) {
+    let mut archives: Vec<(PathBuf, i64, u64)> = Vec::new();
+    for m in members {
+        if let Some((archive, _)) = split(m)
+            && !archives.iter().any(|(a, _, _)| *a == archive)
+        {
+            let (changed, size) = archive_stamp(&archive);
+            archives.push((archive, changed, size));
+        }
+    }
+    let stamps = copies.iter().map(|c| copy_stamp(c)).collect();
     if let Ok(mut d) = DRAGGED.lock() {
-        *d = copies.iter().cloned().zip(members.iter().cloned()).collect();
+        *d = Some(DraggedCopies { pairs: copies.iter().cloned().zip(members.iter().cloned()).collect(), archives, stamps });
     }
 }
 
@@ -936,7 +1001,35 @@ pub(crate) fn note_dragged(members: &[PathBuf], copies: &[PathBuf]) {
 /// archive; None for anything else.
 pub(crate) fn dragged_members(sources: &[PathBuf]) -> Option<Vec<PathBuf>> {
     let d = DRAGGED.lock().ok()?;
-    sources.iter().map(|s| d.iter().find(|(copy, _)| copy == s).map(|(_, m)| m.clone())).collect()
+    let pairs = &d.as_ref()?.pairs;
+    sources.iter().map(|s| pairs.iter().find(|(copy, _)| copy == s).map(|(_, m)| m.clone())).collect()
+}
+
+/// The copies in `pairs` (copy, member) for `items`, in the items' order; None when an item is not among the members. Pure.
+fn copies_for(pairs: &[(PathBuf, PathBuf)], items: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    items.iter().map(|i| pairs.iter().find(|(_, m)| m == i).map(|(copy, _)| copy.clone())).collect()
+}
+
+/// The copies of the last drag out of an archive, for dragging the same members again (issue 7116): a drag that was let go
+/// without a drop extracted them into a new temp folder, and the next drag of the same selection extracted them all again into
+/// another one. The copies stand while every archive they came from is unchanged and every copy still stamps as it did right
+/// after extraction; None when anything has moved so the drag extracts afresh.
+pub(crate) fn dragged_copies(items: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let d = DRAGGED.lock().ok()?;
+    let d = d.as_ref()?;
+    if d.archives.iter().any(|(archive, changed, size)| archive_stamp(archive) != (*changed, *size)) {
+        return None;
+    }
+    let copies = copies_for(&d.pairs, items)?;
+    let unchanged = copies.iter().all(|c| {
+        d.pairs
+            .iter()
+            .position(|(copy, _)| copy == c)
+            .and_then(|i| d.stamps.get(i))
+            .and_then(|stamp| stamp.as_ref())
+            .is_some_and(|stamp| copy_stamp(c).as_ref() == Some(stamp))
+    });
+    unchanged.then_some(copies)
 }
 
 /// Extracts the given items (paths inside archives) into a new temp folder per archive and
@@ -1088,7 +1181,8 @@ fn extract_items_with(
         let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = temp_root().join(format!("{stem}-{stamp:x}{n}"));
         let mut opts = options(&archive);
-        opts.only = inners.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+        let written: Vec<PathBuf> = inners.iter().map(|p| written_inside(&archive, p)).collect();
+        opts.only = written.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
         opts.only_case_sensitive = true;
         opts.max_bytes = max_bytes;
         while let Err(e) = rf_archive::extract_with(&archive, &dir, &opts, progress, cancelled) {
@@ -1106,8 +1200,8 @@ fn extract_items_with(
                 Asked::NoWindow => return Err(e),
             }
         }
-        for (i, inner) in idx.into_iter().zip(inners) {
-            let Some(p) = taken_out(&dir, &inner).filter(|p| p.exists()) else {
+        for ((i, inner), at) in idx.into_iter().zip(inners).zip(written) {
+            let Some(p) = taken_out(&dir, &at).filter(|p| p.exists()) else {
                 let _ = std::fs::remove_dir_all(&dir);
                 anyhow::bail!("{}: {}", t!("Arşivde bulunamadı"), inner.display());
             };
@@ -1154,6 +1248,14 @@ pub fn clean_temp() {
 /// A file beside the temp copies of a cut that waits for its paste (`shell_view::delete_once_moved`). The size limit leaves such a
 /// folder alone, whichever running rustyfiles cleans. The age limit does not: a mark left by a crash must not keep it for ever.
 pub(crate) const CUT_WAITS: &str = ".rustyfiles-cut-waits";
+
+/// Whether `sources` are the temp copies of a cut from a server or a phone that waits for its paste.
+///
+/// WHY (found by Leonardottavi, PR 5327): the originals are deleted once a paste has moved these copies away. Undo of that paste would
+/// move the only copy there is back into the temp folder, which is cleaned after two days, so such a paste gets no Undo.
+pub(crate) fn of_a_waiting_cut(sources: &[PathBuf]) -> bool {
+    sources.iter().filter_map(|p| p.parent()).any(|dir| dir.join(CUT_WAITS).exists())
+}
 
 /// A file beside the temp copies that were put on the clipboard, holding the clipboard's sequence number at that moment. While the
 /// number is still the same they can be pasted, and the size limit leaves them alone, whichever running rustyfiles cleans.
@@ -1661,6 +1763,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_same_members_dragged_again_take_the_copies_of_the_last_drag() {
+        let pairs = vec![
+            (PathBuf::from("temp/a.txt"), PathBuf::from("x.zip/a.txt")),
+            (PathBuf::from("temp/b.txt"), PathBuf::from("x.zip/b.txt")),
+        ];
+        // the order the drag hands them over, which starts at the grabbed one
+        assert_eq!(
+            copies_for(&pairs, &[PathBuf::from("x.zip/b.txt"), PathBuf::from("x.zip/a.txt")]),
+            Some(vec![PathBuf::from("temp/b.txt"), PathBuf::from("temp/a.txt")])
+        );
+        // a member the last drag did not extract takes the whole drag back to extracting
+        assert_eq!(copies_for(&pairs, &[PathBuf::from("x.zip/a.txt"), PathBuf::from("x.zip/c.txt")]), None);
+    }
+
+    #[test]
+    fn a_copy_changed_after_extraction_stamps_differently() {
+        let dir = std::env::temp_dir().join(format!("rf-av-copystamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), b"a").unwrap();
+        std::fs::write(folder.join("b.txt"), b"b").unwrap();
+        let file = dir.join("file.txt");
+        std::fs::write(&file, b"one").unwrap();
+        // an untouched copy stamps the same twice
+        assert_eq!(copy_stamp(&folder), copy_stamp(&folder));
+        assert_eq!(copy_stamp(&file), copy_stamp(&file));
+        // a file taken out of a dragged folder changes the folder stamp
+        let folder_stamp = copy_stamp(&folder);
+        std::fs::remove_file(folder.join("b.txt")).unwrap();
+        assert_ne!(copy_stamp(&folder), folder_stamp);
+        // an edited copy changes its own stamp
+        let file_stamp = copy_stamp(&file);
+        std::fs::write(&file, b"one two").unwrap();
+        assert_ne!(copy_stamp(&file), file_stamp);
+        // a copy that is gone has no stamp and cannot be reused
+        assert_eq!(copy_stamp(&dir.join("yok.txt")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_jar_or_vsix_starts_its_program_and_other_zips_open_as_folders() {
         assert!(runs_as_program(Path::new(r"C:\Burp\burpsuite_desktop_v2026.11.2.JAR")));
         assert!(runs_as_program(Path::new("ext.vsix")));
@@ -1769,6 +1912,28 @@ mod tests {
         // one short name is left, too little to guess from: the edit has stored it as it was read
         rf_archive::delete(&zip, &["迁移".to_string()], &Default::default(), &mut |_| {}, &|| false).unwrap();
         assert_eq!(listed(&zip), ["照片.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name Windows cannot give a file (a log named by its time, from Linux or a Mac) gets `_` from the extractor. The member was
+    /// asked for and looked for by its listed name: nothing was written, and opening it said it was not in the archive.
+    #[test]
+    #[cfg(windows)]
+    fn a_member_windows_cannot_name_is_taken_out_under_the_name_it_gets() {
+        crate::i18n::set(crate::i18n::Lang::En);
+        let dir = std::env::temp_dir().join(format!("rf-unnameable-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("logs.zip");
+        std::fs::write(&zip, coded_zip(&[b"app 10:30.log", b"old?/", b"old?/notes.txt", b"con.txt", b"at 1:2.txt", b"at 1_2.txt"])).unwrap();
+        let take = |p: &Path| extract_items(&[p.to_path_buf()], &|| false, &mut |_| {}).map(|mut v| v.remove(0));
+        for (listed, written) in [("app 10:30.log", "app 10_30.log"), ("con.txt", "con_.txt"), ("old?/notes.txt", "notes.txt")] {
+            let got = take(&zip.join(listed)).unwrap();
+            assert_eq!(got.file_name().unwrap(), written);
+            assert_eq!(std::fs::read(&got).unwrap(), b"1");
+        }
+        assert!(take(&zip.join("old?")).unwrap().join("notes.txt").is_file());
+        // `at 1:2` and `at 1_2` are written under one name: the second must not be handed over for the first
+        assert!(take(&zip.join("at 1:2.txt")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2304,6 +2469,9 @@ mod tests {
         }
         std::fs::write(base.join("cut").join(CUT_WAITS), b"").unwrap();
         clean_temp_in(&base, 40);
+        // (its paste gets no Undo, which would move the only copy back in here)
+        assert!(of_a_waiting_cut(&[base.join("cut").join("copy.bin")]));
+        assert!(!of_a_waiting_cut(&[base.join("newest").join("copy.bin")]));
         assert!(base.join("cut").join("copy.bin").exists());
         assert!(!base.join("middle").exists());
         assert!(base.join("newest").join("copy.bin").exists());

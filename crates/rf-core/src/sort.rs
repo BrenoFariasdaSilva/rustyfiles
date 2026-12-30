@@ -89,11 +89,8 @@ impl SortSpec {
         if by_name_only && !matches!(self.key, SortKey::Name | SortKey::Path) {
             return None;
         }
-        if self.dirs_first && a.is_dir() != b.is_dir() {
-            return Some(if a.is_dir() { Ordering::Less } else { Ordering::Greater });
-        }
-        if self.files_first && a.is_dir() != b.is_dir() {
-            return Some(if a.is_dir() { Ordering::Greater } else { Ordering::Less });
+        if (self.dirs_first || self.files_first) && a.is_dir() != b.is_dir() {
+            return Some(if a.is_dir() == self.dirs_first { Ordering::Less } else { Ordering::Greater });
         }
         None
     }
@@ -129,21 +126,7 @@ impl SortSpec {
     /// only where the name decides, and must give [`natural_cmp`]'s order (a sort gives it from
     /// [`NameKeys`]).
     fn compare_with(&self, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
-        if let Some(o) = self.folder_order(a, b) {
-            return o;
-        }
-        if let Some(o) = self.sync_none_order(a, b) {
-            return o;
-        }
-        let primary = match self.key {
-            SortKey::Name | SortKey::Tag | SortKey::Path => Ordering::Equal,
-            SortKey::Modified => a.modified_ms.cmp(&b.modified_ms),
-            SortKey::Created => a.created_ms.cmp(&b.created_ms),
-            SortKey::Size => a.size.cmp(&b.size),
-            SortKey::Type => a.ext.cmp(&b.ext),
-            SortKey::Sync => crate::sortkeys::sync_rank(a).cmp(&crate::sortkeys::sync_rank(b)),
-        };
-        self.directed(primary.then_with(names))
+        self.compare_key_with(a, b, || Ordering::Equal).then_with(|| self.directed(names()))
     }
 
     /// [`compare`](Self::compare) by the key alone, without breaking ties by name: entries the
@@ -155,6 +138,7 @@ impl SortSpec {
 
     /// [`compare_key`](Self::compare_key) with the order of the two names handed in, for a
     /// caller that made it once (see [`NameKeys`]).
+    #[inline]
     fn compare_key_with(&self, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
         if let Some(o) = self.folder_order(a, b) {
             return o;
@@ -329,9 +313,7 @@ impl NameKeys {
         if !spread(idx.len()) {
             for &i in idx {
                 if let Some(e) = entries.get(i as usize) {
-                    let start = keys.weights.len();
-                    keys.push_key(e.shown());
-                    keys.spans[i as usize] = (start as u32, (keys.weights.len() - start) as u32);
+                    keys.spans[i as usize] = keys.push_key(e.shown());
                 }
             }
             return keys;
@@ -345,9 +327,8 @@ impl NameKeys {
                 let mut spans = Vec::with_capacity(chunk.len());
                 for &i in chunk {
                     if let Some(e) = entries.get(i as usize) {
-                        let start = piece.weights.len();
-                        piece.push_key(e.shown());
-                        spans.push((i, start as u32, (piece.weights.len() - start) as u32));
+                        let (start, len) = piece.push_key(e.shown());
+                        spans.push((i, start, len));
                     }
                 }
                 (piece, spans)
@@ -369,35 +350,34 @@ impl NameKeys {
         keys
     }
 
-    fn push_key(&mut self, name: &str) {
+    fn push_key(&mut self, name: &str) -> (u32, u32) {
+        let start = self.weights.len();
         let (stem, extension) = split_name(name);
         self.push_part(stem);
         self.weights.push(STEM_END);
         self.push_part(extension);
+        (start as u32, (self.weights.len() - start) as u32)
     }
 
-    fn push_part(&mut self, name: &str) {
-        let bytes = name.as_bytes();
-        let mut chars = name.char_indices().peekable();
-        while let Some((i, c)) = chars.next() {
+    fn push_part(&mut self, mut name: &str) {
+        while let Some(c) = name.chars().next() {
             if c.is_ascii_digit() {
-                let end = digit_end(bytes, i);
-                let run = &bytes[i..end];
+                let end = digit_end(name.as_bytes(), 1);
+                let run = &name.as_bytes()[..end];
                 let zeros = run.iter().take_while(|&&d| d == b'0').count();
                 self.weights.push(DIGIT_RUN);
                 self.weights.push((run.len() - zeros) as u32 + 1);
                 self.weights.extend(run[zeros..].iter().map(|&d| u32::from(d - b'0') + 1));
                 self.weights.push(run.len() as u32 + 1);
-                while chars.peek().is_some_and(|&(k, _)| k < end) {
-                    chars.next();
-                }
+                name = &name[end..];
             } else {
                 let w = rank(c);
                 self.weights.push(w);
-                if w >= OTHER {
+                if w >= OTHER && self.collate.is_some() {
                     self.others.resize(self.weights.len(), '\0');
                     self.others[self.weights.len() - 1] = c;
                 }
+                name = &name[c.len_utf8()..];
             }
         }
     }
@@ -522,6 +502,7 @@ impl SortSpec {
 
     /// [`compare_then`](Self::compare_then) with the order of the two names handed in, so a
     /// sort of several keys makes each name's key once too (see [`NameKeys`]).
+    #[inline]
     fn compare_then_with(&self, then: &SortThen, a: &Entry, b: &Entry, names: impl Fn() -> Ordering) -> Ordering {
         if then.is_empty() {
             return self.compare_with(a, b, &names);
@@ -535,7 +516,7 @@ impl SortSpec {
             let next = SortSpec { key: *key, dir: *dir, dirs_first: false, files_first: false };
             o = next.compare_key_with(a, b, &names);
         }
-        o.then_with(|| names())
+        if o == Ordering::Equal && self.key != SortKey::Name && then.position(SortKey::Name).is_none() { names() } else { o }
     }
 
     /// [`sort_indices`](Self::sort_indices) with `then`. For a key that needs ranks the chain is
@@ -544,10 +525,10 @@ impl SortSpec {
         if then.is_empty() || self.key.needs_ranks() {
             return self.sort_indices(entries, idx);
         }
-        // Names decide ties as often as the single-key path (`names_decide`), and are asked
-        // directly when they stand in the chain or only at the end of it.
-        let by_name = self.names_decide() || then.position(SortKey::Name).is_some();
-        if !by_name {
+        // A date usually settles the order before the name, even inside a type or sync group.
+        let by_date = matches!(self.key, SortKey::Modified | SortKey::Created)
+            || (self.key != SortKey::Name && matches!(then.keys[0], Some((SortKey::Modified | SortKey::Created, _))));
+        if by_date || (!self.names_decide() && then.position(SortKey::Name).is_none()) {
             sort_big(idx, |&x, &y| self.compare_then(then, &entries[x as usize], &entries[y as usize]));
             return;
         }
@@ -608,11 +589,7 @@ fn natural_cmp_inner(collate: Option<fn(char, char) -> Ordering>, a: &str, b: &s
 /// whole, or the stems "1" and "1.9" would put 1.10 before 1.9.1.
 fn split_name(name: &str) -> (&str, &str) {
     let Some(dot) = name.rfind('.') else { return (name, "") };
-    if name[dot + 1..].contains(['/', '\\']) {
-        return (name, "");
-    }
-    let part_start = name[..dot].rfind(['/', '\\']).map_or(0, |slash| slash + 1);
-    if part_start == dot || !is_extension(&name[dot + 1..]) {
+    if dot == 0 || matches!(name.as_bytes()[dot - 1], b'/' | b'\\') || !is_extension(&name[dot + 1..]) {
         return (name, "");
     }
     (&name[..dot], &name[dot + 1..])
@@ -709,9 +686,11 @@ fn natural_ascii(a: &[u8], b: &[u8]) -> Ordering {
             i = ea;
             j = eb;
         } else {
-            let (la, lb) = (rank(ca as char), rank(cb as char));
-            if la != lb {
-                return la.cmp(&lb);
+            if ca != cb {
+                let order = rank(ca as char).cmp(&rank(cb as char));
+                if order != Ordering::Equal {
+                    return order;
+                }
             }
             i += 1;
             j += 1;
@@ -729,7 +708,8 @@ pub fn set_folders_first_by_name_only(on: bool) {
     FOLDERS_FIRST_BY_NAME_ONLY.store(on, AtomicOrdering::Relaxed);
 }
 
-pub(crate) fn folders_first_by_name_only() -> bool {
+/// Whether layouts should keep folders apart only when sorting by name or path.
+pub fn folders_first_by_name_only() -> bool {
     FOLDERS_FIRST_BY_NAME_ONLY.load(AtomicOrdering::Relaxed)
 }
 

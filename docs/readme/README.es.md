@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Esta es una traducción; la referencia es el <a href="../../README.md">README</a> en inglés.</sub></p>
@@ -89,6 +90,7 @@
 > no son míos, y la descarga que ofrecía rustyfiles.org no era nuestro archivo. Nadie de rustyfiles te pedirá que pegues un comando en
 > PowerShell ni en el cuadro Ejecutar para instalarlo o arreglarlo: un comentario o mensaje que lo haga es malware. GitHub muestra el SHA-256
 > de cada archivo de la versión junto a él, y las notas de cada versión terminan con sus análisis de VirusTotal.
+> rustyfiles no tiene ningún grupo ni canal en Telegram: uno que ofrezca allí una «beta» no es nuestro. Fuera de GitHub estamos en [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) y [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -236,12 +238,12 @@ Lectura de RAR con [rarchive](https://github.com/gelenmedya/rarchive), nuestro p
 
 De un SSD NVMe a otro (C: a E:), cada herramienta hasta que indica que ha terminado, mediana de tres ejecuciones:
 
-|  | rustyfiles | Explorador de archivos / Files (motor de Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+|  | rustyfiles | Explorador de archivos / Files (motor de Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 archivos pequeños (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 fotos y clips (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| Un archivo de 4.3 GB | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 archivos pequeños a un SSD sin DRAM (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 archivos pequeños (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 fotos y clips (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| Un archivo de 4.3 GB | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 archivos pequeños a un SSD sin DRAM (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 En un disco giratorio (también en una caja USB), rustyfiles copia un archivo a la vez, igual que el Explorador de archivos.
 
@@ -401,6 +403,7 @@ Desactivados por defecto, cada uno con su propio interruptor. El Dock y el escri
 - **Panel de emojis e historial del portapapeles.** <kbd>Win</kbd>+<kbd>.</kbd> abre nuestro propio panel de emojis, kaomoji y símbolos, con una búsqueda en tu idioma, con tu tema y tu material de ventana. En modo shell, <kbd>Win</kbd>+<kbd>V</kbd> muestra el historial del portapapeles, con una pequeña imagen de cada imagen copiada. Actívalos en Configuración › Teclado y ratón › Atajos en todas partes.
 - **Como shell.** Sin el Explorador funcionan <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> y <kbd>Win</kbd>+<kbd>Space</kbd>, se abre la Configuración de Windows, y una captura de pantalla se hace con <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, el botón del centro de control o `rustyfiles --snip`; su aviso puede copiar el texto de la imagen, leído por el OCR del propio Windows.
 - **HyperMouse** (desactivado por defecto): el movimiento del puntero se difumina y el puntero crece cuando agitas el ratón.
+  El desenfoque de movimiento se inspiró en una idea de [zox](https://github.com/Tcpzox).
 - **Brillo para cada monitor.** Windows solo tiene un control deslizante para la pantalla propia de un portátil; el centro de control
   del Dock tiene uno para cada monitor. Los monitores externos se configuran por DDC/CI, que casi todos los monitores de escritorio
   de los últimos quince años hablan por DisplayPort, HDMI y DVI. Si un monitor no tiene control deslizante, comprueba que DDC/CI
@@ -610,6 +613,7 @@ núcleo, y un port a Linux crece en main. Los informes de errores y las pull req
 ## Publicado en
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), como alternativa al Explorador de archivos
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), en la sección Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), en la sección de gestores de archivos
 - [Scoop](https://scoop.sh), desde su propio bucket (ver [Instalación](#instalación))
@@ -629,6 +633,7 @@ rustyfiles es gratuito y lo seguirá siendo. Estas personas apoyan su desarrollo
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Agradecimientos
 

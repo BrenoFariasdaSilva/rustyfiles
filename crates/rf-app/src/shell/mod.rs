@@ -79,6 +79,9 @@ pub fn note_host_start(args: &[String]) -> HostInfo {
         log::warn!("shell host: asked to run as {:?}, found {:?}", info.requested.map(ShellMode::name), info.mode.name());
     }
     log::info!("shell host: mode {}", info.mode.name());
+    if info.mode == ShellMode::Shell && !rf_win::shellhost::mode::end_last() {
+        log::warn!("shell host: Windows did not give it a late place in a shutdown");
+    }
     live::init(info.mode);
     HOST.get_or_init(|| info).clone()
 }

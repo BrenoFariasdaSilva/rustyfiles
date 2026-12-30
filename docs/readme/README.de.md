@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Dies ist eine Übersetzung; maßgeblich ist die englische <a href="../../README.md">README</a>.</sub></p>
@@ -85,6 +86,7 @@
 > [!IMPORTANT]
 > **Holen Sie sich rustyfiles nur über die [Releases](https://github.com/gelenmedya/rustyfiles/releases) dieses Repositorys, von [rustyfiles.com](https://rustyfiles.com) (das hierher verlinkt), aus seinem [Scoop-Bucket](https://github.com/gelenmedya/scoop-rustyfiles) oder von seinem [SourceForge-Spiegel](https://sourceforge.net/projects/rustyfiles/).**
 > Installierte Kopien aktualisieren sich selbst aus den Releases. Seiten wie rustyfiles.org und Kopien dieses Repositorys unter anderen Konten gehören nicht zu rustyfiles, und die Datei, die rustyfiles.org anbot, war nicht unsere. Niemand von rustyfiles wird Sie bitten, einen Befehl in PowerShell oder in das Ausführen-Fenster einzufügen, um es zu installieren oder zu reparieren: Ein Kommentar oder eine Nachricht, die das verlangt, ist Schadsoftware. GitHub zeigt neben jeder Release-Datei ihren SHA-256-Wert, und die Versionshinweise jedes Releases enden mit ihren VirusTotal-Prüfungen.
+> rustyfiles hat keine Gruppe und keinen Kanal auf Telegram: Wer dort eine „Beta“ anbietet, gehört nicht zu uns. Außerhalb von GitHub finden Sie uns auf [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) und [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -228,12 +230,12 @@ RAR lesen mit [rarchive](https://github.com/gelenmedya/rarchive), unserer eigene
 
 Von einer NVMe-SSD auf eine andere (C: nach E:), jedes Werkzeug bis zu dem Moment, in dem es „fertig“ meldet, Median aus drei Läufen:
 
-|  | rustyfiles | File Explorer / Files (Engine von Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+|  | rustyfiles | File Explorer / Files (Engine von Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 kleine Dateien (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 Fotos und Clips (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| Eine 4.3-GB-Datei | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 kleine Dateien auf eine SSD ohne DRAM (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 kleine Dateien (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 Fotos und Clips (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| Eine 4.3-GB-Datei | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 kleine Dateien auf eine SSD ohne DRAM (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 Auf einer Festplatte mit Magnetscheiben (auch in einem USB-Gehäuse) kopiert rustyfiles jeweils eine Datei nach der anderen, wie es der File Explorer tut.
 
@@ -347,6 +349,7 @@ Standardmäßig aus, jedes mit eigenem Schalter. Das Dock und der Desktop sind n
 - **Emoji-Panel und Zwischenablageverlauf.** <kbd>Win</kbd>+<kbd>.</kbd> öffnet unser eigenes Panel mit Emojis, Kaomoji und Symbolen, mit einer Suche in Ihrer Sprache, in Ihrem Thema und Fenstermaterial. Im Shell-Modus zeigt <kbd>Win</kbd>+<kbd>V</kbd> den Zwischenablageverlauf, mit einem kleinen Bild zu jedem kopierten Bild. Schalten Sie beides unter Einstellungen › Tastatur und Maus › Tastenkombinationen überall ein.
 - **Als Shell.** Ohne Explorer funktionieren <kbd>Win</kbd>+<kbd>R</kbd>, <kbd>Win</kbd>+<kbd>I</kbd> und <kbd>Win</kbd>+<kbd>Space</kbd>, die Windows-Einstellungen öffnen sich, und ein Bildschirmausschnitt entsteht mit <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, der Schaltfläche des Kontrollzentrums oder `rustyfiles --snip`; seine Meldung kann den Text des Bildes kopieren, gelesen von der eigenen OCR von Windows.
 - **HyperMouse** (standardmäßig aus): Die Bewegung des Mauszeigers verwischt, und der Zeiger wird größer, wenn Sie die Maus schütteln.
+  Die Bewegungsunschärfe geht auf eine Idee von [zox](https://github.com/Tcpzox) zurück.
 - **Helligkeit für jeden Monitor.** Windows hat einen Regler nur für den eigenen Bildschirm eines Laptops; das Kontrollzentrum des Docks hat einen für jeden Monitor. Externe Monitore werden über DDC/CI eingestellt, was fast jeder Desktop-Monitor der letzten fünfzehn Jahre über DisplayPort, HDMI und DVI spricht. Hat ein Monitor keinen Regler, prüfen Sie, ob DDC/CI in seinem eigenen Menü eingeschaltet ist; manche Docks, KVM-Umschalter und Adapter leiten es nicht durch.
 
 </details>
@@ -526,6 +529,7 @@ rustyfiles ist jung, und sein Autor benutzt es jeden Tag anstelle des Explorers.
 ## Gelistet bei
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), als Alternative zum File Explorer
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), im Abschnitt Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), im Abschnitt File manager
 - [Scoop](https://scoop.sh), aus dem eigenen Bucket (siehe [Installation](#installation))
@@ -545,6 +549,7 @@ rustyfiles ist kostenlos und bleibt es. Diese Menschen unterstützen die Arbeit 
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Danksagung
 

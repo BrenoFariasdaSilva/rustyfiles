@@ -46,6 +46,8 @@
 //!    full-screen program (there is nothing to open over it), and also for a key another program sends (a mouse's or a touchpad's own
 //!    software; but not one of a lower integrity). With Alt or a Windows key down it passes, as it does with a stale heartbeat and with
 //!    a remote PC's window in front, whose volume it is then. A release follows its press.
+//! 12. Ctrl+Esc, Windows' other key for Start, is `StartTap` as well while the Windows key opens our Start and no Explorer is the shell
+//!    (issue 7996: it brought up Windows' Start there). Beside Explorer it stays the way to Windows' own Start. Otherwise as rule 10.
 
 use std::sync::Arc;
 
@@ -117,6 +119,8 @@ pub struct KeyLayer {
     lock_down: [bool; 2],
     /// The Esc of Ctrl+Shift+Esc was swallowed and its release is still to come (rule 10).
     task_manager_down: bool,
+    /// The Esc of Ctrl+Esc was swallowed and its release is still to come (rule 12).
+    start_esc_down: bool,
     /// The volume keys whose press was swallowed and whose release is still to come (rule 11), by their distance from the mute key.
     volume_down: [bool; 3],
     /// The keyboard's own state, asked once at the press of E or D (see `on_event`); `None` in the layer's unit tests that do not need it.
@@ -150,18 +154,25 @@ impl KeyLayer {
             locks: [false; 2],
             lock_down: [false; 2],
             task_manager_down: false,
+            start_esc_down: false,
             volume_down: [false; 3],
             probe: None,
         }
     }
 
     /// Seeds which Alt keys are already down when the hook starts, so their later release clears
-    /// `shared.believed` instead of leaving Alt believed-down.
+    /// `shared.believed` instead of leaving Alt believed-down. When either Alt key is already held,
+    /// the press was not seen by this layer (for example after a reinstall during an Alt+Tab hold
+    /// started in a window the hook could not see), so give the rest of this hold to Windows until
+    /// Alt is released instead of opening our switcher on top of Windows' own.
     pub fn with_alt_held(mut self, alt_left: bool, alt_right: bool) -> KeyLayer {
         self.held.lalt = alt_left;
         self.held.ralt = alt_right;
         self.phys_down.set(VK_LMENU, alt_left);
         self.phys_down.set(VK_RMENU, alt_right);
+        if alt_left || alt_right {
+            self.given_up = true;
+        }
         self
     }
 
@@ -230,6 +241,7 @@ impl KeyLayer {
         if self.shared.take_forget_alt() {
             self.held.lalt = false;
             self.held.ralt = false;
+            self.given_up = false;
         }
         if self.shared.take_forget_win() {
             self.forget_win_held();
@@ -382,9 +394,9 @@ impl KeyLayer {
 
         // ---- the Windows key
         let mut taken = false;
-        // (with only Win+E wanted the Windows key is watched for that chord alone: its tap stays Windows')
+        // (with only Win+E or Win+X wanted the Windows key is watched for that chord alone: its tap stays Windows')
         let win_key = self.shared.win_on();
-        let win_active = (win_key || self.shared.win_e_on() || self.shared.emoji_on() || self.shared.history_on())
+        let win_active = (win_key || self.shared.win_e_on() || self.shared.system_menu_on() || self.shared.emoji_on() || self.shared.history_on())
             && !stale
             && !self.shared.remote_in_front();
         // A Windows key that came in while the callback sat in its own SendInput passed to the system long ago, with no mask between
@@ -474,6 +486,7 @@ impl KeyLayer {
                             || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
                             || (matches!(c, super::machine::Combo::App(_)) && win_key && self.shared.digits_on())
                             || (c == super::machine::Combo::Search && win_key && self.shared.search_on())
+                            || (c == super::machine::Combo::SystemMenu && self.shared.system_menu_on())
                             || (win_key && self.shared.panel_on(c)) =>
                     {
                         // A failed post must leave both halves of the shortcut to Windows.
@@ -532,6 +545,11 @@ impl KeyLayer {
 
         // ---- Ctrl+Shift+Esc
         if let Some(taken) = self.task_manager_step(k, stand_down, log_only) {
+            return taken;
+        }
+
+        // ---- Ctrl+Esc
+        if let Some(taken) = self.start_esc_step(k, stand_down, log_only) {
             return taken;
         }
 
@@ -700,6 +718,31 @@ impl KeyLayer {
         Some(!log_only)
     }
 
+    /// Ctrl+Esc (rule 12). `Some(swallow)` as in [`Self::task_manager_step`].
+    fn start_esc_step(&mut self, k: &RawKey, stand_down: bool, log_only: bool) -> Option<bool> {
+        if k.vk != VK_ESCAPE || k.injected() {
+            return None;
+        }
+        if !k.down {
+            return std::mem::take(&mut self.start_esc_down).then_some(!log_only);
+        }
+        if k.late {
+            return None;
+        }
+        if self.start_esc_down {
+            return Some(!log_only);
+        }
+        let alt = k.flags & LLKHF_ALTDOWN != 0;
+        let ours = self.shared.win_on() && self.shared.combos_on();
+        // (an open Alt+Tab list takes Esc itself)
+        if stand_down || !ours || !k.mods.ctrl() || k.mods.shift() || alt || self.win.any_down() || self.chord.is_open() {
+            return None;
+        }
+        self.start_esc_down = true;
+        self.shared.post(Posted::StartTap);
+        Some(!log_only)
+    }
+
     /// The volume keys (rule 11). `Some(swallow)` when the event is one of them and was taken here, `None` when it goes its usual way.
     fn volume_step(&mut self, k: &RawKey, stale: bool, log_only: bool, untrusted: bool) -> Option<bool> {
         use crate::shellhost::appcmd::VolumeAction;
@@ -761,6 +804,10 @@ impl KeyLayer {
         }
         if self.shared.alt_on() && !stand_down && !self.given_up {
             let r = self.chord.feed(input);
+            // (a key swallowed under Alt+Shift: Windows must see one between them, or Shift's release changes the keyboard language)
+            if r.mask_alt {
+                self.send_mask(log_only);
+            }
             if let Some(e) = r.effect {
                 if matches!(e, Effect::Open { .. }) {
                     self.seq = self.shared.next_seq();
@@ -1096,6 +1143,23 @@ mod tests {
         );
     }
 
+    /// The mask key of Alt+Shift+Tab goes in with the swallowed Tab, before Shift comes up: with nothing between Alt+Shift's press and
+    /// release Windows changes the keyboard language. Alt+Shift alone sends nothing, so there it still does (issue 3569).
+    #[test]
+    fn stepping_back_masks_shift_and_a_plain_alt_shift_is_left_to_windows() {
+        let mut r = rig();
+        r.alt_down();
+        r.feed.push_raw(VK_LSHIFT, 0x2A, ALT_DOWN, true);
+        r.feed.push_raw(VK_LSHIFT, 0x2A, ALT_DOWN, false);
+        assert_eq!(r.mask.sent(), 0, "no switcher: the language is Windows' to change");
+        r.feed.push_raw(VK_LSHIFT, 0x2A, ALT_DOWN, true);
+        assert!(r.tab_down());
+        assert_eq!(r.mask.sent(), 1, "with the Tab");
+        r.tab_up();
+        assert!(!r.feed.push_raw(VK_LSHIFT, 0x2A, ALT_DOWN, false), "Shift's release is never swallowed");
+        assert_eq!(r.mask.sent(), 1);
+    }
+
     #[test]
     fn tab_shift_tab_the_key_above_tab_the_arrows_enter_and_escape_drive_the_switcher() {
         let mut r = rig();
@@ -1352,6 +1416,50 @@ mod tests {
         r.alt_down();
         assert!(r.tab_down());
         assert!(matches!(r.posted().as_slice(), [Posted::Chord { effect: Effect::Open { .. }, .. }]));
+    }
+
+    #[test]
+    fn a_layer_seeded_with_alt_held_gives_the_hold_to_windows_until_alt_is_released() {
+        let clock = Arc::new(Clock::manual());
+        clock.set(10_000);
+        let shared = Arc::new(Shared::new(clock, false));
+        shared.set_wanted(true, true);
+        shared.beat(false);
+        let mask = Arc::new(FakeMask::default());
+        let mut layer = KeyLayer::new(shared.clone(), mask.clone(), false, false).with_alt_held(true, false);
+        let mut feed = FakeFeed::default();
+        feed.start_raw(Box::new(move |k| layer.on_event(k))).unwrap();
+        // Alt was already down when the hook started/reinstalled (e.g. an Alt+Tab hold already in Windows' own switcher).
+        assert!(!feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN, true), "Tab passes to Windows while the seeded Alt stays held");
+        assert!(!feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN, false));
+        assert!(!feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN, true), "further Tabs in the same hold also pass");
+        assert!(!feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN, false));
+        assert!(shared.pop().is_none(), "our switcher is never opened");
+        assert_eq!(mask.sent(), 0);
+        // Once Alt is released, the next ordinary Alt+Tab is ours again.
+        assert!(!feed.push_raw(VK_LMENU, SCAN_ALT, 0, false));
+        assert!(!shared.believed().alt);
+        feed.push_raw(VK_LMENU, SCAN_ALT, ALT_DOWN, true);
+        assert!(feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN, true));
+        assert!(matches!(shared.pop(), Some(Posted::Chord { effect: Effect::Open { .. }, .. })));
+    }
+
+    #[test]
+    fn forgetting_a_seeded_alt_after_an_unseen_release_restores_the_next_alt_tab() {
+        let clock = Arc::new(Clock::manual());
+        clock.set(10_000);
+        let shared = Arc::new(Shared::new(clock, false));
+        shared.set_wanted(true, true);
+        shared.beat(false);
+        let mask = Arc::new(FakeMask::default());
+        let mut layer = KeyLayer::new(shared.clone(), mask, false, false).with_alt_held(true, false);
+        let mut feed = FakeFeed::default();
+        feed.start_raw(Box::new(move |k| layer.on_event(k))).unwrap();
+        // Alt came up where the hook could not see it, so the heartbeat cleared it via forget_alt.
+        shared.close_current_chord();
+        feed.push_raw(VK_LMENU, SCAN_ALT, ALT_DOWN, true);
+        assert!(feed.push_raw(VK_TAB, SCAN_TAB, ALT_DOWN, true), "the next fresh Alt+Tab is ours again");
+        assert!(matches!(shared.pop(), Some(Posted::Chord { effect: Effect::Open { .. }, .. })));
     }
 
     #[test]
@@ -2439,6 +2547,49 @@ mod tests {
         assert!(!beside.feed.push_raw(VK_X, SCAN_X, 0, false));
         beside.win_up(VK_LWIN);
         assert_eq!(beside.posted(), vec![]);
+        // with Explorer's taskbar hidden its menu does not come up, so ours does (issue 8067); the other chords stay Explorer's
+        beside.shared.set_system_menu(true);
+        beside.win_down(VK_LWIN);
+        assert!(beside.feed.push_raw(VK_X, SCAN_X, 0, true));
+        assert!(beside.feed.push_raw(VK_X, SCAN_X, 0, false));
+        beside.win_up(VK_LWIN);
+        assert_eq!(beside.posted(), vec![Posted::WinCombo(Combo::SystemMenu)]);
+        beside.win_down(VK_LWIN);
+        assert!(!beside.feed.push_raw(VK_R, 0x13, 0, true));
+        assert!(!beside.feed.push_raw(VK_R, 0x13, 0, false));
+        beside.win_up(VK_LWIN);
+        assert_eq!(beside.posted(), vec![]);
+    }
+
+    #[test]
+    fn win_x_opens_the_system_tools_menu_with_windows_start_kept() {
+        // Issue 8067: when `dock_own_start` is off, `win_on` is false so bare Windows taps stay Windows',
+        // while `system_menu_on` still takes Win+X while the Dock hides Windows' taskbar.
+        use crate::winkey::machine::{Combo, VK_X};
+        const SCAN_X: u32 = 0x2D;
+        let mut r = rig_with(false, false, false);
+        r.shared.set_system_menu(true);
+
+        r.win_down(VK_LWIN);
+        assert!(r.feed.push_raw(VK_X, SCAN_X, 0, true), "X press is swallowed with win_on off");
+        assert!(r.feed.push_raw(VK_X, SCAN_X, 0, true), "X repeat is swallowed");
+        assert!(r.feed.push_raw(VK_X, SCAN_X, 0, false), "X release follows its press");
+        assert!(!r.win_up(VK_LWIN), "the Windows key itself always passes");
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::SystemMenu)]);
+        assert_eq!(r.mask.sent(), 1);
+
+        // Bare Windows-key tap stays Windows'.
+        r.win_down(VK_LWIN);
+        assert!(!r.win_up(VK_LWIN), "Windows tap passes when win_on is off");
+        assert_eq!(r.posted(), vec![]);
+        assert_eq!(r.mask.sent(), 1);
+
+        // Other Explorer chords stay untouched.
+        r.win_down(VK_LWIN);
+        assert!(!r.feed.push_raw(VK_R, 0x13, 0, true), "Win+R passes beside Explorer");
+        assert!(!r.feed.push_raw(VK_R, 0x13, 0, false));
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![]);
     }
 
     #[test]
@@ -2816,6 +2967,47 @@ mod tests {
         r.win_up(VK_LWIN);
         ctrl_shift_up(&mut r);
         assert_eq!(r.posted().iter().filter(|p| **p == Posted::TaskManager).count(), 0);
+    }
+
+    /// Our Start on the Windows key and no Explorer (rule 12).
+    fn shell_rig() -> Rig {
+        let r = rig();
+        r.shared.set_combos(true);
+        r
+    }
+
+    #[test]
+    fn ctrl_esc_opens_our_start_when_no_explorer_is_the_shell() {
+        for ctrl in [VK_LCONTROL, 0xA3] {
+            let mut r = shell_rig();
+            assert!(!r.feed.push_raw(ctrl, 0x1D, 0, true), "Ctrl is never swallowed");
+            assert!(r.feed.push_raw(ESC, 0x01, 0, true), "the press is swallowed");
+            assert!(r.feed.push_raw(ESC, 0x01, 0, true), "so is an auto-repeat");
+            assert!(!r.feed.push_raw(ctrl, 0x1D, 0, false));
+            assert!(r.feed.push_raw(ESC, 0x01, 0, false), "and the release, also after Ctrl came up");
+            assert_eq!(r.posted(), vec![Posted::StartTap], "posted once, not for the repeat");
+            assert!(!r.feed.push_raw(ESC, 0x01, 0, true), "Esc alone passes");
+            assert!(!r.feed.push_raw(ESC, 0x01, 0, false));
+        }
+    }
+
+    #[test]
+    fn ctrl_esc_stays_windows_beside_explorer_and_with_other_modifiers() {
+        let mut r = rig();
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, true), "beside Explorer");
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, false));
+        assert_eq!(r.posted(), vec![]);
+
+        let mut r = shell_rig();
+        ctrl_shift_down(&mut r);
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, true), "Ctrl+Shift+Esc is the Task Manager's");
+        assert!(!r.feed.push_raw(ESC, 0x01, 0, false));
+        ctrl_shift_up(&mut r);
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        assert!(!r.feed.push_raw(ESC, 0x01, ALT_DOWN, true), "with Alt");
+        assert!(!r.feed.push_raw(ESC, 0x01, ALT_DOWN, false));
+        assert_eq!(r.posted(), vec![]);
     }
 
     #[test]

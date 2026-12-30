@@ -110,7 +110,7 @@ impl Source {
     }
 
     /// The hive of a source (machine-wide sources live in HKLM, though their `StartupApproved` choices also take per-user HKCU
-    /// overrides: see `approval_key` and `user_approval_key`).
+    /// overrides: see `approval_key`).
     pub fn hive(self) -> Hive {
         match self {
             Source::PolicyRunUser | Source::RunUser | Source::RunOnceUser | Source::StartupFolderUser => Hive::CurrentUser,
@@ -152,18 +152,10 @@ impl Source {
         }
     }
 
-    /// The per-user `HKCU` `StartupApproved` key for this source (`None` for `PolicyRun*` and `RunOnce*`).
-    ///
-    /// Windows writes per-user Task Manager overrides here even for machine-wide sources (`RunMachine`, `RunMachine32`,
-    /// `StartupFolderCommon`), overlaying any `HKLM` record.
-    pub fn user_approval_key(self) -> Option<String> {
-        self.approval_subkey().map(|sub| format!(r"{APPROVED_BASE}\{sub}"))
-    }
-
     /// The primary StartupApproved key for this source (`None`: the source has no such key; the policy keys and RunOnce are not
     /// listed in Task Manager's Startup tab).
     ///
-    /// For machine-wide sources this returns `Hive::LocalMachine`; per-user `HKCU` overrides at [`Self::user_approval_key`] overlay
+    /// For machine-wide sources this returns `Hive::LocalMachine`; per-user `HKCU` overrides under the same subkey overlay
     /// the machine record when collecting approvals.
     pub fn approval_key(self) -> Option<(Hive, String)> {
         self.approval_subkey().map(|sub| (self.hive(), format!(r"{APPROVED_BASE}\{sub}")))
@@ -211,8 +203,8 @@ pub enum Running {
     /// No process with this exact image path was seen, but a process with the same file name runs whose path the user's token cannot
     /// read (an elevated or protected instance). Counted as running by the plan: a second instance is the worse mistake.
     Maybe,
-    /// The question has no useful answer: the program is a generic host (rundll32, cmd, an interpreter), is not an `.exe`, or is not
-    /// known.
+    /// The question has no useful answer: the program is a generic host (rundll32, cmd, an interpreter), is not an `.exe`, is given a link
+    /// to open (`steam.exe steam://rungameid/1`), or is not known.
     NotChecked,
 }
 

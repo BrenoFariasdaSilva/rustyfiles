@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>هذه ترجمة؛ والمرجع المعتمد هو ملف <a href="../../README.md">README</a> الإنجليزي.</sub></p>
@@ -91,6 +92,7 @@
 > ليست لي، والملف الذي كان يعرضه rustyfiles.org لم يكن ملفنا. لن يطلب منك أحد من rustyfiles أن تلصق أمرًا في
 > PowerShell أو في مربع التشغيل (Run) لتثبيته أو إصلاحه: أي تعليق أو رسالة تطلب ذلك هو برمجية خبيثة. يعرض GitHub قيمة SHA-256
 > لكل ملف إصدار بجانبه، وتنتهي ملاحظات كل إصدار بنتائج فحصه على VirusTotal.
+> لا توجد لـ rustyfiles أي مجموعة أو قناة على Telegram: وأي مجموعة تعرض هناك نسخة "beta" ليست لنا. خارج GitHub تجدوننا على [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) و[YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles على Trendshift: مستودع اليوم" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -246,12 +248,12 @@ UnRAR الرسمي (فك الترميز والتحقق من كل CRC، والأ�
 
 من قرص NVMe SSD إلى آخر (من C: إلى E:)، لكل أداة حتى تعلن انتهاءها، والوسيط من ثلاث تجارب:
 
-| | rustyfiles | مستكشف الملفات / Files (محرّك Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | مستكشف الملفات / Files (محرّك Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 ملف صغير (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 صورة ومقطعًا (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| ملف واحد 4.3 GB | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 ملف صغير إلى قرص SSD بلا DRAM (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 ملف صغير (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 صورة ومقطعًا (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| ملف واحد 4.3 GB | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 ملف صغير إلى قرص SSD بلا DRAM (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 على قرص دوّار (ومنه ما هو في علبة USB) ينسخ rustyfiles ملفًا واحدًا في كل مرة، كما يفعل مستكشف الملفات.
 
@@ -462,7 +464,7 @@ Install، ويُتحقق من SHA-256 الخاص به أولًا، ويمكن إ
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> أو بزر مركز التحكم أو بالأمر `rustyfiles --snip`؛ ويمكن لإشعارها
   نسخ نص الصورة، الذي يقرؤه OCR الخاص بـ Windows.
 - **HyperMouse** (معطّل افتراضيًا): تتضبّب حركة المؤشر، ويكبر المؤشر
-  عند هزّ الفأرة.
+  عند هزّ الفأرة. استُلهم ضباب الحركة من فكرة لـ [zox](https://github.com/Tcpzox).
 - **السطوع لكل شاشة.** لدى Windows شريط تمرير لشاشة الحاسوب المحمول وحدها؛ ولمركز تحكم الـ Dock
   شريط لكل شاشة. تُضبط الشاشات الخارجية عبر DDC/CI، الذي تتحدثه تقريبًا كل
   شاشة مكتبية من السنوات الخمس عشرة الماضية عبر DisplayPort وHDMI وDVI. إن لم يظهر شريط لشاشة ما،
@@ -676,6 +678,7 @@ rustyfiles ما زال فتيًّا، ويستخدمه مؤلفه كل يوم ب
 ## مُدرَج في
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/)، كبديل لمستكشف الملفات
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity)، في قسم Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager)، في قسم File manager
 - [Scoop](https://scoop.sh)، من مستودعه الخاص (انظر [التثبيت](#التثبيت))
@@ -695,6 +698,7 @@ rustyfiles مجاني وسيبقى مجانيًا. هؤلاء يدعمون عم�
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## شكر وتقدير
 

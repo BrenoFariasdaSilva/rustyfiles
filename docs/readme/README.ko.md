@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>이 문서는 번역본입니다. 정확한 내용은 영어 <a href="../../README.md">README</a>를 참고하세요.</sub></p>
@@ -89,6 +90,7 @@
 > 제 것이 아니며, rustyfiles.org가 제공한 다운로드 파일은 우리 파일이 아니었습니다. rustyfiles 관계자는 설치나 문제 해결을 위해
 > PowerShell이나 실행 창에 명령을 붙여 넣으라고 요청하지 않습니다. 그런 요청을 하는 댓글이나 메시지는 악성코드입니다. GitHub는 각 릴리스 파일 옆에
 > SHA-256을 표시하며, 모든 릴리스 노트 끝에는 VirusTotal 검사 결과가 있습니다.
+> rustyfiles는 Telegram 그룹이나 채널을 운영하지 않습니다. 그곳에서 "베타"를 준다는 그룹은 우리가 아닙니다. GitHub 밖에서는 [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/), [YouTube](https://www.youtube.com/@rustyfilesapp)에서 만날 수 있습니다.
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="Trendshift의 rustyfiles: 오늘의 저장소" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -243,12 +245,12 @@ NTFS 변경 저널(관리자 권한 없이 읽습니다)이 어느 폴더가 바
 
 한 NVMe SSD에서 다른 NVMe SSD로(C:에서 E:로) 복사하며, 각 도구가 완료되었다고 알릴 때까지 잰 시간의 세 번 중앙값입니다.
 
-| | rustyfiles | 파일 탐색기 / Files(Windows 엔진) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | 파일 탐색기 / Files(Windows 엔진) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 작은 파일 10,000개(40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 사진과 영상 150개(3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| 4.3 GB 파일 1개 | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 작은 파일 10,000개를 DRAM 없는 SSD(exFAT)로 | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 작은 파일 10,000개(40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 사진과 영상 150개(3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| 4.3 GB 파일 1개 | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 작은 파일 10,000개를 DRAM 없는 SSD(exFAT)로 | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 회전식 디스크(USB 케이스에 든 것 포함)에서는 rustyfiles도 파일 탐색기처럼 한 번에 파일 하나씩 복사합니다.
 
@@ -467,7 +469,7 @@ rustyfiles 자체 다운로드 관리자로, 추가 기능입니다. 설정 › 
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, 제어 센터의 버튼 또는 `rustyfiles --snip`으로 합니다. 캡처
   알림에서는 Windows 자체 OCR로 읽은 그림 속 텍스트를 복사할 수 있습니다.
 - **HyperMouse**(기본적으로 꺼짐): 포인터가 움직일 때 잔상(모션 블러)이 생기고,
-  마우스를 흔들면 포인터가 커집니다.
+  마우스를 흔들면 포인터가 커집니다. 모션 블러는 [zox](https://github.com/Tcpzox) 님의 아이디어에서 영감을 받았습니다.
 - **모든 모니터의 밝기 조절.** Windows는 노트북 자체 화면에만 슬라이더를 제공하지만, Dock의
   제어 센터에는 모니터마다 슬라이더가 있습니다. 외부 모니터는 DDC/CI로 조절하는데, 최근 15년 사이의
   거의 모든 데스크톱 모니터가 DisplayPort, HDMI, DVI를 통해 이를 지원합니다. 모니터에
@@ -687,6 +689,7 @@ rustyfiles는 아직 젊은 프로젝트이며, 만든 사람은 매일 탐색�
 ## 등록된 곳
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), 파일 탐색기의 대안으로
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), 생산성 섹션
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), 파일 관리자 섹션
 - [Scoop](https://scoop.sh), 전용 버킷에서([설치](#install) 참고)
@@ -706,6 +709,7 @@ rustyfiles는 무료이며 앞으로도 무료입니다. 다음 분들이 [GitHu
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## 감사의 말
 

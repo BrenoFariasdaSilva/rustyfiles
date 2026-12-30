@@ -232,13 +232,7 @@ impl Panel {
             let row = &c.rows[i];
             let id = row.id;
             let selected = i == c.selected;
-            let (icon, label) = match &row.shown {
-                clip::Preview::Text(s) => (L::FileText, s.clone()),
-                clip::Preview::File(n) => (L::File, n.clone()),
-                clip::Preview::Files(n, first) => (L::Files, format!("{} · {first}", t!("{n} dosya").replace("{n}", &n.to_string()))),
-                clip::Preview::Image(Some((w, h))) => (L::Image, t!("Resim {w} x {h}").replace("{w}", &w.to_string()).replace("{h}", &h.to_string())),
-                clip::Preview::Image(None) => (L::Image, t!("Resim").to_owned()),
-            };
+            let (icon, label) = clip::label(&row.shown);
             let small = |name: &'static str, icon: L, hint: &'static str, stop: Stop, edit: Edit, cx: &mut Context<Self>| {
                 let color = if stop == Stop::Pin && row.pinned { p.accent } else { p.text_secondary };
                 div().id((name, id as usize)).size(px(28.)).flex_none().flex().items_center().justify_center().rounded(radius::SMALL)
@@ -289,7 +283,7 @@ mod tests {
     }
 
     fn rows(ids: &[u64]) -> Vec<Row> {
-        ids.iter().map(|&id| Row { id, pinned: id == 1, shown: clip::Preview::Text(id.to_string()), thumb: None }).collect()
+        ids.iter().map(|&id| Row { id, pinned: id == 1, shown: clip::Preview::Text(id.to_string()), at_ms: 0, thumb: None }).collect()
     }
 
     #[test]

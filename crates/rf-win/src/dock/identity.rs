@@ -29,7 +29,7 @@
 
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, UNICODE_STRING};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 use crate::tasklist::{self, Task};
@@ -156,34 +156,40 @@ pub fn with_implicit_ids(
         .collect()
 }
 
-/// The id in `candidates` that some running process of `program` sets explicitly (or through its package): the id belongs to the
-/// program, not merely to a shortcut that names it. Blocks (it walks the processes and opens handles): the dock's listing thread.
-fn id_in_use(program: &std::path::Path, candidates: &[String]) -> Option<String> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
-    let name = program.file_name()?.to_string_lossy().into_owned();
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
-    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-    let mut found = None;
-    unsafe {
-        if Process32FirstW(snap, &mut entry).is_ok() {
-            loop {
-                let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
-                if String::from_utf16_lossy(&entry.szExeFile[..end]).eq_ignore_ascii_case(&name)
-                    && let Some(id) = process_aumid(entry.th32ProcessID)
-                    && let Some(candidate) = candidates.iter().find(|c| c.eq_ignore_ascii_case(&id))
-                {
-                    found = Some(candidate.clone());
-                    break;
-                }
-                if Process32NextW(snap, &mut entry).is_err() {
-                    break;
-                }
+/// Share one process list between programs in this listing. Only take it when a shortcut has an id to check.
+fn ids_in_use(
+    snapshot: impl FnOnce() -> Vec<(u32, String)>,
+    lookup: impl Fn(u32) -> Option<String>,
+) -> impl Fn(&std::path::Path, &[String]) -> Option<String> {
+    let processes = std::cell::LazyCell::new(snapshot);
+    move |program, candidates| {
+        let name = program.file_name()?.to_string_lossy();
+        for (pid, exe) in processes.iter() {
+            if exe.eq_ignore_ascii_case(&name)
+                && let Some(id) = lookup(*pid)
+                && let Some(candidate) = candidates.iter().find(|c| c.eq_ignore_ascii_case(&id))
+            {
+                return Some(candidate.clone());
             }
+        }
+        None
+    }
+}
+
+fn process_names() -> Vec<(u32, String)> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        while more {
+            out.push((entry.th32ProcessID, crate::wide::from_wide(&entry.szExeFile)));
+            more = Process32NextW(snap, &mut entry).is_ok();
         }
         let _ = CloseHandle(snap);
     }
-    found
+    out
 }
 
 /// `NtQueryInformationProcess(ProcessUserModelId = 50)`: the explicit AppUserModelID a classic program set on its process
@@ -220,6 +226,34 @@ fn explicit_aumid_from_info(buf: &[u8], written: u32) -> Option<String> {
     let id = String::from_utf16_lossy(&units);
     let id = id.trim_end_matches('\0');
     (!id.is_empty()).then(|| id.to_string())
+}
+
+/// The command line a process was started with (ntdll's ProcessCommandLineInformation, 60, there since Windows 8.1). `None` for a
+/// process that cannot be opened, or a Windows that does not know the class. Read for pins that start the same program with other
+/// arguments (`pinargs.rs`, issue 7732); it can hold private things, so it is never kept or logged.
+pub(super) fn command_line_of(pid: u32) -> Option<String> {
+    const COMMAND_LINE: u32 = 60;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        // (asked with no room, it says how much it needs: the string's header and the text after it)
+        let mut need = 0u32;
+        NtQueryInformationProcess(h, COMMAND_LINE, std::ptr::null_mut(), 0, &mut need);
+        // (in eights, so that the header is aligned)
+        let mut buf = vec![0u64; (need as usize).max(size_of::<UNICODE_STRING>()).div_ceil(8)];
+        let room = (buf.len() * 8) as u32;
+        let status = NtQueryInformationProcess(h, COMMAND_LINE, buf.as_mut_ptr().cast(), room, &mut need);
+        let _ = CloseHandle(h);
+        if status < 0 {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), room as usize);
+        let header = &*buf.as_ptr().cast::<UNICODE_STRING>();
+        // the text is in the same buffer; anything else is not read
+        let start = (header.Buffer.0 as usize).checked_sub(bytes.as_ptr() as usize)?;
+        let text = bytes.get(start..start.checked_add(header.Length as usize)?)?;
+        let units: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        Some(String::from_utf16_lossy(&units))
+    }
 }
 
 /// The AppUserModelID of the package a process runs in (`None` for a program that is not packaged, or that cannot be asked).
@@ -262,7 +296,7 @@ pub fn running_groups() -> Vec<(String, Vec<Task>)> {
 /// [`running_groups`], with `all_desktops` also the windows of the other virtual desktops.
 pub fn running_groups_on(all_desktops: bool) -> Vec<(String, Vec<Task>)> {
     let tasks = with_process_ids(tasklist::tasks_on(all_desktops), process_aumid);
-    tasklist::grouped(with_implicit_ids(tasks, shortcut_ids_of, id_in_use))
+    tasklist::grouped(with_implicit_ids(tasks, shortcut_ids_of, ids_in_use(process_names, process_aumid)))
 }
 
 fn windows_apps_exe(exe: &std::path::Path) -> Option<(&std::path::Path, &str, String)> {
@@ -527,6 +561,25 @@ mod tests {
         // a program whose shortcut names no id is not asked about processes
         let out = with_implicit_ids(vec![task(1, 10, qq, None)], |_| Vec::new(), |_, _| panic!("asked about a program with no ids"));
         assert_eq!(out[0].app_id, None);
+    }
+
+    #[test]
+    fn a_listing_reads_the_processes_only_once_and_only_if_needed() {
+        let reads = std::cell::Cell::new(0);
+        let in_use = ids_in_use(|| {
+            reads.set(reads.get() + 1);
+            vec![(1, "a.exe".into()), (2, "A.exe".into()), (3, "b.exe".into())]
+        }, |pid| match pid {
+            2 => Some("first".into()),
+            3 => Some("second".into()),
+            _ => None,
+        });
+        assert_eq!(reads.get(), 0);
+        let tasks = vec![task(1, 10, "A.exe", None), task(2, 20, "B.exe", None)];
+        let out = with_implicit_ids(tasks, |_| vec!["First".into(), "Second".into()], in_use);
+        assert_eq!(reads.get(), 1);
+        assert_eq!(out[0].app_id.as_deref(), Some("First"));
+        assert_eq!(out[1].app_id.as_deref(), Some("Second"));
     }
 
     #[test]

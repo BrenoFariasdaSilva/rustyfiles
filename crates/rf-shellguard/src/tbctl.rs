@@ -56,6 +56,11 @@ pub const RESTORE_RETRY_LIMIT: u32 = 12;
 /// those re-shows are the ordinary ones, and a taskbar made again is not the old one's fight.
 pub const FIGHT_MOST: u32 = 12;
 pub const FIGHT_WINDOW_MS: u64 = 30_000;
+/// A window left visible after a fight is hidden once more after this long. At a sign-in Explorer shows its taskbar again and again
+/// for half a minute while it builds it, and then it is quiet: a dock started with it used the budget up in that time, and both bars
+/// stood there until the dock was switched off and on (a log of 2026-12-30). Once for each window: a fight that begins anew then is
+/// a real one and is not taken up a third time.
+pub const FIGHT_AGAIN_MS: u64 = 60_000;
 
 /// The re-hides of one window within the stretch that began at `since`.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -236,10 +241,11 @@ pub struct Controller {
     next_restore_ms: u64,
     /// The re-show fight budget of each window that was hidden by us and came back (see [`FIGHT_MOST`]).
     fights: Vec<(isize, Fight)>,
-    /// Handles whose fight is over: the window is left visible and is not asked again, until it is gone.
-    given_up: Vec<isize>,
-    /// Those of them whose hide landed after all and that were taken on as ours again: once each, so that a fight cannot go on
-    /// for ever by hides that land late.
+    /// Handles whose fight is over, and since when: the window is left visible and is not asked again, but for the one more time of
+    /// [`FIGHT_AGAIN_MS`].
+    given_up: Vec<(isize, u64)>,
+    /// Those of them that got their second budget, because the hide landed after all or because the time was up: once each, so that
+    /// a fight cannot go on for ever.
     taken_back: Vec<isize>,
 }
 
@@ -674,8 +680,8 @@ impl Controller {
                     if !self.bars.contains(&rect) {
                         self.bars.push(rect);
                     }
-                    if self.given_up.contains(&t.handle) {
-                        self.given_up.retain(|h| *h != t.handle);
+                    if self.given_up.iter().any(|(h, _)| *h == t.handle) {
+                        self.given_up.retain(|(h, _)| *h != t.handle);
                         self.taken_back.push(t.handle);
                     }
                     adopted += 1;
@@ -697,8 +703,13 @@ impl Controller {
         let now = w.now_ms();
         let mut kept = Vec::with_capacity(to_hide.len());
         for t in to_hide {
-            if self.given_up.contains(&t.handle) {
-                continue;
+            if let Some(&(_, since)) = self.given_up.iter().find(|(h, _)| *h == t.handle) {
+                if self.taken_back.contains(&t.handle) || now.saturating_sub(since) < FIGHT_AGAIN_MS {
+                    continue;
+                }
+                self.given_up.retain(|(h, _)| *h != t.handle);
+                self.taken_back.push(t.handle);
+                w.log("taskbar: a taskbar window that was left visible is hidden once more");
             }
             // A first hide is never a fight: only a window we already asked for (hidden, or asked and still visible) is one.
             let ours = self.hidden.iter().any(|h| h.handle == t.handle) || self.late.iter().any(|(x, _)| x.handle == t.handle);
@@ -719,7 +730,7 @@ impl Controller {
             }
             w.warn("taskbar: a taskbar window keeps coming back although it is hidden; it is left visible");
             self.fights.retain(|(h, _)| *h != t.handle);
-            self.given_up.push(t.handle);
+            self.given_up.push((t.handle, now));
             self.hidden.retain(|h| h.handle != t.handle);
             self.refresh_bars(live);
             // Asked and still visible: that is also what an Explorer looks like that takes no messages for a while (25 s at a
@@ -1044,12 +1055,12 @@ impl Controller {
                 Ok(n)
             }
             Err(e) => {
-                if self.restore_attempts >= RESTORE_RETRY_LIMIT {
+                if self.restore_attempts >= RESTORE_RETRY_LIMIT && self.guard == GuardStatus::Confirmed {
                     self.restore_pending = false;
                 } else {
                     let pause = (RESTORE_RETRY_BASE_MS << self.restore_attempts.min(8)).min(RESTORE_RETRY_MAX_MS);
                     self.next_restore_ms = w.now_ms() + pause;
-                    self.restore_attempts += 1;
+                    self.restore_attempts = self.restore_attempts.saturating_add(1);
                     self.restore_pending = true;
                 }
                 Err(e)
@@ -1071,7 +1082,14 @@ impl Controller {
         let mut asked: Vec<Target> = Vec::new();
         match &rec {
             Some(rec) => {
-                let plan = tbmodel::plan_restore(rec, &live);
+                // Merge in-memory self.hidden entries missing from a partial disk record.
+                let mut merged = rec.clone();
+                for t in &self.hidden {
+                    if !merged.windows.iter().any(|e| e.handle == t.handle) {
+                        merged.windows.push(t.clone());
+                    }
+                }
+                let plan = tbmodel::plan_restore(&merged, &live);
                 for t in &plan.show {
                     match w.show(t) {
                         Ok(()) => {

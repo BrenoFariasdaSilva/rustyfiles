@@ -552,7 +552,7 @@ pub fn request_tray_reregister_for_program(exe: &std::path::Path) -> usize {
     }
     let mut told = 0;
     for h in program_windows(exe) {
-        if unsafe { SendNotifyMessageW(h, tc, WPARAM(0), LPARAM(0)) }.is_ok() {
+        if !crate::trayhost::win::must_not_hear_announcement(h) && unsafe { SendNotifyMessageW(h, tc, WPARAM(0), LPARAM(0)) }.is_ok() {
             told += 1;
         }
     }

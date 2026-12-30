@@ -124,7 +124,7 @@ final class ThumbnailCache {
 
     /// Up to four direct children, by name, their thumbnails in one square: the listing is
     /// cut short after this many entries so a huge folder cannot stall it (issue 3249).
-    nonisolated static func folderCollage(_ path: String, side: CGFloat, scale: CGFloat) -> CGImage? {
+    nonisolated static func folderCollage(_ path: String, side: CGFloat, scale: CGFloat, onlineOnly: (String) -> Bool = FileListController.isOnlineOnly) -> CGImage? {
         // (scan cap, pictures taken) — bounds the work a folder tile can cause
         let scanCap = 64, take = 4
         guard let children = try? FileManager.default.contentsOfDirectory(atPath: path) else { return nil }
@@ -132,8 +132,14 @@ final class ThumbnailCache {
         for name in children.sorted().prefix(scanCap) {
             guard images.count < take else { break }
             let child = (path as NSString).appendingPathComponent(name)
-            // only plain files: a subfolder (or a package, which is a directory) is not pictured
-            guard (try? FileManager.default.attributesOfItem(atPath: child)[.type] as? FileAttributeType) == .typeRegular else { continue }
+            // only plain files: a subfolder (or a package, which is a directory) is not pictured.
+            // lstat instead of attributesOfItem, which also lists xattrs (issue 7622); not stat: a link to an online-only
+            // file would pass both checks, and opening it downloads the file.
+            var st = stat()
+            guard lstat(child, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { continue }
+            // A dataless file is never opened for a collage: ImageIO or a thumbnail decode would
+            // make a provider that materializes on read download the whole file (issue 7622).
+            guard !onlineOnly(child) else { continue }
             guard let type = UTType(filenameExtension: (name as NSString).pathExtension),
                   type.conforms(to: .image) || type.conforms(to: .movie) else { continue }
             if let cg = childThumbnail(child, side: side, scale: scale) { images.append(cg) }
@@ -165,7 +171,8 @@ final class ThumbnailCache {
 
     /// One child's thumbnail: ImageIO for a still picture (no generator startup), Quick Look
     /// for what ImageIO cannot read (a video) — waited for here, on a background thread (issue 3249).
-    nonisolated static func childThumbnail(_ path: String, side: CGFloat, scale: CGFloat) -> CGImage? {
+    nonisolated static func childThumbnail(_ path: String, side: CGFloat, scale: CGFloat, onlineOnly: (String) -> Bool = FileListController.isOnlineOnly) -> CGImage? {
+        guard !onlineOnly(path) else { return nil } // issue 7622: opening a dataless child downloads it
         let maxPx = Int((side * scale).rounded())
         if let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) {
             let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -340,6 +347,13 @@ final class TileView: HoverView, NSViewToolTipOwner {
         }
     }
 
+    /// Whether `p` (in the label) is on the name's text, not on the empty part beside or under it.
+    func nameTextContains(_ p: NSPoint) -> Bool {
+        let text = label.cell?.cellSize(forBounds: label.bounds) ?? .zero
+        let x = label.alignment == .center ? (label.bounds.width - text.width) / 2 : 0
+        return NSRect(x: x, y: 0, width: text.width, height: text.height).contains(p)
+    }
+
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .cell }
     override func accessibilityLabel() -> String? {
@@ -447,6 +461,17 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
         }
     }
 
+    // a drag that went elsewhere, or was given up, no longer opens the folder it last rested on
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        super.draggingExited(sender)
+        list?.cancelSpringLoad()
+    }
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        // (seen on macOS 27; where NSCollectionView does not have it, calling it would end the app)
+        if NSCollectionView.instancesRespond(to: #selector(NSDraggingDestination.draggingEnded(_:))) { super.draggingEnded(sender) }
+        list?.cancelSpringLoad()
+    }
+
     override func magnify(with event: NSEvent) { list?.pinched(event) }
     override func otherMouseUp(with event: NSEvent) {
         guard event.buttonNumber == 2, let list, let at = indexPathForItem(at: convert(event.locationInWindow, from: nil)) else { return super.otherMouseUp(with: event) }
@@ -513,9 +538,31 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
         super.keyDown(with: event)
     }
 
+    /// Whether a click on the item at `at` is one on the name of the only item selected: a moment later it
+    /// starts the rename, as in Details (FileTableView.mouseDown), unless that click opens the item.
+    private func startsRename(_ event: NSEvent, at: IndexPath) -> Bool {
+        guard AppSettings.slowClickRename, event.clickCount == 1, let list, !list.opensOnSingleClick(row: list.gridRow(at)), selectionIndexPaths == [at],
+              event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty,
+              window?.isKeyWindow == true, window?.firstResponder === self, let tile = (item(at: at) as? TileItem)?.tile
+        else { return false }
+        return tile.nameTextContains(tile.label.convert(event.locationInWindow, from: nil))
+    }
+
+    private var renameClick: (item: IndexPath, from: NSPoint)?
+
+    /// (the grid is done with a click when the button is let go, not in mouseDown as the table is)
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        guard let click = renameClick, let list, selectionIndexPaths == [click.item],
+              hypot(event.locationInWindow.x - click.from.x, event.locationInWindow.y - click.from.y) < 4 else { return }
+        list.scheduleClickRename(row: list.gridRow(click.item))
+    }
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let downItem = indexPathForItem(at: point)
+        list?.cancelClickRename()
+        renameClick = downItem.flatMap { startsRename(event, at: $0) ? ($0, event.locationInWindow) : nil }
         if event.clickCount == 1, isSelectable, allowsMultipleSelection,
            downItem == nil,
            !event.modifierFlags.contains(.control) {

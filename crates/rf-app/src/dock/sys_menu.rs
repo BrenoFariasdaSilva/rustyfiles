@@ -38,6 +38,9 @@ const PAD: f32 = 6.0;
 /// How often an open menu looks at the foreground and the mouse (the same as the dock's other menus).
 const WATCH_EVERY: Duration = Duration::from_millis(50);
 
+/// Explorer's Run dialog, for when ours can't be opened.
+const RUN_DIALOG: &str = "shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}";
+
 /// What a row does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -52,6 +55,8 @@ pub enum Act {
     /// The same terminal with administrator rights (Windows shows its consent prompt: the user asked with this click).
     TerminalAdmin,
     TaskManager,
+    /// Windows' Run dialog, opened by us as Win+R is: Explorer's own came up behind a maximized window (issue 3200).
+    Run,
     /// rustyfiles' own Settings window.
     OwnSettings,
     /// A rustyfiles window.
@@ -95,7 +100,7 @@ pub fn rows() -> Vec<Row> {
         r(t!("rustyfiles ayarları"), L::Settings2, Act::OwnSettings, 1),
         r(t!("Dosya yöneticisi"), L::Folder, Act::Files, 2),
         // (the shell's own Run dialog)
-        r(t!("Çalıştır"), L::Play, Act::Open("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"), 2),
+        r(t!("Çalıştır"), L::Play, Act::Run, 2),
         r(t!("Güç"), L::Power, Act::Power, 3),
     ]
 }
@@ -117,7 +122,7 @@ fn letter_act(key: &str) -> Option<Act> {
         "t" => Act::TaskManager,
         "n" => Act::Uri("ms-settings:"),
         "e" => Act::Files,
-        "r" => Act::Open("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
+        "r" => Act::Run,
         "u" => Act::Power,
         _ => return None,
     })
@@ -636,6 +641,13 @@ impl MenuView {
                 }
                 self.finish_chosen(cx);
             }
+            Act::Run => {
+                rf_win::look::win::allow_any_foreground();
+                if !rf_win::shell::open_run_dialog() {
+                    Self::open_in_shell(PathBuf::from(RUN_DIALOG));
+                }
+                self.finish_chosen(cx);
+            }
             Act::OwnSettings => {
                 rf_win::look::win::allow_any_foreground();
                 super::actions::run_rustyfiles(super::actions::settings_args());
@@ -990,7 +1002,7 @@ mod tests {
         let rows = rows();
         // (the labels are looked up in the display language of the moment: compare what does not depend on it)
         let acts: Vec<Act> = rows.iter().map(|r| r.act).collect();
-        for want in [Act::Open("devmgmt.msc"), Act::Open("diskmgmt.msc"), Act::Open("compmgmt.msc"), Act::Open("eventvwr.msc"), Act::Open("ncpa.cpl"), Act::Uri("ms-settings:appsfeatures"), Act::Uri("ms-settings:"), Act::TaskManager, Act::Terminal, Act::TerminalAdmin, Act::OwnSettings, Act::Files, Act::Power] {
+        for want in [Act::Open("devmgmt.msc"), Act::Open("diskmgmt.msc"), Act::Open("compmgmt.msc"), Act::Open("eventvwr.msc"), Act::Open("ncpa.cpl"), Act::Uri("ms-settings:appsfeatures"), Act::Uri("ms-settings:"), Act::TaskManager, Act::Run, Act::Terminal, Act::TerminalAdmin, Act::OwnSettings, Act::Files, Act::Power] {
             assert!(acts.contains(&want), "{want:?}");
         }
         for (i, a) in acts.iter().enumerate() {

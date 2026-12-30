@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, anyhow};
 
 use super::{
-    CHUNK, Cancelled, CompressCtx, CompressOptions, Converted, Format, Kind, Options, Part, PasswordError, Progress, SOLID_BLOCK, compress_with, create_part,
-    extract, is_tar, kind_of, links, names, open_stream, own, own_archive, sanitize, source_len, split_name, sz_content_methods_mt, tar_mtime, unique_path,
+    CHUNK, Cancelled, CompressCtx, CompressOptions, Converted, Format, Kind, Options, Part, PasswordError, Progress, SOLID_BLOCK, claim_path, compress_with, create_part,
+    extract, is_tar, kind_of, links, names, open_stream, own, own_archive, sanitize, source_len, split_name, sz_content_methods_mt, tar_mtime,
     zipwrite, zstd_encoder,
 };
 
@@ -68,7 +68,7 @@ pub(crate) fn convert(
     let (stem, _) = split_name(&name);
     let stem = if stem.is_empty() { "Arşiv" } else { stem };
     let requested = dir.join(format!("{stem}.{}", format.extension()));
-    let dest = unique_path(&requested, true);
+    let (dest, _writing) = claim_path(&requested, false);
     let part_path = crate::part_path(&dest);
     // listed first, so names are checked before anything is written; a 7z needs the list too (a tar is read twice for it)
     let (list, total, base) = match &src {

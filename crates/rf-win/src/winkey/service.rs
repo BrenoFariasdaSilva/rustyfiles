@@ -211,6 +211,8 @@ pub struct KeyService<F: KeyFeed> {
     digits: bool,
     /// Win+S and Win+Q are wanted (see `set_search`).
     search: bool,
+    /// Win+X is wanted beside Explorer while Windows' taskbar is hidden (see `set_system_menu`).
+    system_menu: bool,
     /// Win+A and Win+N are wanted (see `set_panels`).
     panels: (bool, bool),
     /// Ctrl+Shift+Esc is wanted (see `set_task_manager`).
@@ -261,6 +263,7 @@ impl<F: KeyFeed> KeyService<F> {
             emoji: false,
             digits: false,
             search: false,
+            system_menu: false,
             panels: (false, false),
             task_manager: false,
             grave_left: false,
@@ -301,7 +304,7 @@ impl<F: KeyFeed> KeyService<F> {
     /// removes everything when both are off. An error is a hook that could not be installed; the service keeps trying at its beats
     /// (within the limits above) as long as a setting is on.
     pub fn set_wanted(&mut self, win_key: bool, own_switcher: bool) -> anyhow::Result<()> {
-        if !win_key && !own_switcher && !self.win_e && !self.emoji && !self.task_manager {
+        if !win_key && !own_switcher && !self.win_e && !self.system_menu && !self.emoji && !self.task_manager {
             self.stop_because("both settings are off");
             return Ok(());
         }
@@ -332,6 +335,7 @@ impl<F: KeyFeed> KeyService<F> {
             shared.set_emoji(self.emoji);
             shared.set_digits(self.digits);
             shared.set_search(self.search);
+            shared.set_system_menu(self.system_menu);
             shared.set_panels(self.panels.0, self.panels.1);
             shared.set_task_manager(self.task_manager);
             shared.set_grave_left(self.grave_left);
@@ -376,6 +380,14 @@ impl<F: KeyFeed> KeyService<F> {
         self.search = on;
         if let Some(r) = &self.running {
             r.shared.set_search(on);
+        }
+    }
+
+    /// Win+X opens the dock's system tools menu beside Explorer while Windows' taskbar is hidden (issue 8067).
+    pub fn set_system_menu(&mut self, on: bool) {
+        self.system_menu = on;
+        if let Some(r) = &self.running {
+            r.shared.set_system_menu(on);
         }
     }
 
@@ -448,7 +460,8 @@ impl<F: KeyFeed> KeyService<F> {
         let failures = shared.mask_failures();
         if failures > self.mask_failures_logged {
             self.mask_failures_logged = failures;
-            log::warn!("keys: the system did not take the mask key {failures} time(s); Windows' own Start may open as well");
+            let (sent, error) = super::mask::last_refusal();
+            log::warn!("keys: the system did not take the mask key {failures} time(s) (the last time it took {sent} event(s), error {error}); Windows' own Start may open as well");
         }
         if self.gave_up {
             let waited = now.saturating_sub(self.gave_up_at.unwrap_or(now));
@@ -1390,6 +1403,35 @@ mod tests {
             r.clock.set(t);
             assert_eq!(r.svc.heartbeat(false), Beat::Fine, "at {t}");
         }
+    }
+
+    #[test]
+    fn reinstalling_while_alt_is_held_gives_the_rest_of_that_alt_tab_hold_to_windows() {
+        // Alt went down in a window whose hook/capture hid it from ours, so two beats later the watchdog reinstalls
+        // with Alt still held. A subsequent Tab in that same hold must stay with Windows' own switcher instead of
+        // opening ours on top of it.
+        let mut r = rig();
+        r.svc.set_wanted(false, true).unwrap();
+        r.svc.heartbeat(false);
+        r.probe.set(VK_LMENU, true);
+        r.clock.set(1_000 + MIN_GAP_MS + 10);
+        assert_eq!(r.svc.heartbeat(false), Beat::Fine);
+        r.clock.set(1_000 + MIN_GAP_MS + 260);
+        assert_eq!(r.svc.heartbeat(false), Beat::Reinstalled(Why::Disagreement));
+        let _ = wait_for(&r.got, 1);
+        r.got.lock().clear();
+        assert!(!r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, true), "Tab passes to Windows' switcher");
+        assert!(!r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, false));
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(r.got.lock().is_empty(), "our switcher must not open during the seeded Alt hold");
+        // Once Alt is released, the next fresh Alt+Tab is ours again.
+        r.probe.set(VK_LMENU, false);
+        assert!(!r.svc.feed_mut().push_raw(VK_LMENU, 0x38, 0, false));
+        r.probe.set(VK_LMENU, true);
+        assert!(!r.svc.feed_mut().push_raw(VK_LMENU, 0x38, LLKHF_ALTDOWN, true));
+        assert!(r.svc.feed_mut().push_raw(VK_TAB, 0x0F, LLKHF_ALTDOWN, true));
+        let posts = wait_for(&r.got, 1);
+        assert!(matches!(posts.as_slice(), [Posted::Chord { effect: crate::switcher::chord::Effect::Open { .. }, .. }]));
     }
 
     #[test]

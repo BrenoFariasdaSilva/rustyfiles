@@ -341,53 +341,45 @@ pub fn group_keys(cells: &[PropCell], kind: PropKind, month_name: &dyn Fn(u32) -
     // distinct present values in order, each with the rank it takes
     let mut present: Vec<usize> = (0..cells.len()).filter(|&i| !cells[i].value.is_empty()).collect();
     present.sort_by(|&a, &b| cells[a].value.cmp_present(&cells[b].value));
-    let mut rank_of = vec![u32::MAX; cells.len()];
-    let mut rank = 0u32;
-    let mut distinct: Vec<usize> = Vec::new(); // first cell of each rank
+    let mut out: Vec<_> = cells.iter().map(|c| if c.value.is_empty() { none.clone() } else { (0, String::new()) }).collect();
+    let mut rank = 0;
     for (k, &i) in present.iter().enumerate() {
         if k > 0 && cells[present[k - 1]].value.cmp_present(&cells[i].value) != Ordering::Equal {
             rank += 1;
         }
-        if k == 0 || rank as usize == distinct.len() {
-            distinct.push(i);
-        }
-        rank_of[i] = rank;
+        out[i].0 = rank;
     }
     let numeric = cells.iter().any(|c| matches!(c.value, PropValue::Int(_) | PropValue::Float(_)));
-    let mut out = vec![none; cells.len()];
-    if numeric && distinct.len() > MANY {
+    if numeric && rank as usize >= MANY {
         // ten groups with about as many files each: the label is the range the group covers. A group ends
         // only where the value changes, so files with the same value are never split over two groups.
         let n = present.len();
         let step = n.div_ceil(10).max(1);
-        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut start = 0;
+        let (mut start, mut group) = (0, 0);
         for k in 1..=n {
-            let boundary = k == n || (k - start >= step && rank_of[present[k]] != rank_of[present[k - 1]]);
-            if boundary {
-                groups.push(start..k);
-                start = k;
+            if k < n && (k - start < step || out[present[k]].0 == out[present[k - 1]].0) {
+                continue;
             }
-        }
-        for (b, g) in groups.into_iter().enumerate() {
-            let chunk = &present[g];
+            let chunk = &present[start..k];
             let (lo, hi) = (&cells[chunk[0]].text, &cells[chunk[chunk.len() - 1]].text);
             let label = if lo == hi { lo.to_string() } else { format!("{lo} – {hi}") };
             for &i in chunk {
-                out[i] = (b as u32, label.clone());
+                out[i] = (group, label.clone());
             }
+            start = k;
+            group += 1;
         }
-    } else if !numeric && distinct.len() > MANY_TEXT {
+    } else if !numeric && rank as usize >= MANY_TEXT {
         for &i in &present {
             let first = cells[i].text.chars().next().unwrap_or(' ');
-            let label = if first.is_ascii_digit() { "0–9".to_string() } else { crate::sort::upper(&first.to_string()) };
+            let label = if first.is_ascii_digit() { "0–9".to_string() } else { crate::sort::upper(first.encode_utf8(&mut [0; 4])) };
             // letters in the order of their upper-case form; digits before them
             let order = if first.is_ascii_digit() { 0 } else { 1 + label.chars().next().map_or(0, |c| c as u32) };
             out[i] = (order, label);
         }
     } else {
         for &i in &present {
-            out[i] = (rank_of[i], cells[i].text.to_string());
+            out[i].1 = cells[i].text.to_string();
         }
     }
     out
@@ -802,6 +794,13 @@ mod tests {
         labels.dedup();
         assert_eq!(labels.len(), 10);
         assert_eq!(g[0].1, "0 s – 9 s");
+        let mut tied = nums[..30].to_vec();
+        assert_eq!(group_keys(&tied, PropKind::Number, &|_| unreachable!())[29].0, 29);
+        tied.extend([nums[3].clone(), nums[30].clone(), PropCell::empty()]);
+        let groups = group_keys(&tied, PropKind::Number, &|_| unreachable!());
+        assert_eq!(groups[0].1, "0 s – 3 s");
+        assert_eq!(groups[3], groups[30]);
+        assert_eq!(groups[32].0, u32::MAX);
         assert!(g.windows(2).all(|w| w[0].0 <= w[1].0), "the groups follow the values");
         let texts: Vec<PropCell> = (0..300).map(|i| cell(&format!("{}{i}", if i % 2 == 0 { "alfa" } else { "Beta" }), PropValue::text(&format!("{}{i}", if i % 2 == 0 { "alfa" } else { "Beta" })))).collect();
         let g = group_keys(&texts, PropKind::Text, &|m| m.to_string());

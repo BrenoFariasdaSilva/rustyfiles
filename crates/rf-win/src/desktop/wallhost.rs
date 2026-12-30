@@ -247,6 +247,15 @@ pub fn anchor_hwnd() -> Option<isize> {
     (h != 0).then(|| live_icons().unwrap_or(h))
 }
 
+/// Our shell-mode `SHELLDLL_DefView` handle while the host is running, `None` otherwise. Lock-free.
+pub fn defview_hwnd() -> Option<isize> {
+    if !is_running() {
+        return None;
+    }
+    let h = DEFVIEW_HWND.load(Ordering::Acquire);
+    (h != 0 && unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool()).then_some(h)
+}
+
 /// Whether the shell-mode wallpaper host is currently running.
 pub fn is_running() -> bool {
     anchor_hwnd().is_some()
@@ -807,7 +816,7 @@ fn announce_desktop_ready() {
         }
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-        if pid != 0 && pid != my_pid {
+        if pid != 0 && pid != my_pid && !crate::trayhost::win::must_not_hear_announcement(h) {
             let _ = unsafe { SendNotifyMessageW(h, tc, WPARAM(0), LPARAM(0)) };
         }
         after = Some(h);

@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>આ એક અનુવાદ છે; અંગ્રેજીમાં રહેલ <a href="../../README.md">README</a> તેનો મુખ્ય સંદર્ભ છે.</sub></p>
@@ -89,6 +90,7 @@
 > મારી નથી, અને rustyfiles.org દ્વારા આપવામાં આવતું ડાઉનલોડ અમારી ફાઇલ નહોતી. rustyfiles તરફથી કોઈ પણ તમને તેને ઇન્સ્ટોલ કરવા અથવા
 > ઠીક કરવા માટે PowerShell કે Run બોક્સમાં કોઈ કમાન્ડ પેસ્ટ કરવાનું કહેશે નહીં: આવું કરતી કોઈપણ કમેન્ટ કે સંદેશ માલવેર છે. GitHub
 > દરેક રિલીઝ ફાઇલની બાજુમાં તેનો SHA-256 બતાવે છે, અને દરેક રિલીઝ નોટ્સના અંતે તેના VirusTotal વિશ્લેષણ આપવામાં આવ્યા છે.
+> Telegram પર rustyfiles નું કોઈ ગ્રુપ કે ચેનલ નથી: ત્યાં "beta" આપતું ગ્રુપ અમારું નથી. GitHub સિવાય અમે [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) અને [YouTube](https://www.youtube.com/@rustyfilesapp) પર છીએ.
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -222,12 +224,12 @@ rustyfiles સ્થાનિક ડ્રાઇવના નામોનો એ
 
 એક NVMe SSD માંથી બીજામાં (C: થી E:), દરેક ટૂલ સમાપ્ત થયાનો સંકેત આપે ત્યાં સુધી, ત્રણ રનનો મધ્યક:
 
-|  | rustyfiles | ફાઇલ એક્સપ્લોરર / Files (Windows એન્જિન) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+|  | rustyfiles | ફાઇલ એક્સપ્લોરર / Files (Windows એન્જિન) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 નાની ફાઇલો (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 ફોટા અને ક્લિપ્સ (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| 4.3 GB ની એક ફાઇલ | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| DRAM વગરના SSD (exFAT) પર 10,000 નાની ફાઇલો | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 નાની ફાઇલો (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 ફોટા અને ક્લિપ્સ (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| 4.3 GB ની એક ફાઇલ | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| DRAM વગરના SSD (exFAT) પર 10,000 નાની ફાઇલો | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 ફરતી ડિસ્ક પર (USB કેસમાં હોય તો પણ), rustyfiles ફાઇલ એક્સપ્લોરરની જેમ જ એક સમયે એક ફાઇલ કૉપિ કરે છે.
 
@@ -389,6 +391,7 @@ rustyfiles ને Windows શેલ તરીકે (પ્રાયોગિક
   કામ કરે છે, Windows સેટિંગ્સ ખુલે છે, અને સ્ક્રીન સ્નિપ <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, કંટ્રોલ સેન્ટરના
   બટન અથવા `rustyfiles --snip` થી લેવાય છે; તેની સૂચના ચિત્રમાંનો ટેક્સ્ટ કૉપિ કરી શકે છે, જે Windows ના પોતાના OCR દ્વારા વંચાય છે.
 - **HyperMouse** (ડિફોલ્ટ રૂપે બંધ): પોઇન્ટરની ગતિ બ્લર થાય છે, અને માઉસ હલાવો ત્યારે પોઇન્ટર મોટું થાય છે.
+  મોશન બ્લર [zox](https://github.com/Tcpzox) ના વિચારથી પ્રેરિત છે.
 - **દરેક મોનિટર માટે બ્રાઇટનેસ.** Windows માં ફક્ત લેપટોપની પોતાની સ્ક્રીન માટે એક સ્લાઇડર હોય છે; Dock ના કંટ્રોલ સેન્ટરમાં દરેક મોનિટર માટે એક સ્લાઇડર છે. બાહ્ય મોનિટર DDC/CI દ્વારા ગોઠવવામાં આવે છે, જેનો ઉપયોગ છેલ્લા પંદર વર્ષના લગભગ તમામ ડેસ્કટોપ મોનિટર DisplayPort, HDMI અને DVI પર કરે છે. જો કોઈ મોનિટરમાં સ્લાઇડર ન હોય, તો તપાસો કે તેના પોતાના મેનૂમાં DDC/CI સક્ષમ છે કે નહીં; કેટલાક ડોક, KVM સ્વિચ અને એડેપ્ટર તેને પાસ કરતા નથી.
 
 </details>
@@ -570,6 +573,7 @@ rustyfiles નવું છે, અને તેના લેખક એક્સ
 ## અહીં સૂચિબદ્ધ (Listed on)
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), ફાઇલ એક્સપ્લોરરના વિકલ્પ તરીકે
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), Productivity વિભાગમાં
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), ફાઇલ મેનેજર વિભાગમાં
 - [Scoop](https://scoop.sh), તેના પોતાના બકેટમાંથી (જુઓ [ઇન્સ્ટોલેશન](#ઇન્સ્ટોલેશન-installation))
@@ -589,6 +593,7 @@ rustyfiles મફત છે અને મફત જ રહેશે. આ લો�
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## આભાર (Acknowledgements)
 

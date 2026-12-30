@@ -25,7 +25,7 @@ use crate::wide::{from_wide, wide};
 /// 0.9.4 opened it). Another packaged app may do anything with the launcher's activation, so it is started through the shell as
 /// before.
 pub fn opens_in_packaged_app(path: &Path) -> bool {
-    default_packaged_aumid(path).is_some_and(|id| walks_its_neighbours(&id))
+    default_packaged_aumid(path).is_some_and(|id| walks_its_neighbours(&id) && !needs_the_file_alone(&id, path))
 }
 
 /// The AppUserModelID of the packaged app Windows opens files of this kind with (`None` when that program is not a packaged one).
@@ -47,6 +47,18 @@ fn default_packaged_aumid(path: &Path) -> Option<String> {
 pub fn walks_its_neighbours(aumid: &str) -> bool {
     let family = aumid.split('!').next().unwrap_or("").to_ascii_lowercase();
     ["microsoft.windows.photos_", "microsoft.photoslegacy_", "microsoft.zunemusic_", "microsoft.zunevideo_"].iter().any(|f| family.starts_with(f))
+}
+
+/// Whether the app gets this file alone, although it is one of [`walks_its_neighbours`]: a video for Photos Legacy, the older version
+/// of Photos. Pure.
+///
+/// WHY (issue 4368, on 1.3.1): a video opened with a double click left Photos Legacy on a blank screen. It played from "Open with",
+/// and from a double click with `open_packaged_alone` on; both hand over the one file. Its pictures keep the folder, for Previous
+/// and Next.
+fn needs_the_file_alone(aumid: &str, path: &Path) -> bool {
+    let family = aumid.split('!').next().unwrap_or("").to_ascii_lowercase();
+    family.starts_with("microsoft.photoslegacy_")
+        && path.extension().and_then(|e| e.to_str()).and_then(rf_core::propcols::category_of_ext) == Some(rf_core::propcols::Category::Video)
 }
 
 /// Whether Windows opens files of this kind with Photos, which takes a descending order from the folder view the shell hands it
@@ -368,6 +380,18 @@ mod tests {
         assert!(walks_its_neighbours("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
         assert!(!walks_its_neighbours("57469Pictureflect.PictureflectPhotoViewer_xxxx!App"), "another app opens through the shell");
         assert!(!walks_its_neighbours(""));
+    }
+
+    #[test]
+    fn photos_legacy_gets_a_video_without_its_folder() {
+        const LEGACY: &str = "Microsoft.PhotosLegacy_8wekyb3d8bbwe!App";
+        assert!(needs_the_file_alone(LEGACY, Path::new(r"C:\v\clip.mp4")));
+        assert!(needs_the_file_alone("microsoft.photoslegacy_8wekyb3d8bbwe!App", Path::new(r"C:\v\CLIP.WMV")), "the letter case does not matter");
+        assert!(!needs_the_file_alone(LEGACY, Path::new(r"C:\v\photo.jpg")), "pictures keep Previous and Next");
+        assert!(!needs_the_file_alone(LEGACY, Path::new(r"C:\v\clip")), "a name without an extension is no video");
+        for other in ["Microsoft.Windows.Photos_8wekyb3d8bbwe!App", "Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo", "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"] {
+            assert!(!needs_the_file_alone(other, Path::new(r"C:\v\clip.mp4")), "{other} still gets the folder");
+        }
     }
 
     #[test]

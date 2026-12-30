@@ -5,7 +5,7 @@
 //! What is read: VEVENTs with SUMMARY, LOCATION, DTSTART / DTEND (or DURATION), all-day or timed; RRULE with FREQ
 //! DAILY / WEEKLY / MONTHLY / YEARLY, INTERVAL, COUNT, UNTIL, WKST, BYDAY ("the second Monday" and "the last Friday" too), BYMONTHDAY,
 //! BYMONTH and BYSETPOS; RDATE and EXDATE; a RECURRENCE-ID that moves or changes one occurrence; STATUS:CANCELLED. Not read (yet): time zones by
-//! name (a TZID time is taken as the PC's own local time, which is right for most people's own calendars), BYYEARDAY, BYWEEKNO.
+//! name but UTC (another TZID time is taken as the PC's own local time, which is right for most people's own calendars), BYYEARDAY, BYWEEKNO.
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 
@@ -14,9 +14,9 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 pub enum When {
     /// A whole day (`VALUE=DATE`).
     Day(NaiveDate),
-    /// A time of the PC's own clock (a floating time, or one with a TZID: see the module's notes).
+    /// A time of the PC's own clock (a floating time, or one with another TZID: see the module's notes).
     Local(NaiveDateTime),
-    /// A UTC time (`...Z`).
+    /// A UTC time (`...Z`, or a TZID that names UTC).
     Utc(NaiveDateTime),
 }
 
@@ -318,7 +318,8 @@ pub fn occurrences(events: &[Event], from: NaiveDate, to: NaiveDate, offset_minu
             }
         };
         match &e.rule {
-            None => push(Duration::zero()),
+            None if !e.except.contains(&e.start) => push(Duration::zero()),
+            None => {},
             Some(r) => {
                 // (a limit written in UTC is on the PC's own day, as the occurrences are: its UTC date can be the next one)
                 let except: Vec<NaiveDate> = e.except.iter().map(|w| w.local(&offset_minutes).0).collect();
@@ -495,6 +496,14 @@ fn unescape(v: &str) -> String {
     out
 }
 
+/// Whether the zone a time is written in (TZID) is UTC by name, as some calendars have it in place of the `Z`.
+fn in_utc(params: &str) -> bool {
+    params.split(';').filter_map(|p| p.split_once('=')).any(|(k, zone)| {
+        let zone = zone.trim().trim_matches('"');
+        k.trim().eq_ignore_ascii_case("TZID") && ["UTC", "Etc/UTC", "GMT"].iter().any(|z| zone.eq_ignore_ascii_case(z))
+    })
+}
+
 fn when(params: &str, value: &str) -> Option<When> {
     let v = value.trim();
     let date_only = params.to_ascii_uppercase().contains("VALUE=DATE") && !params.to_ascii_uppercase().contains("VALUE=DATE-TIME");
@@ -504,7 +513,7 @@ fn when(params: &str, value: &str) -> Option<When> {
     }
     let (body, utc) = match v.strip_suffix(['Z', 'z']) {
         Some(b) => (b, true),
-        None => (v, false),
+        None => (v, in_utc(params)),
     };
     let t = NaiveDateTime::parse_from_str(body, "%Y%m%dT%H%M%S").ok()?;
     Some(if utc { When::Utc(t) } else { When::Local(t) })
@@ -764,6 +773,22 @@ BEGIN:VEVENT\nSUMMARY:choir\nDTSTART;TZID=Europe/Madrid:20270701T003000\nRRULE:F
     }
 
     #[test]
+    fn a_time_whose_zone_is_named_utc_is_a_time_in_utc() {
+        let at = |start: &str| {
+            let text = format!("BEGIN:VEVENT\nSUMMARY:call\nDTSTART{start}\nEND:VEVENT\n");
+            occurrences(&parse(&text), d(2026, 12, 1), d(2026, 12, 31), |_| 120).into_iter().map(|o| (o.day.day(), o.time.unwrap().format("%H:%M").to_string())).collect::<Vec<_>>()
+        };
+        let here = [(9, "00:30".to_string())];
+        for zone in ["UTC", "Etc/UTC", "GMT", "\"UTC\""] {
+            assert_eq!(at(&format!(";TZID={zone}:20261208T223000")), here, "{zone}");
+        }
+        assert_eq!(at(";VALUE=DATE-TIME;TZID=UTC:20261208T223000"), here);
+        assert_eq!(at(":20261208T223000Z"), here);
+        // another zone is still taken as the PC's own
+        assert_eq!(at(";TZID=Europe/Sofia:20261208T223000"), [(8, "22:30".to_string())]);
+    }
+
+    #[test]
     fn a_series_in_utc_goes_by_the_day_its_rule_names() {
         let on = |rule: &str, to: NaiveDate| {
             let text = format!("BEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261208T020000Z\nRRULE:{rule}\nEND:VEVENT\n");
@@ -846,6 +871,25 @@ BEGIN:VEVENT\nUID:a\nSUMMARY:Later\nRECURRENCE-ID:20261202T200000Z\nDTSTART:2026
         let got = occurrences(&parse(ics), day, day, |_| -300);
         let times = got.iter().map(|o| (o.summary.as_str(), o.time)).collect::<Vec<_>>();
         assert_eq!(times, [("Class", NaiveTime::from_hms_opt(11, 0, 0)), ("Later", NaiveTime::from_hms_opt(16, 0, 0))]);
+    }
+
+    #[test]
+    fn a_series_of_added_dates_can_leave_out_its_first_date() {
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Synthetic fixture//EN\r\nBEGIN:VEVENT\r\nUID:class@example.test\r\nDTSTAMP:20261201T000000Z\r\nSUMMARY:Class\r\nDTSTART;VALUE=DATE:20261201\r\nRDATE;VALUE=DATE:20261203\r\nEXDATE;VALUE=DATE:20261201\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let on = |text: &str| days(&occurrences(&parse(text), d(2026, 12, 1), d(2026, 12, 4), |_| 0));
+        assert_eq!(on(text), [d(2026, 12, 3)]);
+        assert_eq!(on(&text.replace("EXDATE;VALUE=DATE:20261201\r\n", "")), [d(2026, 12, 1), d(2026, 12, 3)]);
+        assert_eq!(on(&text.replace("EXDATE;VALUE=DATE:20261201", "EXDATE;VALUE=DATE:20261203")), [d(2026, 12, 1)]);
+        assert_eq!(on(&text.replace("RDATE;VALUE=DATE:20261203\r\nEXDATE;VALUE=DATE:20261201\r\n", "")), [d(2026, 12, 1)]);
+        assert_eq!(on(&text.replace("RDATE;VALUE=DATE:20261203", "RRULE:FREQ=DAILY;COUNT=3")), [d(2026, 12, 2), d(2026, 12, 3)]);
+    }
+
+    #[test]
+    fn the_first_time_and_an_added_time_on_the_same_day_can_be_left_out_separately() {
+        let text = "BEGIN:VEVENT\nUID:a\nSUMMARY:Class\nDTSTART:20261201T090000Z\nRDATE:20261201T150000Z\nEXDATE:20261201T090000Z\nEND:VEVENT\n";
+        let on = |text: &str| occurrences(&parse(text), d(2026, 12, 1), d(2026, 12, 1), |_| 0).into_iter().map(|o| o.time).collect::<Vec<_>>();
+        assert_eq!(on(text), [NaiveTime::from_hms_opt(15, 0, 0)]);
+        assert_eq!(on(&text.replace("EXDATE:20261201T090000Z", "EXDATE:20261201T150000Z")), [NaiveTime::from_hms_opt(9, 0, 0)]);
     }
 
     #[test]

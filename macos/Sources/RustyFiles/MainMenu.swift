@@ -55,6 +55,8 @@ enum MainMenu {
         m.addItem(.separator())
         m.addItem(item(String(localized: "Settings…"), #selector(W.openSettings(_:)), ","))
         m.addItem(.separator())
+        m.addItem(item(String(localized: "Empty Trash…"), #selector(AppDelegate.emptyTrash(_:)), key(NSBackspaceCharacter), [.command, .shift]))
+        m.addItem(.separator())
         m.addItem(submenu(services))
         m.addItem(.separator())
         m.addItem(item(String(localized: "Hide rustyfiles"), #selector(NSApplication.hide(_:)), "h"))

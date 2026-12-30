@@ -300,6 +300,16 @@ pub fn set_cloaked(hwnd: isize, cloaked: bool) {
     }
 }
 
+/// Has a window of this thread drawn now, inside this call, so not while the app is borrowed. WHY: Windows hands out `WM_PAINT` last of
+/// all and to the topmost waiting window first, so a window low in the pile waits for as long as one above it wants every frame.
+pub fn draw_now(hwnd: isize) {
+    use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
+    // (no window means the whole screen to Windows)
+    if hwnd != 0 {
+        let _ = unsafe { RedrawWindow(Some(HWND(hwnd as *mut _)), None, None, RDW_INVALIDATE | RDW_UPDATENOW) };
+    }
+}
+
 /// Shows a panel that has something new to show at `r`, cloaked, and has it drawn at once, so that what it showed last time never comes
 /// up: a hidden window is not drawn. The caller waits for [`wait_until_composed`] and takes the cloak off ([`set_cloaked`]). A
 /// click-through panel (`WS_EX_TRANSPARENT`) is not one while it draws. WHY: Windows sends such a window no `WM_PAINT`, not even for
@@ -355,6 +365,31 @@ pub fn set_round_corners(hwnd: isize) {
     }
 }
 
+/// Asks the system for the corners nearest to `radius` logical px: it knows square, 4 and 8, and halfway takes the rounder one.
+/// Ignored before Windows 11.
+pub fn set_corners_near(hwnd: isize, radius: f32) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute};
+    let v = match nearest_corner(radius) {
+        0 => DWMWCP_DONOTROUND,
+        4 => DWMWCP_ROUNDSMALL,
+        _ => DWMWCP_ROUND,
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE, &v as *const _ as _, std::mem::size_of_val(&v) as u32);
+    }
+}
+
+/// Which of the system's corner radii (0, 4 or 8 px) is nearest to this one.
+fn nearest_corner(radius: f32) -> u8 {
+    if radius < 2.0 {
+        0
+    } else if radius < 6.0 {
+        4
+    } else {
+        8
+    }
+}
+
 /// Makes `owner` (a window of another process, possibly) the owner of `hwnd`: it stays above
 /// it and minimizes with it, like the owner's own dialog.
 pub fn set_owner(hwnd: isize, owner: isize) {
@@ -363,6 +398,35 @@ pub fn set_owner(hwnd: isize, owner: isize) {
     unsafe {
         SetWindowLongPtrW(HWND(hwnd as *mut _), GWLP_HWNDPARENT, owner);
     }
+}
+
+/// Whether the program behind `hwnd` hides it by cloaking it. (The shell's own cloaking, a window on another virtual desktop, is not
+/// this.)
+fn cloaked_by_app(hwnd: isize) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let mut state = 0u32;
+    // SAFETY: a plain query into a local; a window that is gone gives an error and leaves it 0.
+    let _ = unsafe { DwmGetWindowAttribute(HWND(hwnd as *mut _), DWMWA_CLOAKED, &mut state as *mut u32 as *mut _, size_of::<u32>() as u32) };
+    state & DWM_CLOAKED_APP != 0
+}
+
+/// Shows a window of ours that its cloaked owner keeps out of sight, and says whether it had to.
+///
+/// WHY (issue 8237): Dia asks for the Save dialog from its about:blank download window. Its log had the picker in front and above that
+/// owner, and nobody saw it. MEASURED (2026-12-30, Windows 11 26300): a window is cloaked together with its owner, also when it gets
+/// that owner afterwards; taking the owner off does not bring it back, uncloaking it after that does. So the picker lets go of the
+/// owner here and stands on its own.
+pub fn show_without_cloaked_owner(hwnd: isize) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let owner = owner_of(hwnd);
+    if owner == 0 || !cloaked_by_app(owner) || !cloaked_by_app(hwnd) {
+        return false;
+    }
+    set_owner(hwnd, 0);
+    let off = windows::core::BOOL(0);
+    // SAFETY: `hwnd` is a window of this process and the value is a BOOL, as the attribute asks.
+    let _ = unsafe { DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_CLOAK, &off as *const _ as _, size_of_val(&off) as u32) };
+    true
 }
 
 /// Puts `hwnd` above the window that owns it, without activating anything.
@@ -1060,6 +1124,34 @@ mod window_at_point_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 8237: a window goes out of sight with its cloaked owner and stands on its own afterwards; one whose owner is seen keeps it.
+    #[test]
+    fn a_window_hidden_by_its_cloaked_owner_is_shown_without_it() {
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
+        let make = || {
+            let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let h = unsafe { CreateWindowExW(ex, windows::core::w!("STATIC"), None, WS_POPUP, -30000, -30000, 10, 10, None, None, None, None) }.unwrap();
+            let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+            h
+        };
+        let (owner, ours) = (make(), make());
+        let (o, w) = (owner.0 as isize, ours.0 as isize);
+        set_owner(w, o);
+        assert!(!show_without_cloaked_owner(w), "the owner is there to see");
+        assert_eq!(owner_of(w), o);
+        let on = windows::core::BOOL(1);
+        unsafe { DwmSetWindowAttribute(owner, DWMWA_CLOAK, &on as *const _ as _, size_of_val(&on) as u32) }.unwrap();
+        assert!(cloaked_by_app(w), "Windows hides it with its owner");
+        assert!(show_without_cloaked_owner(w));
+        assert!(!cloaked_by_app(w) && owner_of(w) == 0);
+        assert!(!show_without_cloaked_owner(w), "nothing left to do");
+        unsafe {
+            let _ = DestroyWindow(ours);
+            let _ = DestroyWindow(owner);
+        }
+    }
     use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE;
 
     #[test]
@@ -1072,6 +1164,13 @@ mod tests {
         assert!(is_file_manager(id));
         unsafe { DestroyWindow(h) }.unwrap();
         assert!(!is_file_manager(id));
+    }
+
+    #[test]
+    fn a_radius_gets_the_nearest_corner_the_system_has() {
+        for (radius, corner) in [(0.0, 0), (1.9, 0), (2.0, 4), (4.0, 4), (5.9, 4), (6.0, 8), (8.0, 8), (24.0, 8)] {
+            assert_eq!(nearest_corner(radius), corner, "{radius}");
+        }
     }
 
     #[test]

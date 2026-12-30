@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>To jest tłumaczenie; wiążącą wersją jest angielski <a href="../../README.md">README</a>.</sub></p>
@@ -89,6 +90,7 @@
 > nie są moje, a plik oferowany przez rustyfiles.org nie był naszym plikiem. Nikt z rustyfiles nie poprosi Cię o wklejenie polecenia do
 > PowerShella ani do okna Uruchamianie, żeby coś zainstalować lub naprawić: komentarz lub wiadomość z taką prośbą to złośliwe oprogramowanie. GitHub pokazuje sumę SHA-256
 > obok każdego pliku wydania, a informacje o każdym wydaniu kończą się wynikami jego skanowania w VirusTotal.
+> rustyfiles nie ma grupy ani kanału na Telegramie: grupa, która oferuje tam „betę”, nie jest nasza. Poza GitHubem znajdziesz nas na [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) i [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles na Trendshift: repozytorium dnia" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -244,12 +246,12 @@ oficjalnym UnRAR (dekodowanie i sprawdzenie każdej sumy CRC, archiwa w pamięci
 
 Z jednego dysku SSD NVMe na drugi (z C: na E:), każde narzędzie do chwili, gdy zgłosi koniec, mediana z trzech prób:
 
-| | rustyfiles | Eksplorator plików / Files (silnik Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | Eksplorator plików / Files (silnik Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10 000 małych plików (40 MB) | **1,0 s** | 17,0 s | **1,0 s** | 5,1 s | 5,3 s |
-| 150 zdjęć i klipów (3,3 GB) | **0,70 s** | 1,32 s | 0,82 s | 0,98 s | 3,02 s |
-| Jeden plik 4,3 GB | 1,53 s | 1,92 s | 1,66 s | **1,35 s** | 3,41 s |
-| 10 000 małych plików na SSD bez pamięci DRAM (exFAT) | 3,9 s | 44,9 s | **2,0 s** | 32,5 s | 17,4 s |
+| 10 000 małych plików (40 MB) | **1,0 s** | 17,0 s | 3,0 s | 5,1 s | 5,3 s |
+| 150 zdjęć i klipów (3,3 GB) | **0,70 s** | 1,32 s | 1,11 s | 0,98 s | 3,02 s |
+| Jeden plik 4,3 GB | 1,53 s | 1,92 s | 1,73 s | **1,35 s** | 3,41 s |
+| 10 000 małych plików na SSD bez pamięci DRAM (exFAT) | 3,9 s | 44,9 s | **3,6 s** | 32,5 s | 17,4 s |
 
 Na dysku talerzowym (także w obudowie USB) rustyfiles kopiuje po jednym pliku naraz, tak jak Eksplorator plików.
 
@@ -467,7 +469,7 @@ jeśli coś pójdzie nie tak, a odinstalowanie przywraca wszystko do poprzednieg
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, przycisk w centrum sterowania lub `rustyfiles --snip`; z jego
   powiadomienia można skopiować tekst z obrazu, odczytany przez własne OCR systemu Windows.
 - **HyperMouse** (domyślnie wyłączone): ruch wskaźnika jest rozmywany, a wskaźnik rośnie,
-  gdy potrząśniesz myszą.
+  gdy potrząśniesz myszą. Rozmycie ruchu zainspirował pomysł [zoxa](https://github.com/Tcpzox).
 - **Jasność dla każdego monitora.** Windows ma suwak tylko dla własnego ekranu laptopa; centrum
   sterowania Docka ma osobny dla każdego monitora. Monitory zewnętrzne są ustawiane przez DDC/CI, które niemal każdy
   monitor z ostatnich piętnastu lat obsługuje przez DisplayPort, HDMI i DVI. Jeśli monitor nie ma
@@ -682,6 +684,7 @@ beta na tym samym rdzeniu, a port na Linuksa rozwija się w gałęzi main. Zgło
 ## Gdzie jest na listach
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), jako alternatywa dla Eksploratora plików
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), w sekcji Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), w sekcji File manager
 - [Scoop](https://scoop.sh), z własnego bucketa (zobacz [Instalacja](#instalacja))
@@ -701,6 +704,7 @@ rustyfiles jest darmowy i taki pozostanie. Te osoby wspierają pracę nad nim pr
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Podziękowania
 

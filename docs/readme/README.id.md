@@ -20,7 +20,8 @@
   <a href="README.pl.md">Polski</a> ·
   <a href="README.uk.md">Українська</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Ini adalah terjemahan; acuannya adalah <a href="../../README.md">README</a> berbahasa Inggris.</sub></p>
@@ -89,6 +90,7 @@
 > bukan milik saya, dan unduhan yang ditawarkan rustyfiles.org bukan file kami. Tidak seorang pun dari rustyfiles akan meminta Anda menempelkan perintah ke
 > PowerShell atau kotak Run untuk menginstal atau memperbaikinya: komentar atau pesan yang meminta begitu adalah malware. GitHub menampilkan SHA-256 setiap file rilis
 > di sebelahnya, dan catatan setiap rilis diakhiri dengan hasil pemindaian VirusTotal.
+> rustyfiles tidak punya grup atau kanal di Telegram: grup yang menawarkan "beta" di sana bukan milik kami. Di luar GitHub, temukan kami di [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/), dan [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles di Trendshift: repositori hari ini" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -244,12 +246,12 @@ UnRAR resmi (dekode dan periksa setiap CRC, arsip ada di cache file):
 
 Dari satu SSD NVMe ke SSD lain (C: ke E:), setiap alat diukur sampai ia menyatakan selesai, median dari tiga kali:
 
-| | rustyfiles | File Explorer / Files (mesin Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | File Explorer / Files (mesin Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 file kecil (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 foto dan klip (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| Satu file 4.3 GB | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 file kecil ke SSD tanpa DRAM (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 file kecil (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 foto dan klip (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| Satu file 4.3 GB | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 file kecil ke SSD tanpa DRAM (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 Pada hard disk piringan (termasuk di casing USB), rustyfiles menyalin satu file dalam satu waktu, seperti File Explorer.
 
@@ -465,7 +467,7 @@ Explorer jika ada yang salah, dan mencopot pemasangan mengembalikan semuanya.
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, tombol di pusat kontrol, atau `rustyfiles --snip`;
   notifikasinya bisa menyalin teks dalam gambar, dibaca oleh OCR bawaan Windows.
 - **HyperMouse** (mati secara bawaan): gerakan penunjuk tampak kabur, dan penunjuk membesar
-  saat Anda menggoyangkan mouse.
+  saat Anda menggoyangkan mouse. Efek kabur gerakan ini terinspirasi dari ide [zox](https://github.com/Tcpzox).
 - **Kecerahan untuk setiap monitor.** Windows hanya punya penggeser untuk layar bawaan laptop; pusat kontrol
   Dock punya satu untuk tiap monitor. Monitor eksternal diatur lewat DDC/CI, yang didukung hampir semua
   monitor desktop keluaran lima belas tahun terakhir melalui DisplayPort, HDMI, dan DVI. Jika sebuah monitor tidak
@@ -682,6 +684,7 @@ pertama di atas inti yang sama, dan port Linux sedang tumbuh di main. Laporan bu
 ## Terdaftar di
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), sebagai alternatif File Explorer
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), di bagian Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), di bagian File manager
 - [Scoop](https://scoop.sh), dari bucket miliknya sendiri (lihat [Instalasi](#install))
@@ -701,6 +704,7 @@ rustyfiles gratis dan akan tetap gratis. Orang-orang ini mendukung pengerjaannya
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Ucapan terima kasih
 

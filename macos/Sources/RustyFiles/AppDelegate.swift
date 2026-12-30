@@ -205,6 +205,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// A copy or a move still running is asked about, and stopped cleanly, before the app goes.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !Quit.settled, !RunningWork.current.isEmpty else { return .terminateNow }
+        Quit.stopWork { sender.reply(toApplicationShouldTerminate: $0) }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         saveSession()
         FerryService.shared.stop()
@@ -219,7 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func saveSession() {
         // development copies (RF_NOFERRY) leave the real session alone
         guard !restoring, ProcessInfo.processInfo.environment["RF_NOFERRY"] == nil else { return }
-        Sessions.save(controllers.map { Sessions.Window(tabs: $0.tabAddresses, active: $0.activeTab) })
+        Sessions.save(controllers.map(\.session))
     }
 
     /// The first windows, as General › When rustyfiles starts says.
@@ -230,7 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !windows.isEmpty else { openWindow(at: home); return }
             restoring = true
             for w in windows {
-                openWindow(at: home).restore(w.tabs, active: w.active)
+                openWindow(at: home).restore(w.tabs, active: w.active, history: w)
             }
             restoring = false
             saveSession()
@@ -364,6 +371,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let key = NSApp.keyWindow?.windowController as? BrowserWindowController
         openWindow(at: key?.current ?? home)
     }
+
+    /// rustyfiles › Empty Trash… (⇧⌘⌫, as in Finder).
+    @objc func emptyTrash(_ sender: Any?) { TrashBin.empty(window: frontController?.window) }
 
     /// rustyfiles › Check for Updates…: a look now, its answer shown; a downloaded version
     /// offers the restart at once.

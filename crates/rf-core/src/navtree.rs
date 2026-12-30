@@ -939,12 +939,16 @@ impl NavTree {
                 let existing = self.index.get(&ckey).and_then(|v| v.iter().copied().find(|&c| self.nodes[c as usize].parent == Some(id)));
                 match (existing, &ch.item) {
                     (Some(c), Some(it)) => {
-                        let before = (self.nodes[c as usize].name.clone(), self.nodes[c as usize].label.clone(), self.nodes[c as usize].hidden, self.nodes[c as usize].system);
+                        let name_changed = self.nodes[c as usize].name != it.name;
+                        let label_changed = self.nodes[c as usize].label != it.label;
+                        let hidden_changed = self.nodes[c as usize].hidden != it.hidden;
+                        let system_changed = self.nodes[c as usize].system != it.system;
+
                         let arrow = self.can_expand(c);
                         self.apply_item(c, it);
                         touched |= arrow != self.can_expand(c);
-                        let n = &self.nodes[c as usize];
-                        if before != (n.name.clone(), n.label.clone(), n.hidden, n.system) {
+
+                        if name_changed || label_changed || hidden_changed || system_changed {
                             resort = true;
                             touched = true;
                         }

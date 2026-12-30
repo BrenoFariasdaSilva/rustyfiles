@@ -143,6 +143,25 @@ struct Plan {
     taken: HashSet<String>,
     /// Bytes of the files that are replaced.
     replaced: u64,
+    replacements: Replacements,
+}
+
+/// Windows can retry a failed copy long after the user chose Replace. Keep that answer for the two files it was about.
+#[derive(Default)]
+struct Replacements(HashMap<(PathBuf, PathBuf), (u64, SystemTime)>);
+
+impl Replacements {
+    fn remember(&mut self, c: Conflict) {
+        if !c.src_dir && !c.dst_dir && let Some(time) = c.dst_time {
+            self.0.insert((c.src, c.dst), (c.dst_size, time));
+        }
+    }
+
+    fn still_confirmed(&self, pair: &(PathBuf, PathBuf)) -> bool {
+        let Some(&(size, time)) = self.0.get(pair) else { return false };
+        let file = |p: &Path| std::fs::symlink_metadata(exact(p)).ok().filter(|m| m.is_file() && !is_reparse(m));
+        file(&pair.0).is_some() && file(&pair.1).is_some_and(|m| m.len() == size && m.modified().ok() == Some(time))
+    }
 }
 
 /// Whether two paths are the same file or folder (volume serial and file index).
@@ -404,6 +423,7 @@ impl Plan {
                 Resolve::Replace => {
                     job.replace = true;
                     self.replaced += c.dst_size;
+                    self.replacements.remember(c);
                     self.taken.insert(key(&job.dst));
                     self.undo.push((job.src.clone(), job.dst.clone()));
                     self.jobs.push(job);
@@ -625,8 +645,8 @@ fn copies_restartably(journal: bool, size: u64, src: &Path, dst: &Path) -> bool 
 /// `restart`: carry on a restartable copy into an existing partial `dst`.
 fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> windows::core::Result<()> {
     // (let go when this returns: a move deletes the source after it). Only a file big enough to take a while is held: the second
-    // handle more than doubled the time of each small file (10,000 files of 4 KB to another NVMe: 2.46 s held, 1.03 s not;
-    // robocopy /MT:16 0.97 s), most likely because CopyFile2 then can't take its oplock on the source, and a file copied in well
+    // handle more than doubled the time of each small file (10,000 files of 4 KB to another NVMe: 2.46 s held, 1.03 s not),
+    // most likely because CopyFile2 then can't take its oplock on the source, and a file copied in well
     // under a millisecond has no time to be deleted halfway (issue 608 was about big files).
     let _held = (size >= HOLD_MIN).then(|| hold_source(src)).flatten();
     let (s, d) = (long_path(src), long_path(dst));
@@ -833,6 +853,7 @@ pub struct Outcome {
     pub undo: Vec<(PathBuf, PathBuf)>,
     /// Single files that failed here: (source, the destination the plan gave it, its new name included).
     pub failed: Vec<(PathBuf, PathBuf)>,
+    replacements: Replacements,
     /// Outermost folders whose destination `mkdir` failed (issue 3637).
     failed_dirs: Vec<DirFallback>,
     /// Top-level sources the shell should transfer whole.
@@ -1069,7 +1090,7 @@ fn run_jobs_with_mkdir(
     let before_resume = already.len();
     let mut copied = already;
     copied.extend(done_indices.into_iter().filter(|&i| jobs[i].op == Op::Copy).map(|i| (jobs[i].src.clone(), jobs[i].dst.clone())));
-    Outcome { undo, failed, failed_dirs, whole: p.whole, copied, before_resume, src_dirs: p.src_dirs, new_dirs: p.new_dirs, cancelled, blocked }
+    Outcome { undo, failed, replacements: p.replacements, failed_dirs, whole: p.whole, copied, before_resume, src_dirs: p.src_dirs, new_dirs: p.new_dirs, cancelled, blocked }
 }
 
 /// Tells the shell once about each folder a transfer changed: the sources' folders, then the destination. Once per folder, not per
@@ -1222,7 +1243,7 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
             None => dirs_by_parent.push((f.parent.clone(), vec![f])),
         }
     }
-    let mut files = out.failed.clone();
+    let mut files = out.failed;
     for (parent, group) in dirs_by_parent {
         let t = leftover_tracker(tracker);
         let mut srcs = Vec::with_capacity(group.len());
@@ -1230,10 +1251,11 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
             srcs.push(f.src.clone());
             leftover_name(&t, &f.src, &f.dst);
         }
-        // the files refused beside them go in the same call: a folder and a file pasted together into Program Files asked for
-        // administrator rights twice (issue 5899)
-        files.retain(|(f, to)| {
-            let beside = to.parent() == Some(parent.as_path());
+        // Files go with their folders to avoid asking for administrator rights twice (issue 5899).
+        // A confirmed replacement needs a separate call so its answer cannot apply to the folder.
+        files.retain(|pair| {
+            let (f, to) = pair;
+            let beside = to.parent() == Some(parent.as_path()) && !out.replacements.still_confirmed(pair);
             if beside {
                 srcs.push(f.clone());
                 leftover_name(&t, f, to);
@@ -1247,23 +1269,34 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
             tracker.results.lock().unwrap().append(&mut t.results.lock().unwrap());
         }
     }
-    // the other failed files: one shell call per destination folder
+    // Windows applies an answer to the whole call. Keep confirmed files apart from folders and new conflicts.
     let mut by_dir: Vec<(PathBuf, Vec<(PathBuf, PathBuf)>)> = Vec::new();
-    for (f, to) in &files {
+    for (f, to) in files {
         let Some(d) = to.parent() else { continue };
         match by_dir.iter_mut().find(|(x, _)| x == d) {
-            Some((_, v)) => v.push((f.clone(), to.clone())),
-            None => by_dir.push((d.to_path_buf(), vec![(f.clone(), to.clone())])),
+            Some((_, v)) => v.push((f, to)),
+            None => by_dir.push((d.to_path_buf(), vec![(f, to)])),
         }
     }
     for (d, files) in by_dir {
-        let t = leftover_tracker(tracker);
-        // under the name the plan gave each: "Keep both" had picked a free one, and the shell got the plain name, the taken one
-        for (f, to) in &files {
-            leftover_name(&t, f, to);
+        if tracker.stopped() {
+            break;
         }
-        let fs: Vec<PathBuf> = files.into_iter().map(|(f, _)| f).collect();
-        ok &= absorb_no_shell(crate::fileops::transfer_tracked(kind, &fs, &d, t), fs.len(), &mut left)?;
+        let (confirmed, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|pair| out.replacements.still_confirmed(pair));
+        for (replace, group) in [(true, confirmed), (false, others)] {
+            // Stop after Cancel. Without a shell, keep counting the files Windows could not copy.
+            if group.is_empty() || (!ok && left == 0) {
+                continue;
+            }
+            let t = leftover_tracker(tracker);
+            // Keep the free name chosen by "Keep both" even when Windows does the copy.
+            let sources: Vec<_> = group.into_iter().map(|(f, to)| {
+                leftover_name(&t, &f, &to);
+                f
+            }).collect();
+            let result = crate::fileops::transfer_with_answer(kind, &sources, &d, t, replace);
+            ok &= absorb_no_shell(result, sources.len(), &mut left)?;
+        }
     }
     // checks: asked for, or a move about to delete its sources
     let mode = match (tracker.verify_mode(), kind) {
@@ -1754,7 +1787,10 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
             Resolve::Skip => {
                 skipped.insert(i);
             }
-            Resolve::Replace if !c.mismatched() => j.replace = true,
+            Resolve::Replace if !c.mismatched() => {
+                j.replace = true;
+                p.replacements.remember(c.clone());
+            }
             other => {
                 let wanted = match other {
                     Resolve::As(name) if plain_name(&name) => c.dst.with_file_name(name),
@@ -1914,14 +1950,17 @@ fn check(kind: Transfer, pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &T
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
+                // A folder can be on a different volume from its drive letter. Check each folder once per worker.
+                let mut exfat = HashMap::new();
                 loop {
                     if tracker.stopped() {
                         return;
                     }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((a, b)) = pairs.get(i) else { return };
+                    let is_exfat = || *exfat.entry(b.parent()).or_insert_with(|| on_exfat(b));
                     let same = match mode {
-                        Verify::Quick if same_meta(kind, a, b) => true,
+                        Verify::Quick if same_meta_on(kind, a, b, is_exfat) => true,
                         // (a drive that gives the copy a date of its own, such as a cloud drive: then the bytes decide, or a move
                         // there would keep every source)
                         Verify::Quick => {
@@ -1949,19 +1988,35 @@ fn check(kind: Transfer, pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &T
     bad.into_inner().unwrap()
 }
 
-/// Copies allow for a drive rounding dates to two seconds. Before deleting a move's original,
-/// even a difference of one second can be an edit, so let the bytes decide as for other dates.
-/// (exFAT keeps a date to 10 ms: without that much slack a move to a stick read every file on it once more)
+/// If Windows can't identify the volume, compare the contents before removing the original.
+fn on_exfat(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    let Ok(file) = std::fs::OpenOptions::new().access_mode(0).share_mode(7).open(exact(path)) else { return false };
+    let mut fs = [0u16; 261];
+    unsafe { GetVolumeInformationByHandleW(HANDLE(file.as_raw_handle()), None, None, None, None, Some(&mut fs)) }.is_ok()
+        && crate::wide::from_wide(&fs).eq_ignore_ascii_case("exFAT")
+}
+
 fn same_meta(kind: Transfer, a: &Path, b: &Path) -> bool {
+    same_meta_on(kind, a, b, || on_exfat(b))
+}
+
+/// exFAT rounds modification times to 10 ms. On other volumes even a smaller difference
+/// can mean someone edited the file (#7400).
+fn same_meta_on(kind: Transfer, a: &Path, b: &Path, exfat: impl FnOnce() -> bool) -> bool {
     let (Ok(ma), Ok(mb)) = (std::fs::metadata(exact(a)), std::fs::metadata(exact(b))) else { return false };
     if ma.len() != mb.len() {
         return false;
     }
     match (ma.modified(), mb.modified()) {
-        (Ok(x), Ok(y)) => {
-            let slack = if kind == Transfer::Move { Duration::from_millis(10) } else { Duration::from_secs(2) };
-            x.duration_since(y).or_else(|_| y.duration_since(x)).is_ok_and(|d| d <= slack)
-        }
+        (Ok(x), Ok(y)) if x == y => true,
+        (Ok(x), Ok(y)) => x.duration_since(y).or_else(|_| y.duration_since(x)).is_ok_and(|d| match kind {
+            Transfer::Copy => d <= Duration::from_secs(2),
+            Transfer::Move => d <= Duration::from_millis(10) && exfat(),
+        }),
         _ => false,
     }
 }
@@ -3119,6 +3174,31 @@ mod tests {
     }
 
     #[test]
+    fn moves_allow_for_ten_milliseconds_of_rounding_only_on_exfat() {
+        let base = base("move-rounded");
+        let (src, dst) = (base.join("source"), base.join("copy"));
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let write = |path: &Path, bytes: &[u8], ms| {
+            std::fs::write(path, bytes).unwrap();
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(time + Duration::from_millis(ms)).unwrap();
+        };
+        write(&dst, b"old!", 0);
+        write(&src, b"old!", 0);
+        assert!(same_meta_on(Transfer::Move, &src, &dst, || panic!("Equal dates need no volume check")));
+        for ms in [1, 10] {
+            write(&src, b"new!", ms);
+            assert!(!same_meta_on(Transfer::Move, &src, &dst, || false));
+            assert!(!same_meta_on(Transfer::Move, &dst, &src, || false));
+            assert!(same_meta_on(Transfer::Copy, &src, &dst, || panic!("A copy needs no volume check")));
+            write(&src, b"old!", ms);
+            assert!(same_meta_on(Transfer::Move, &src, &dst, || true));
+        }
+        write(&src, b"old!", 11);
+        assert!(!same_meta_on(Transfer::Move, &src, &dst, || panic!("An 11 ms difference always needs a comparison")));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn a_move_keeps_a_file_edited_one_second_after_it_was_copied() {
         let base = base("move-close-dates");
         for mode in [Verify::Off, Verify::Quick, Verify::Full] {
@@ -3424,6 +3504,7 @@ mod tests {
         let out = Outcome {
             undo: vec![pair.clone()],
             failed: vec![(src.join("locked.txt"), dst.join("locked.txt"))],
+            replacements: Default::default(),
             failed_dirs: Vec::new(),
             whole: vec![src.join("tree")],
             copied: vec![pair],
@@ -3815,6 +3896,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn windows_finishes_a_replace_without_asking_again() {
+        if crate::engine_guard::not_run_without_shell("windows_finishes_a_replace_without_asking_again") {
+            return;
+        }
+        let base = base("retry-replace");
+        let dst = base.join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        let (from, to) = (base.join("report.txt"), dst.join("report.txt"));
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"original").unwrap();
+        let t = Arc::new(answering(Resolve::Replace));
+        // Hold the destination just long enough to make the first rename fail.
+        let held = hold_source(&to).unwrap();
+        let sources = std::slice::from_ref(&from);
+        let out = copy(sources, &dst, &t, 1);
+        drop(held);
+        assert_eq!(out.failed, [(from.clone(), to.clone())]);
+        assert!(out.replacements.still_confirmed(&out.failed[0]));
+        assert!(finish(Transfer::Copy, sources, &dst, &t, out).unwrap());
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert_eq!(std::fs::read(&from).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replace_does_not_cover_another_file_or_a_later_edit() {
+        let base = base("retry-changed");
+        let dst = base.join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        let (a, b) = (base.join("a.txt"), base.join("b.txt"));
+        let (to, late) = (dst.join("a.txt"), dst.join("b.txt"));
+        std::fs::write(&a, b"new").unwrap();
+        std::fs::write(&b, b"other").unwrap();
+        std::fs::write(&to, b"old").unwrap();
+        let mut p = plan(&[a.clone(), b.clone()], &dst, false, &Names::new());
+        p.resolve(&[Resolve::Replace]);
+        std::fs::write(&late, b"arrived since").unwrap();
+        let held = hold_source(&to).unwrap();
+        let out = run_jobs(p, &tracker(), 1, None, Vec::new());
+        drop(held);
+        assert_eq!(out.failed.len(), 2);
+        assert!(out.replacements.still_confirmed(&(a.clone(), to.clone())));
+        assert!(!out.replacements.still_confirmed(&(b, late)));
+        std::fs::write(&to, b"saved since").unwrap();
+        assert!(!out.replacements.still_confirmed(&(a, to)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A file our engine could not copy goes to the shell's one under the free name "Keep both" picked, not under its own, taken one.
     #[test]
     fn a_failed_file_keeps_its_new_name_on_the_way_through_the_shell() {
@@ -3828,6 +3959,7 @@ mod tests {
         let out = Outcome {
             undo: Vec::new(),
             failed: vec![(src.join("a.txt"), dst.join("a (2).txt")), (src.join("b.txt"), dst.join("b.txt"))],
+            replacements: Default::default(),
             failed_dirs: Vec::new(),
             whole: Vec::new(),
             copied: Vec::new(),

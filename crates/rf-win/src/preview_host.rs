@@ -9,6 +9,7 @@
 //! host when opening or switching away from a previewed PDF (issue 471).
 
 use std::cell::RefCell;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 
@@ -280,7 +281,42 @@ pub fn lookup_handler(path: &Path) -> HandlerLookup {
     let Some(ext) = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).filter(|e| !e.is_empty()) else {
         return HandlerLookup::None;
     };
-    lookup_handler_with(&ext, &WinReg)
+    page_not_source(&ext, lookup_handler_with(&ext, &WinReg), &WinReg)
+}
+
+/// PowerToys' code editor, which takes over `.html` and shows its source.
+const POWERTOYS_EDITOR: &str = "{D8034CFA-F34B-41FE-AD45-62FCBB52A6DA}";
+/// The handler every Windows has for `.html` and `.htm`, which draws the page.
+const WINDOWS_HTML: &str = "{F8B8412B-DEA3-4130-B36C-5E8BE73106AC}";
+
+/// HTML is asked for only to see the page (setting `preview_html_page`; its source is drawn by rustyfiles itself): with PowerToys in
+/// front, the handler of Windows that it covers is used (issue 6544).
+fn page_not_source(ext: &str, found: HandlerLookup, reg: &impl HandlerReg) -> HandlerLookup {
+    let covered = matches!(ext, "html" | "htm")
+        && matches!(&found, HandlerLookup::Found(g) if Some(*g) == parse_clsid(POWERTOYS_EDITOR))
+        && is_clsid_registered(WINDOWS_HTML, reg);
+    match parse_clsid(WINDOWS_HTML).filter(|_| covered) {
+        Some(windows) => HandlerLookup::Found(windows),
+        None => found,
+    }
+}
+
+/// Whether Windows marked `path` as downloaded from the internet (its `Zone.Identifier` stream names the Internet or the Restricted
+/// zone): the files Office opens in Protected View. Reads a small stream beside the file: not on the interface's thread.
+///
+/// WHY: Word's, Excel's and PowerPoint's preview handlers refuse such a file (Word answers the file with E_NOTIMPL and its
+/// DoPreview with E_FAIL; Excel and PowerPoint load nothing either), after starting Word or Excel for it (Excel takes ~9 s). The
+/// pane then stayed empty without a word, and an e-mail attachment or a download never showed (Word 16.0.20625, Windows 11 26300).
+pub fn from_the_internet(path: &Path) -> bool {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::read(&stream).ok().and_then(|b| zone_of(&String::from_utf8_lossy(&b))).is_some_and(|zone| zone >= 3)
+}
+
+/// The zone a `Zone.Identifier` stream names (`ZoneId=3` under `[ZoneTransfer]`: 3 the Internet, 4 Restricted sites; 0–2 this
+/// computer, the intranet and trusted sites).
+pub fn zone_of(text: &str) -> Option<u32> {
+    text.lines().find_map(|l| l.trim().trim_start_matches('\u{feff}').strip_prefix("ZoneId=")?.trim().parse().ok())
 }
 
 /// CLSID of the preview handler registered for `path`'s type, if any.
@@ -587,6 +623,22 @@ fn mf_create() -> Option<MfpCreate> {
     })
 }
 
+/// Gives the player `path` as a source read from a byte stream of the file, which does take the `\\?\` form.
+fn give_stream(mp: &windows::Win32::Media::MediaFoundation::IMFPMediaPlayer, path: &Path) -> windows_core::Result<()> {
+    use windows::Win32::Media::MediaFoundation::*;
+    let (long, name) = (crate::wide::long_path(path), wide(path));
+    // SAFETY: both strings end in a zero; the objects live as long as the player needs them
+    unsafe {
+        let stream = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, PCWSTR(long.as_ptr()))?;
+        let (mut kind, mut source) = (MF_OBJECT_INVALID, None);
+        // (of the name only the ending is used, to tell the kind of file)
+        MFCreateSourceResolver()?.CreateObjectFromByteStream(&stream, PCWSTR(name.as_ptr()), MF_RESOLUTION_MEDIASOURCE.0 as u32, None, &mut kind, &mut source)?;
+        let mut item = None;
+        mp.CreateMediaItemFromObject(source.as_ref(), true, 0, Some(&mut item))?;
+        mp.SetMediaItem(item.as_ref())
+    }
+}
+
 /// Plays `path` with our own player; `rect` (screen pixels) shows its video over the pane,
 /// `None` plays without a visible window (audio). Re-pressing play on the same file resumes.
 /// Call on the shell STA thread.
@@ -609,7 +661,10 @@ pub fn media_play_from(owner: isize, path: &Path, rect: Option<RECT>, start: Opt
             emit(MediaEvent::Failed(path.to_path_buf()));
             return;
         };
+        // (past 260 characters MFPlay takes no path, with `\\?\` or without: the player is made empty and given the file after)
+        let long = path.as_os_str().encode_wide().count() >= 260;
         let w = wide(path);
+        let url = if long { PCWSTR::null() } else { PCWSTR(w.as_ptr()) };
         let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
         let events: IMFPMediaPlayerCallback = PlayerEvents { path: path.to_path_buf() }.into();
         // SAFETY: the documented MFPCreateMediaPlayer signature; `raw` receives an owned reference, `events` lives as long as the
@@ -619,7 +674,7 @@ pub fn media_play_from(owner: isize, path: &Path, rect: Option<RECT>, start: Opt
         // Shutdown, every player re-created on this host renders black and never starts (the
         // timeline stays put). Opting out keeps MFPlay rendering into our own window on every play.
         // The flag is a no-op outside Remote Desktop Services.
-        let hr = unsafe { create(PCWSTR(w.as_ptr()), windows_core::BOOL(0), MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION, events.as_raw(), hwnd, &mut raw) };
+        let hr = unsafe { create(url, windows_core::BOOL(0), MFP_OPTION_NO_REMOTE_DESKTOP_OPTIMIZATION, events.as_raw(), hwnd, &mut raw) };
         if hr.is_err() || raw.is_null() {
             log::info!("media player: can't open {} ({hr:?})", path.display());
             emit(MediaEvent::Failed(path.to_path_buf()));
@@ -627,6 +682,13 @@ pub fn media_play_from(owner: isize, path: &Path, rect: Option<RECT>, start: Opt
         }
         // SAFETY: a non-null IMFPMediaPlayer pointer whose reference we now own
         let mp = unsafe { IMFPMediaPlayer::from_raw(raw) };
+        if long && let Err(e) = give_stream(&mp, path) {
+            log::info!("media player: can't open {} ({e:?})", path.display());
+            // SAFETY: the player made above, not kept anywhere else
+            let _ = unsafe { mp.Shutdown() };
+            emit(MediaEvent::Failed(path.to_path_buf()));
+            return;
+        }
         HOST.with(|h| {
             if let Some(x) = h.borrow_mut().as_mut() {
                 x.player = Some(Player { path: path.to_path_buf(), mp, pending_play: 0, asked: None, start_at: start, _events: events });
@@ -1230,6 +1292,42 @@ unsafe fn create_handler(clsid: &GUID) -> Option<IPreviewHandler> {
 }
 
 fn load(hwnd: HWND, path: &Path, rect: RECT, colors: &Colors) -> Option<IPreviewHandler> {
+    // (a handler that does not show the copy gets the file itself, as every other kind does)
+    if let Some(copy) = pdf_in_memory(path)
+        && let Some(ph) = load_from(hwnd, path, Some(&copy), rect, colors)
+    {
+        return Some(ph);
+    }
+    load_from(hwnd, path, None, rect, colors)
+}
+
+/// The largest PDF that is shown from a copy in memory.
+const PDF_COPY_MAX: u64 = 64 << 20;
+
+/// A PDF's bytes as a stream of their own, so that the file is not open while it is shown. `None` for other kinds, larger files and
+/// files that cannot be read.
+///
+/// WHY (issue 2631): the handler keeps its stream for as long as the preview stands. The stream on the file lets other programs read
+/// and write it, but not remove or replace it (`SHCreateStreamOnFileEx` has no way to share that), and that is how Illustrator saves
+/// and Nextcloud brings a new version: both were refused while the file was only selected.
+fn pdf_in_memory(path: &Path) -> Option<windows::Win32::System::Com::IStream> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+        return None;
+    }
+    // 7: shared for reading, writing and removing, for the moment it is read
+    let file = std::fs::OpenOptions::new().read(true).share_mode(7).open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size == 0 || size > PDF_COPY_MAX {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(PDF_COPY_MAX).read_to_end(&mut bytes).ok()?;
+    unsafe { windows::Win32::UI::Shell::SHCreateMemStream(Some(&bytes)) }
+}
+
+fn load_from(hwnd: HWND, path: &Path, copy: Option<&windows::Win32::System::Com::IStream>, rect: RECT, colors: &Colors) -> Option<IPreviewHandler> {
     let clsid = handler_for(path)?;
     unsafe {
         let ph = create_handler(&clsid)?;
@@ -1240,8 +1338,14 @@ fn load(hwnd: HWND, path: &Path, rect: RECT, colors: &Colors) -> Option<IPreview
         // itself and can hold it against writes. The stream here is opened sharing read and
         // write. Another program can still save over the file while the preview shows it. A
         // handler with no stream route or one that refuses the stream keeps the path routes.
-        if let Ok(init) = ph.cast::<IInitializeWithStream>() {
-            if let Ok(stream) = SHCreateStreamOnFileEx(PCWSTR(wpath.as_ptr()), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, false, None) {
+        if let Some(copy) = copy {
+            ph.cast::<IInitializeWithStream>().ok()?.Initialize(copy, STGM_READ.0).ok()?;
+            ok = true;
+        } else if let Ok(init) = ph.cast::<IInitializeWithStream>() {
+            // (the `\\?\` form for the stream alone: past 260 characters a plain path is not found here and the pane stayed empty;
+            // the shell's item below takes only the plain one)
+            let long = crate::wide::long_path(path);
+            if let Ok(stream) = SHCreateStreamOnFileEx(PCWSTR(long.as_ptr()), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, false, None) {
                 ok = init.Initialize(&stream, STGM_READ.0).is_ok();
             }
         }
@@ -1366,6 +1470,21 @@ pub fn hide_for_owner(owner: isize) {
         unsafe { detach_window(HWND(host as *mut _)) };
     }
     crate::sta::run_preview(move |_| hide_owned_by(owner));
+}
+
+/// The process is about to end: whatever is shown or loading is hidden and its handler released, waiting at most `limit` for the
+/// preview thread. Does nothing when nothing was ever shown.
+pub fn let_go(limit: std::time::Duration) {
+    if SHOWN.load(Ordering::SeqCst) == 0 && PENDING_OWNER.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    detach_for_hide();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    crate::sta::run_preview(move |_| {
+        hide();
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(limit);
 }
 
 fn hide_owned_by(owner: isize) {
@@ -1493,8 +1612,91 @@ mod mf_tests {
         .unwrap();
     }
 
+    /// MFPlay was given the path, and past 260 characters it takes none: a video or a sound only said it could not be played.
+    #[test]
+    fn a_file_past_260_characters_plays() {
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::thread::spawn(move || {
+            crate::shell::ensure_com();
+            let (tx, rx) = std::sync::mpsc::channel();
+            set_media_events(move |e| {
+                let _ = tx.send(e);
+            });
+            let base = std::env::temp_dir().join(format!("rf-media-long-{}", std::process::id()));
+            let deep = base.join("a".repeat(120)).join("b".repeat(120));
+            std::fs::create_dir_all(&deep).unwrap();
+            // half a second of silence, 8 kHz
+            let mut wav = [b"RIFF".as_slice(), &8036u32.to_le_bytes(), b"WAVEfmt ", &[16, 0, 0, 0, 1, 0, 1, 0, 0x40, 0x1F, 0, 0, 0x80, 0x3E, 0, 0, 2, 0, 16, 0], b"data"].concat();
+            wav.extend(8000u32.to_le_bytes());
+            wav.resize(wav.len() + 8000, 0);
+            let plays = |file: &Path| {
+                std::fs::write(file, &wav).unwrap();
+                media_play(0, file, None);
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let plays = loop {
+                    let mut msg = MSG::default();
+                    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        unsafe { DispatchMessageW(&msg) };
+                    }
+                    if rx.try_recv().is_ok() || std::time::Instant::now() > until {
+                        break false;
+                    }
+                    if media_state().is_some_and(|s| s.position > 0.0) {
+                        break true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                };
+                hide();
+                plays
+            };
+            // (a machine with no sound device plays neither)
+            let (short, long) = (plays(&base.join("a.wav")), plays(&deep.join("a.wav")));
+            set_media_events(|_| {});
+            if let Some(old) = HOST.with(|h| h.borrow_mut().take()) {
+                destroy_host(old);
+            }
+            let _ = std::fs::remove_dir_all(&base);
+            if !short {
+                eprintln!("no sound can be played here, skipped");
+                return;
+            }
+            assert!(long, "it was said not to play");
+        })
+        .join()
+        .unwrap();
+    }
+
     /// Serializes tests that touch the process-global preview host state (`GEN`, `SHOWN`, `SHOWN_OWNER`).
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_zone_is_read_from_the_stream_a_download_carries() {
+        // as Edge and Chrome write it, and as Outlook writes it for an attachment
+        assert_eq!(zone_of("[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/\r\nHostUrl=https://example.com/a.docx\r\n"), Some(3));
+        assert_eq!(zone_of("[ZoneTransfer]\nZoneId=4"), Some(4));
+        assert_eq!(zone_of("\u{feff}[ZoneTransfer]\r\n  ZoneId=1  \r\n"), Some(1));
+        for odd in ["", "[ZoneTransfer]", "ZoneId=", "ZoneId=three", "HostUrl=https://x/ZoneId=3"] {
+            assert_eq!(zone_of(odd), None, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_from_the_internet_only_with_the_internet_or_restricted_zone() {
+        let dir = std::env::temp_dir().join(format!("rf-zone-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.docx");
+        std::fs::write(&file, b"PK\x03\x04").unwrap();
+        assert!(!from_the_internet(&file));
+        for (zone, expected) in [(0, false), (1, false), (2, false), (3, true), (4, true)] {
+            let mut stream = file.as_os_str().to_owned();
+            stream.push(":Zone.Identifier");
+            std::fs::write(&stream, format!("[ZoneTransfer]\r\nZoneId={zone}\r\n")).unwrap();
+            assert_eq!(from_the_internet(&file), expected, "zone {zone}");
+        }
+        assert!(!from_the_internet(&dir.join("missing.docx")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn h264_has_a_decoder_and_unknown_codecs_dont() {
@@ -1517,6 +1719,34 @@ mod mf_tests {
     }
 
     #[test]
+    fn a_process_about_to_end_leaves_nothing_shown_or_loading() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::sta::run_preview(move |_| {
+            let _ = ensure_host_window(HostKind::Handler);
+            HOST.with(|h| {
+                let mut h = h.borrow_mut();
+                let host = h.as_mut().unwrap();
+                host.owner = 0x1234;
+                host.path = Some(r"C:\pages\report.html".into());
+            });
+            let _ = tx.send(());
+        });
+        rx.recv().unwrap();
+        let epoch = begin_show(0x1234);
+        let_go(std::time::Duration::from_secs(10));
+        assert_ne!(GEN.load(Ordering::SeqCst), epoch, "a page still loading is given up");
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::sta::run_preview(move |_| {
+            let left = HOST.with(|h| h.borrow().as_ref().map(|x| (x.owner, x.path.is_some(), x.handler.is_some())));
+            // the window goes too: one left on this thread is not named in `SHOWN` again once another test has cleared it
+            owner_closed(0);
+            let _ = tx.send(left);
+        });
+        assert_eq!(rx.recv().unwrap(), Some((0, false, false)));
+    }
+
+    #[test]
     fn a_document_never_inherits_a_hidden_video_window() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let video = ensure_host_window(HostKind::Media).unwrap();
@@ -1530,6 +1760,7 @@ mod mf_tests {
 
     #[test]
     fn pdf_preview_isolates_out_of_process_and_detaches_cleanly_across_threads() {
+        use std::os::windows::fs::OpenOptionsExt;
         use std::time::Duration;
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindow, GetWindowThreadProcessId,
@@ -1601,6 +1832,11 @@ mod mf_tests {
             assert_ne!(host, 0);
             let actual_owner = unsafe { GetWindow(HWND(host as *mut _), GW_OWNER).map(|h| h.0 as isize).unwrap_or(0) };
             assert_eq!(actual_owner, owner, "host attaches to owner once loaded");
+            // Issue 2631: while the PDF is shown another program can write it anew and can put another file in its place.
+            let newer = pdf_path.with_extension("new");
+            std::fs::write(&newer, tiny_pdf).unwrap();
+            std::fs::rename(&newer, &pdf_path).expect("the shown PDF can be replaced");
+            std::fs::OpenOptions::new().write(true).truncate(true).share_mode(0).open(&pdf_path).expect("nothing holds the shown PDF");
             // Edge's surrogated PDF handler must run its child HWND out-of-process in prevhost.exe
             if clsid == edge_pdf_clsid
                 && let Some(pid) = child_pid
@@ -1767,6 +2003,39 @@ mod mf_tests {
         }
         run_sta(Box::new(|| {}));
     }
+
+    /// The stream a handler reads was asked for with a plain path: past 260 characters the pane stayed empty.
+    #[test]
+    fn a_file_past_260_characters_is_previewed() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("rf-preview-long-{}", std::process::id()));
+        let deep = base.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        let (short, long) = (base.join("a.txt"), deep.join("a.txt"));
+        std::fs::write(&short, b"hello").unwrap();
+        std::fs::write(&long, b"hello").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::sta::run_preview(move |_| {
+            let shown = [short, long].map(|path| unsafe {
+                let window = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, None, None, None, None).unwrap();
+                let rect = RECT { left: 0, top: 0, right: 300, bottom: 200 };
+                let handler = load_from(window, &path, None, rect, &Colors { background: 0xFFFFFF, text: 0x000000 });
+                let shown = handler.is_some();
+                if let Some(h) = handler {
+                    let _ = h.Unload();
+                }
+                let _ = DestroyWindow(window);
+                shown
+            });
+            let _ = tx.send(shown);
+        });
+        let shown = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        // (a PC with no text previewer shows neither)
+        assert_eq!(shown[1], shown[0], "short {}, long {}", shown[0], shown[1]);
+    }
 }
 
 #[cfg(test)]
@@ -1879,7 +2148,7 @@ mod lookup_tests {
 
     use windows::core::GUID;
 
-    use super::{HandlerLookup, HandlerReg, PREVIEW_HANDLER_IID, lookup_handler_with};
+    use super::{HandlerLookup, HandlerReg, POWERTOYS_EDITOR, PREVIEW_HANDLER_IID, WINDOWS_HTML, lookup_handler_with, page_not_source, parse_clsid};
 
     const SAMPLE_CLSID: &str = "{3A84F9C2-6164-485C-A7D9-4B27F8AC009E}";
 
@@ -1930,6 +2199,22 @@ mod lookup_tests {
         fn assoc_handler(&self, _dotted_ext: &str) -> Option<String> {
             self.assoc_handler.clone()
         }
+    }
+
+    /// Issue 6544: a page is wanted, so PowerToys' code editor gives way to the handler Windows has, for HTML only.
+    #[test]
+    fn html_goes_to_the_handler_that_draws_the_page() {
+        let editor = || HandlerLookup::Found(parse_clsid(POWERTOYS_EDITOR).unwrap());
+        let windows = HandlerLookup::Found(parse_clsid(WINDOWS_HTML).unwrap());
+        let mut reg = FakeReg::default();
+        assert_eq!(page_not_source("html", editor(), &reg), editor(), "nothing to put in its place");
+        reg.add_key(&format!("CLSID\\{WINDOWS_HTML}\\InprocServer32"));
+        assert_eq!(page_not_source("html", editor(), &reg), windows);
+        assert_eq!(page_not_source("htm", editor(), &reg), windows);
+        assert_eq!(page_not_source("json", editor(), &reg), editor());
+        let other = || HandlerLookup::Found(parse_clsid(SAMPLE_CLSID).unwrap());
+        assert_eq!(page_not_source("html", other(), &reg), other(), "a handler the user installed stays");
+        assert_eq!(page_not_source("html", HandlerLookup::None, &reg), HandlerLookup::None);
     }
 
     #[test]

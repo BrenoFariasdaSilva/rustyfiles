@@ -59,6 +59,8 @@ struct State {
     refresh_error: Option<String>,
     /// The search box over the add-ons (made by [`ensure_search`] too): the list is short today and will not stay so.
     addon_search: Option<Entity<InputState>>,
+    /// The add-on a link asked for, until the search box is set to it ([`show_card`]).
+    wanted: Option<String>,
     /// The search box over the themes (made by [`ensure_search`]: an input needs a window) and what it was last read as.
     theme_search: Option<Entity<InputState>>,
     theme_query: String,
@@ -181,27 +183,16 @@ impl ListRead {
     }
 }
 
-/// A count in a few characters for the closed row: 830, 9.6K, 32K, 1.2M.
-fn short_count(n: u64) -> String {
-    let scaled = |v: f64, unit: &str| if v < 10. { format!("{v:.1}{unit}").replace(".0", "") } else { format!("{v:.0}{unit}") };
+/// A count in a few characters for the closed row: 830, 9.6K, 32K, 1.2M; `mark` is the language's decimal mark ("9,6K").
+fn short_count(n: u64, mark: char) -> String {
+    let scaled = |v: f64, unit: &str| {
+        if v < 10. { format!("{v:.1}{unit}").replace(".0", "").replace('.', mark.encode_utf8(&mut [0; 4])) } else { format!("{v:.0}{unit}") }
+    };
     match n {
         0..=999 => n.to_string(),
         1_000..=999_499 => scaled(n as f64 / 1e3, "K"),
         _ => scaled(n as f64 / 1e6, "M"),
     }
-}
-
-/// A count in full for the opened row, its thousands apart: 32,115.
-fn full_count(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (k, c) in digits.chars().enumerate() {
-        if k > 0 && (digits.len() - k) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// How long the numbers kept on disk are shown before GitHub is asked again, and how old they must be for the page's Refresh to
@@ -235,14 +226,7 @@ fn load_stats(list: &[AddonInfo], cx: &mut App) {
         }
         let got = cx
             .background_spawn(async move {
-                let mut all = kept;
-                let mut any = false;
-                for (id, source) in wanted {
-                    if let Ok(s) = addons::fetch_stats(&source) {
-                        all.insert(id, s);
-                        any = true;
-                    }
-                }
+                let (all, any) = addons::fetch_stats(&wanted, kept);
                 if any {
                     addons::keep_stats(&all);
                 }
@@ -259,7 +243,7 @@ fn load_stats(list: &[AddonInfo], cx: &mut App) {
 
 /// An add-on's stars and downloads as two small marks (a symbol and the number): short on the closed row, in full in the opened one.
 fn stats_marks(p: &Palette, s: addons::Stats, full: bool) -> AnyElement {
-    let text = |n: u64| if full { full_count(n) } else { short_count(n) };
+    let text = |n: u64| if full { crate::preview::group(n) } else { short_count(n, rf_core::format::decimal_mark()) };
     let mark = |icon: L, n: u64| h_flex().gap_0p5().items_center().child(Icon::new(icon).size(px(11.)).text_color(p.text_tertiary)).child(text(n));
     h_flex()
         .flex_shrink_0()
@@ -387,13 +371,31 @@ fn addon_words_for(info: &AddonInfo, lang: &str) -> String {
     text
 }
 
-/// The search boxes of the add-ons and of the themes, made on first need (called by the settings page, which has the window).
-pub fn ensure_search(window: &mut Window, cx: &mut App) {
+fn ensure_addon_search(window: &mut Window, cx: &mut App) {
     if state(cx).addon_search.is_none() {
         let e = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Eklenti ara")));
         // typing redraws the page (the box is not part of a view of its own)
         cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
         state(cx).addon_search = Some(e);
+    }
+}
+
+/// The add-on a link on a web page names: its row open, and the list searched for it at the next draw (the box needs the window). An id
+/// that is not in the list finds nothing, as a word typed there would. It installs nothing.
+pub(crate) fn show_card(id: &str, cx: &mut App) {
+    let st = state(cx);
+    st.open = Some(id.to_string());
+    st.wanted = Some(id.to_string());
+    cx.refresh_windows();
+}
+
+/// The search boxes of the add-ons and of the themes, made on first need (called by the settings page, which has the window).
+pub fn ensure_search(window: &mut Window, cx: &mut App) {
+    ensure_addon_search(window, cx);
+    if let Some(id) = state(cx).wanted.take()
+        && let Some(search) = state(cx).addon_search.clone()
+    {
+        search.update(cx, |s, cx| s.set_value(id, window, cx));
     }
     if state(cx).theme_search.is_some() {
         return;
@@ -945,7 +947,8 @@ fn install(info: AddonInfo, update_only: bool, cx: &mut App) {
             }
             let st = cx.global_mut::<State>();
             st.busy.remove(&id);
-            if let Err(e) = got {
+            // (a cancelled one is no error to show)
+            if let Err(e) = got && e != addons::CANCELLED {
                 st.errors.insert(id, e);
             }
             cx.refresh_windows();
@@ -1042,7 +1045,7 @@ fn start_program(exe: std::path::PathBuf, extra: Option<&'static str>, cx: &mut 
 }
 
 /// An add-on's program with rustyfiles' theme, language and look, and `extra` arguments after them.
-pub(crate) fn start_program_with(exe: std::path::PathBuf, extra: Vec<String>, cx: &mut App) {
+pub(crate) fn start_program_with(exe: std::path::PathBuf, extra: Vec<impl Into<std::ffi::OsString>>, cx: &mut App) {
     let s = cx.global::<crate::settings::Settings>();
     let theme = match s.theme {
         crate::settings::ThemePref::System => "system",
@@ -1050,8 +1053,8 @@ pub(crate) fn start_program_with(exe: std::path::PathBuf, extra: Vec<String>, cx
         crate::settings::ThemePref::Dark => "dark",
         crate::settings::ThemePref::Black => "black",
     };
-    let mut args = vec!["--theme".to_string(), theme.to_string(), "--lang".to_string(), s.language.code().to_string()];
-    args.extend(extra);
+    let mut args: Vec<std::ffi::OsString> = vec!["--theme".into(), theme.into(), "--lang".into(), s.language.code().into()];
+    args.extend(extra.into_iter().map(Into::into));
     // where the whole look is, kept up to date while it runs (docs/addons.md)
     crate::addon_look::refresh(cx);
     let look = crate::addon_look::path();
@@ -1875,7 +1878,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     let mut meta = h_flex().gap_x_3().gap_y_1().flex_wrap().items_center().text_xs().text_color(p.text_tertiary);
     meta = meta.child(format!("v{}", info.version)).child(info.license.clone());
     if let Some(f) = info.file().filter(|f| f.size > 0) {
-        meta = meta.child(format!("{:.1} MB", f.size as f64 / 1e6));
+        meta = meta.child(rf_core::format::size(f.size));
     }
     if let Some(s) = stats {
         meta = meta.child(stats_marks(p, s, true));
@@ -1904,7 +1907,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     let footer: AnyElement = match (&busy, &have) {
         (Some((done, total, cancel)), _) => {
             let (done, total, cancel) = (*done, *total, cancel.clone());
-            let text = if total > 0 { format!("{} {}%", t!("İndiriliyor"), (done * 100 / total.max(1)).min(100)) } else { format!("{} {:.1} MB", t!("İndiriliyor"), done as f64 / 1e6) };
+            let text = if total > 0 { format!("{} {}", t!("İndiriliyor"), crate::i18n::pct((done * 100 / total.max(1)).min(100) as f32)) } else { format!("{} {}", t!("İndiriliyor"), rf_core::format::size(done)) };
             let fraction = (total > 0).then(|| done as f32 / total as f32);
             v_flex()
                 .gap_2()
@@ -2568,13 +2571,12 @@ mod tests {
     }
 
     #[test]
-    fn a_count_is_short_on_the_row_and_whole_in_the_opened_one() {
-        let short = |n| super::short_count(n);
+    fn a_count_is_short_on_the_row_with_the_language_s_decimal_mark() {
+        let short = |n| super::short_count(n, '.');
         assert_eq!([short(0), short(830), short(999)], ["0", "830", "999"]);
         assert_eq!([short(1_000), short(9_620), short(13_066), short(32_115)], ["1K", "9.6K", "13K", "32K"]);
         assert_eq!([short(999_499), short(999_500), short(1_234_567), short(25_000_000)], ["999K", "1M", "1.2M", "25M"]);
-        let full = |n| super::full_count(n);
-        assert_eq!([full(0), full(999), full(1_000), full(32_115), full(1_234_567)], ["0", "999", "1,000", "32,115", "1,234,567"]);
+        assert_eq!([super::short_count(9_620, ','), super::short_count(1_000, ','), super::short_count(1_234_567, ',')], ["9,6K", "1K", "1,2M"]);
     }
 
     #[test]

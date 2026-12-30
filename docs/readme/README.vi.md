@@ -20,7 +20,8 @@
   <a href="README.pl.md">Polski</a> ·
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Đây là bản dịch; bản <a href="../../README.md">README</a> tiếng Anh mới là bản chuẩn.</sub></p>
@@ -89,6 +90,7 @@
 > không phải của tôi, và tệp mà rustyfiles.org cho tải không phải tệp của chúng tôi. Không ai thuộc rustyfiles sẽ bảo bạn dán lệnh vào
 > PowerShell hay hộp Run để cài đặt hoặc sửa lỗi: bình luận hay tin nhắn nào làm vậy đều là mã độc. GitHub hiện mã SHA-256 của từng tệp phát hành
 > ngay bên cạnh, và ghi chú của mỗi bản phát hành đều kết thúc bằng kết quả quét VirusTotal.
+> rustyfiles không có nhóm hay kênh nào trên Telegram: nhóm nào mời dùng bản "beta" ở đó đều không phải của chúng tôi. Ngoài GitHub, bạn có thể tìm chúng tôi trên [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) và [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles trên Trendshift: kho mã nổi bật trong ngày" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -244,12 +246,12 @@ UnRAR chính thức (giải mã và kiểm tra mọi CRC, tệp nén đã nằm 
 
 Từ một SSD NVMe sang ổ khác (C: sang E:), tính đến khi mỗi công cụ báo xong, trung vị của ba lần:
 
-| | rustyfiles | File Explorer / Files (bộ máy của Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | File Explorer / Files (bộ máy của Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 tệp nhỏ (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 ảnh và clip (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| Một tệp 4.3 GB | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 tệp nhỏ sang SSD không có DRAM (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 tệp nhỏ (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 ảnh và clip (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| Một tệp 4.3 GB | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 tệp nhỏ sang SSD không có DRAM (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 Trên ổ đĩa quay (kể cả ổ trong hộp USB), rustyfiles sao chép từng tệp một, giống File Explorer.
 
@@ -466,7 +468,7 @@ trở lại nếu có sự cố, và gỡ cài đặt sẽ trả mọi thứ v�
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, nút trong trung tâm điều khiển hoặc `rustyfiles --snip`; thông báo
   của nó có thể sao chép chữ trong ảnh, đọc bằng OCR của chính Windows.
 - **HyperMouse** (mặc định tắt): con trỏ nhòe theo chuyển động, và phóng to
-  khi bạn lắc chuột.
+  khi bạn lắc chuột. Hiệu ứng nhòe chuyển động lấy cảm hứng từ ý tưởng của [zox](https://github.com/Tcpzox).
 - **Độ sáng cho mọi màn hình.** Windows chỉ có thanh trượt cho màn hình liền của laptop; trung tâm điều khiển
   của Dock có một thanh cho mỗi màn hình. Màn hình ngoài được chỉnh qua DDC/CI, thứ mà hầu như mọi
   màn hình máy bàn trong mười lăm năm qua đều hỗ trợ qua DisplayPort, HDMI và DVI. Nếu một màn hình không có
@@ -681,6 +683,7 @@ beta đầu tiên trên cùng lõi, còn bản Linux đang lớn dần trên nh�
 ## Có mặt tại
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), như một lựa chọn thay thế File Explorer
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), trong mục Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), trong mục File manager
 - [Scoop](https://scoop.sh), từ bucket riêng (xem [Cài đặt](#cài-đặt))
@@ -700,6 +703,7 @@ rustyfiles miễn phí và sẽ luôn miễn phí. Những người sau đang �
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Lời cảm ơn
 

@@ -392,6 +392,114 @@
       }
     },
     {
+      "id": "finder-sea-glass",
+      "name": "Finder Sea Glass",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Mist green and teal in light mode, deep sea greens in dark mode, with matching folder and document icons.",
+      "colors": [
+        "#E5F1EE",
+        "#FCFEFD",
+        "#006E68"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-sea-glass/finder-sea-glass.zip",
+        "sha256": "d3ca524c788424f69a1259378f557e267d1023105a74a4d6b95fa071b85b54a6"
+      }
+    },
+    {
+      "id": "finder-blue",
+      "name": "Finder Blue",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Uses cool greys, a blue selection and matching blue icons.",
+      "colors": [
+        "#E9EDF2",
+        "#FFFFFF",
+        "#0064D9"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-blue/finder-blue.zip",
+        "sha256": "3059aa5c004551dcca1fde0fe2375ac170cf967d35f22a1a768b8f71f96924f2"
+      }
+    },
+    {
+      "id": "finder-graphite",
+      "name": "Finder Graphite",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Uses soft greys and slate blue, with matching slate icons.",
+      "colors": [
+        "#ECEEF1",
+        "#FDFDFE",
+        "#3C4A5A"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-graphite/finder-graphite.zip",
+        "sha256": "c241d10bfb454deb838372e4cdf10d58c0e5f3c9173b1b461c5f9ef4ef264711"
+      }
+    },
+    {
+      "id": "finder-lavender",
+      "name": "Finder Lavender",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Uses soft violet surfaces and a lavender accent, with matching violet icons.",
+      "colors": [
+        "#EEE8F6",
+        "#FEFCFF",
+        "#6944AD"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-lavender/finder-lavender.zip",
+        "sha256": "7ab5efdc5d4f749ae18e22d78f2673ee8f841c2e184f82ea31efea0e7e1dfeb7"
+      }
+    },
+    {
+      "id": "finder-sand",
+      "name": "Finder Sand",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Uses warm paper tones and an amber accent, with matching amber icons.",
+      "colors": [
+        "#F1E9DA",
+        "#FFFDFA",
+        "#84531B"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-sand/finder-sand.zip",
+        "sha256": "a84353a2299a85b55230c3332e372437908c9848453b597df954dbc15108c305"
+      }
+    },
+    {
+      "id": "finder-rose",
+      "name": "Finder Rose",
+      "author": "tomwang-ai",
+      "by": "community",
+      "version": "1.0.0",
+      "appearance": "light",
+      "description": "Uses soft pink and berry shades, with matching rose icons.",
+      "colors": [
+        "#F4E5EC",
+        "#FFFBFD",
+        "#9C3260"
+      ],
+      "file": {
+        "url": "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes/zed/finder-rose/finder-rose.zip",
+        "sha256": "f3f000d2568f46b7a2f2723d03bc1cd7bf9d9369446ecf9ffc3649de68ebc234"
+      }
+    },
+    {
       "id": "0-protan-prism-theme--0-protan-prism",
       "name": "0 Protan Prism",
       "author": "Brian Ortega",

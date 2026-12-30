@@ -72,6 +72,14 @@ pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+/// Before the content, so that no failure leaves the content there without it. The clipboard is open and empty.
+unsafe fn put_exclude(exclude: Option<u32>) -> anyhow::Result<()> {
+    if let Some(fmt) = exclude {
+        unsafe { SetClipboardData(fmt, Some(HANDLE(alloc(&0u32.to_le_bytes())?.0)))? };
+    }
+    Ok(())
+}
+
 /// Puts files on the clipboard for copy or cut. Call on a shell STA with a real owner window.
 pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
     // CorelDRAW can paste the whole selection from the shell data object. FileNameW only names
@@ -79,6 +87,12 @@ pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Resu
     if kind == Transfer::Copy && paths.len() > 1 && crate::sta::is_clipboard_owner(owner) && copy_shell_selection(paths).is_ok() {
         return Ok(());
     }
+    write_files(owner, paths, kind, None)
+}
+
+/// The file list itself. `exclude`: the format that keeps other histories from recording it, put there in the same opening as the
+/// list, because a program that watches the clipboard may read it as soon as it is closed.
+pub(crate) fn write_files(owner: HWND, paths: &[PathBuf], kind: Transfer, exclude: Option<u32>) -> anyhow::Result<()> {
     let header = DROPFILES {
         pFiles: std::mem::size_of::<DROPFILES>() as u32,
         pt: POINT::default(),
@@ -103,6 +117,7 @@ pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Resu
     let _g = open(owner)?;
     unsafe {
         EmptyClipboard()?;
+        put_exclude(exclude)?;
         let h = alloc(&bytes)?;
         SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(h.0)))?;
         let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
@@ -417,10 +432,14 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if w.checked_mul(h)? > (1 << 28) {
         return None;
     }
-    // (a plain 40-byte header with bit fields carries its three masks after it; a V4/V5 header holds them inside)
-    let start = size + if compression == 3 && size == 40 { 12 } else { 0 } + colors_used.min(256) * 4;
     let stride = (w * bits).div_ceil(32) * 4;
-    let px = dib.get(start..start.checked_add(stride.checked_mul(h)?)?)?;
+    let len = stride.checked_mul(h)?;
+    // (a plain 40-byte header with bit fields carries its three masks after it; a V4/V5 header holds them inside. The CF_DIBV5
+    // Windows makes from a CF_BITMAP or a CF_DIB has them after its header too, and they came out as a red, a green and a blue
+    // pixel with the picture moved three to the side)
+    let masks_after = compression == 3 && (size == 40 || (dib.get(size..size + 12) == dib.get(40..52) && dib.len() >= size + 12 + len));
+    let start = size + if masks_after { 12 } else { 0 } + colors_used.min(256) * 4;
+    let px = dib.get(start..start.checked_add(len)?)?;
     let mut rgba = Vec::with_capacity(w * h * 4);
     for row in 0..h {
         let src = if top_down { row } else { h - 1 - row };
@@ -479,6 +498,11 @@ pub fn get_files(owner: HWND) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>
 /// Discord, browsers and Office paste with transparency). `rgba` is `w * h * 4` bytes, top row
 /// first; `png` is the same picture encoded.
 pub fn set_image(owner: HWND, w: u32, h: u32, rgba: &[u8], png: &[u8]) -> anyhow::Result<()> {
+    write_image(owner, w, h, rgba, png, None)
+}
+
+/// [`set_image`], with `exclude` as in [`write_files`].
+pub(crate) fn write_image(owner: HWND, w: u32, h: u32, rgba: &[u8], png: &[u8], exclude: Option<u32>) -> anyhow::Result<()> {
     use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
     use windows::Win32::System::Ole::CF_DIB;
     let size = w.checked_mul(h).and_then(|n| n.checked_mul(4));
@@ -504,6 +528,7 @@ pub fn set_image(owner: HWND, w: u32, h: u32, rgba: &[u8], png: &[u8]) -> anyhow
     let _g = open(owner)?;
     unsafe {
         EmptyClipboard()?;
+        put_exclude(exclude)?;
         SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(alloc(&dib)?.0)))?;
         let fmt = RegisterClipboardFormatW(w!("PNG"));
         SetClipboardData(fmt, Some(HANDLE(alloc(png)?.0)))?;
@@ -544,6 +569,24 @@ mod dib_tests {
         let mut d = header(2, -1, 32);
         d.extend_from_slice(&[1, 2, 3, 0, 4, 5, 6, 0]);
         assert_eq!(dib_to_rgba(&d).unwrap().2, vec![3, 2, 1, 255, 6, 5, 4, 255]);
+    }
+
+    #[test]
+    fn a_bitmap_as_windows_converts_it_is_not_shifted_by_its_masks() {
+        // What Windows 11 hands out as CF_DIBV5 for a copied CF_BITMAP: a 124-byte header with bit fields,
+        // the three masks once more, then the pixels. A program that writes CF_DIBV5 itself leaves the second masks out.
+        let masks = [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF].map(u32::to_le_bytes).concat();
+        let mut head = header(4, 1, 32);
+        head.resize(124, 0);
+        head[0..4].copy_from_slice(&124u32.to_le_bytes());
+        head[16..20].copy_from_slice(&3u32.to_le_bytes());
+        head[40..52].copy_from_slice(&masks);
+        let pixels = [10, 20, 30, 0, 11, 21, 31, 0, 12, 22, 32, 0, 13, 23, 33, 0];
+        let same = vec![30, 20, 10, 255, 31, 21, 11, 255, 32, 22, 12, 255, 33, 23, 13, 255];
+        let windows = [head.as_slice(), &masks, &pixels].concat();
+        assert_eq!(dib_to_rgba(&windows).unwrap().2, same);
+        let program = [head.as_slice(), &pixels].concat();
+        assert_eq!(dib_to_rgba(&program).unwrap().2, same);
     }
 
     #[test]
@@ -605,5 +648,64 @@ mod paste_cache_tests {
         assert_eq!(paste_cache_get(43, CACHE_HAS_FILES_KNOWN, CACHE_HAS_FILES_VAL), Some(true));
         assert_eq!(paste_cache_get(43, CACHE_CAN_PASTE_KNOWN, CACHE_CAN_PASTE_VAL), None);
         PASTE_CACHE.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod exclude_tests {
+    use super::*;
+    use windows::Win32::System::Ole::CF_DIB;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
+
+    const CHILD: &str = "RF_TEST_OWN_CLIPBOARD";
+
+    /// Every window station has a clipboard of its own. The test runs again as a child in the invisible station Windows gives to
+    /// programs without a desktop, so the clipboard of the person at the computer (station `WinSta0`) is never opened.
+    #[test]
+    fn files_and_pictures_are_marked_in_the_opening_that_writes_them() {
+        if std::env::var_os(CHILD).is_none() {
+            let name = "clipboard::exclude_tests::files_and_pictures_are_marked_in_the_opening_that_writes_them";
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            // (a filter that finds no test ends well too, so what it says counts)
+            assert!(out.status.success() && said.contains("all looked at"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        windows::core::link!("user32.dll" "system" fn CreateWindowStationW(name: *const u16, flags: u32, access: u32, attributes: *const std::ffi::c_void) -> *mut std::ffi::c_void);
+        windows::core::link!("user32.dll" "system" fn SetProcessWindowStation(station: *mut std::ffi::c_void) -> i32);
+        windows::core::link!("user32.dll" "system" fn GetUserObjectInformationW(object: *mut std::ffi::c_void, index: i32, info: *mut std::ffi::c_void, length: u32, needed: *mut u32) -> i32);
+        windows::core::link!("user32.dll" "system" fn CreateDesktopW(name: *const u16, device: *const u16, mode: *const std::ffi::c_void, flags: u32, access: u32, attributes: *const std::ffi::c_void) -> *mut std::ffi::c_void);
+        windows::core::link!("user32.dll" "system" fn SetThreadDesktop(desktop: *mut std::ffi::c_void) -> i32);
+        const ALL: u32 = 0x1000_0000;
+        // SAFETY: plain calls with valid or null arguments; the two handles live as long as this child process.
+        let h = unsafe {
+            let station = CreateWindowStationW(std::ptr::null(), 0, ALL, std::ptr::null());
+            assert!(!station.is_null() && SetProcessWindowStation(station) != 0, "no other window station: {}", windows::core::Error::from_thread());
+            let (mut name, mut needed) = ([0u16; 128], 0);
+            assert!(GetUserObjectInformationW(station, 2 /* UOI_NAME */, name.as_mut_ptr().cast(), 256, &mut needed) != 0, "the station has no name");
+            let name = String::from_utf16_lossy(&name).trim_end_matches('\0').to_owned();
+            assert!(!name.eq_ignore_ascii_case("WinSta0"), "this is the clipboard of the person at the computer");
+            let desktop = CreateDesktopW(w!("rf-test").0, std::ptr::null(), std::ptr::null(), 0, ALL, std::ptr::null());
+            assert!(!desktop.is_null() && SetThreadDesktop(desktop) != 0, "no desktop of its own: {}", windows::core::Error::from_thread());
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).expect("a message-only window")
+        };
+        // (a number from the range for private formats: no name has to be registered)
+        let mark = 0x0234;
+        let there = |f: u32| unsafe { IsClipboardFormatAvailable(f) }.is_ok();
+        let (dib, files) = (u32::from(CF_DIB.0), u32::from(CF_HDROP.0));
+
+        write_image(h, 1, 1, &[1, 2, 3, 255], b"png", Some(mark)).unwrap();
+        assert!(there(dib) && there(mark), "a picture and its mark");
+        set_image(h, 1, 1, &[1, 2, 3, 255], b"png").unwrap();
+        assert!(there(dib) && !there(mark), "a picture the user copies is not marked");
+
+        write_files(h, &[PathBuf::from("C:\\a.txt")], Transfer::Copy, Some(mark)).unwrap();
+        assert!(there(files) && there(mark), "files and their mark");
+        set_files(h, &[PathBuf::from("C:\\a.txt")], Transfer::Copy).unwrap();
+        assert!(there(files) && !there(mark), "files the user copies are not marked");
+        // (the station outlives this process when another program uses it)
+        clear(h).unwrap();
+        unsafe { DestroyWindow(h) }.unwrap();
+        println!("all looked at");
     }
 }

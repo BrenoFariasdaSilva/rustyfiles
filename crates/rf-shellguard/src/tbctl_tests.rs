@@ -1,6 +1,6 @@
 //! The controller against a pretend desktop. Each way of LOSING the taskbar, and each way of getting it back, is a named test.
 
-use crate::tbctl::{Controller, FIGHT_MOST, RESPAWN_BACKOFF_MS, RESTORE_RETRY_BASE_MS, RESTORE_RETRY_LIMIT, Status};
+use crate::tbctl::{Controller, FIGHT_AGAIN_MS, FIGHT_MOST, RESPAWN_BACKOFF_MS, RESTORE_RETRY_BASE_MS, RESTORE_RETRY_LIMIT, RESTORE_RETRY_MAX_MS, Status};
 use crate::tbfakes::*;
 use crate::tbmodel::{GuardStatus, HideRecord, PRIMARY, Refusal, SECONDARY, Target};
 
@@ -391,6 +391,38 @@ fn a_window_that_keeps_coming_back_faster_than_the_tick_is_left_visible_after_th
     assert_eq!(w.count("hide:1001"), 1 + FIGHT_MOST as usize, "the first hide and twelve re-hides, not one more");
 }
 
+/// A dock started with Explorer at the sign-in (a log of 2026-12-30): the taskbar came back again and again for half a minute, the
+/// budget was gone, and it stayed beside the dock although Explorer had long been quiet.
+#[test]
+fn a_taskbar_left_visible_is_hidden_once_more_when_explorer_is_quiet() {
+    let (mut c, mut w) = (ctl(), world());
+    exhaust_fight(&mut c, &mut w);
+    w.now += FIGHT_AGAIN_MS - 1_000;
+    c.tick(&mut w);
+    assert_eq!(visible_handles(&w.desktop), vec![0x1001], "not before the time is up");
+    w.now += 1_000;
+    c.tick(&mut w);
+    assert_eq!(visible_handles(&w.desktop), Vec::<isize>::new());
+    assert_eq!(c.status(), Status::Hidden(2), "both are ours again");
+    assert_eq!(w.state.hidden_taskbar().unwrap().windows.len(), 2, "and on disk, for the way out");
+    c.quit(&mut w);
+    assert_eq!(visible_handles(&w.desktop), vec![0x1001, 0x1002]);
+}
+
+/// An Explorer that really keeps showing it (issue 4634) gets the taskbar after the second budget, for good.
+#[test]
+fn a_second_fight_over_a_taskbar_is_the_last_one() {
+    let (mut c, mut w) = (ctl(), world());
+    exhaust_fight(&mut c, &mut w);
+    for _ in 0..600 {
+        w.now += 1_000;
+        c.tick(&mut w);
+        w.desktop.borrow_mut()[0].visible = true;
+    }
+    // the first hide and twelve re-hides, and the same once more
+    assert_eq!(w.count("hide:1001"), 2 * (1 + FIGHT_MOST as usize));
+}
+
 /// A PC slow at sign-in (Discord report of 2026-12-27): Explorer took no message for 25 s, the budget went to a window that was
 /// never shown again but simply not hidden yet, and then the hides that waited all landed. The taskbar was hidden and nobody's: its
 /// strip stayed reserved under the dock, and the way out would not have shown it.
@@ -667,6 +699,32 @@ fn the_retries_wait_longer_each_time_and_stop_after_the_limit_with_the_guard_sti
     assert!(!c.restore_pending(), "gave up");
     assert_eq!(tries, RESTORE_RETRY_LIMIT, "{:?}", w.calls);
     assert!(w.state.hidden_taskbar().is_some() && !w.guard_done && w.guard_running, "the record and the guard are what is left");
+}
+
+#[test]
+fn retries_keep_going_past_the_limit_when_no_guard_is_confirmed() {
+    let (mut c, mut w) = (ctl(), world());
+    on(&mut c, &mut w);
+    w.guard_running = false;
+    w.show_fails = vec![0x1002];
+    c.tick(&mut w);
+    assert_eq!(c.guard_status(), GuardStatus::Lost);
+    assert!(c.restore_pending());
+    c.quit(&mut w);
+    assert!(c.restore_pending());
+    for i in 0..RESTORE_RETRY_LIMIT + 3 {
+        let before = w.count("show:1002");
+        w.now += RESTORE_RETRY_MAX_MS;
+        c.tick(&mut w);
+        assert_eq!(w.count("show:1002"), before + 1, "retry {i} ran past the limit");
+        assert!(c.restore_pending(), "keeps retrying without a confirmed guard at retry {i}");
+    }
+    w.show_fails.clear();
+    w.now += RESTORE_RETRY_MAX_MS;
+    c.tick(&mut w);
+    assert!(!c.restore_pending());
+    assert_eq!(visible_handles(&w.desktop), vec![0x1001, 0x1002]);
+    assert!(w.state.hidden_taskbar().is_none() && !w.state.pending_restore());
 }
 
 #[test]

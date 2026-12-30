@@ -20,7 +20,8 @@
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
   <a href="README.vi.md">Tiếng Việt</a> ·
-  <a href="README.nl.md">Nederlands</a>
+  <a href="README.nl.md">Nederlands</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>ഇതൊരു പരിഭാഷയാണ്; ഇംഗ്ലീഷിലുള്ള <a href="../../README.md">README</a> ആണ് അടിസ്ഥാന രേഖ.</sub></p>
@@ -89,6 +90,7 @@
 > എന്റേതല്ല, കൂടാതെ rustyfiles.org നൽകിയ ഡൗൺലോഡ് ഞങ്ങളുടെ ഫയലായിരുന്നില്ല. ഇത് ഇൻസ്റ്റാൾ ചെയ്യാനോ ശരിയാക്കാനോ PowerShell-ലോ Run ബോക്സിലോ ഒരു കമാൻഡ് പേസ്റ്റ് ചെയ്യാൻ
 > rustyfiles-ൽ നിന്ന് ആരും നിങ്ങളോട് ആവശ്യപ്പെടില്ല: അങ്ങനെ ചെയ്യുന്ന ഏതൊരു കമന്റും സന്ദേശവും മാൽവെയറാണ്. GitHub ഓരോ റിലീസ് ഫയലിനും അരികിൽ അതിന്റെ SHA-256
 > കാണിക്കുന്നു, കൂടാതെ ഓരോ റിലീസ് നോട്ടിന്റെയും അവസാനം അവയുടെ VirusTotal വിശകലനങ്ങൾ നൽകിയിട്ടുണ്ട്.
+> Telegram-ൽ rustyfiles-ന് ഗ്രൂപ്പോ ചാനലോ ഇല്ല: അവിടെ "beta" വാഗ്ദാനം ചെയ്യുന്ന ഗ്രൂപ്പ് ഞങ്ങളുടേതല്ല. GitHub-ന് പുറമെ [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/), [YouTube](https://www.youtube.com/@rustyfilesapp) എന്നിവിടങ്ങളിൽ ഞങ്ങളെ കാണാം.
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles on Trendshift: repository of the day" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -222,12 +224,12 @@ rustyfiles ലോക്കൽ ഡ്രൈവുകളിലെ പേരുക�
 
 ഒരു NVMe SSD-യിൽ നിന്ന് മറ്റൊന്നിലേക്ക് (C:-യിൽ നിന്ന് E:-യിലേക്ക്), ഓരോ ടൂളും പൂർത്തിയായതായി സൂചിപ്പിക്കുന്നത് വരെ, മൂന്ന് റണ്ണുകളുടെ മീഡിയൻ:
 
-|  | rustyfiles | ഫയൽ എക്സ്പ്ലോറർ / Files (Windows എഞ്ചിൻ) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+|  | rustyfiles | ഫയൽ എക്സ്പ്ലോറർ / Files (Windows എഞ്ചിൻ) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 ചെറിയ ഫയലുകൾ (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 ഫോട്ടോകളും ക്ലിപ്പുകളും (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| 4.3 GB-യുടെ ഒരു ഫയൽ | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| DRAM ഇല്ലാത്ത SSD-യിലേക്ക് (exFAT) 10,000 ചെറിയ ഫയലുകൾ | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 ചെറിയ ഫയലുകൾ (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 ഫോട്ടോകളും ക്ലിപ്പുകളും (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| 4.3 GB-യുടെ ഒരു ഫയൽ | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| DRAM ഇല്ലാത്ത SSD-യിലേക്ക് (exFAT) 10,000 ചെറിയ ഫയലുകൾ | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 കറങ്ങുന്ന ഡിസ്കുകളിൽ (USB എൻക്ലോഷറുകളിലും), ഫയൽ എക്സ്പ്ലോറർ പോലെ തന്നെ rustyfiles ഒരു സമയം ഒരു ഫയൽ വീതമാണ് പകർത്തുന്നത്.
 
@@ -391,6 +393,7 @@ How rustyfiles runs) എക്സ്പ്ലോറർ അടിയിൽ പ്
   പ്രവർത്തിക്കുന്നു, Windows ക്രമീകരണങ്ങൾ തുറക്കുന്നു, <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, കൺട്രോൾ സെന്ററിലെ ബട്ടൺ അല്ലെങ്കിൽ
   `rustyfiles --snip` ഉപയോഗിച്ച് സ്ക്രീൻ സ്നിപ്പ് എടുക്കാം; അതിന്റെ അറിയിപ്പിൽ നിന്ന് ചിത്രത്തിലെ ടെക്സ്റ്റ് പകർത്താം, Windows-ന്റെ സ്വന്തം OCR ആണ് അത് വായിക്കുന്നത്.
 - **HyperMouse** (ഡിഫോൾട്ടായി ഓഫ്): പോയിന്ററിന്റെ ചലനം മങ്ങുന്നു, മൗസ് കുലുക്കുമ്പോൾ പോയിന്റർ വലുതാകുന്നു.
+  മോഷൻ ബ്ലർ [zox](https://github.com/Tcpzox)-ന്റെ ഒരു ആശയത്തിൽ നിന്ന് പ്രചോദനം ഉൾക്കൊണ്ടതാണ്.
 - **ഓരോ മോണിറ്ററിനും തെളിച്ചം (Brightness).** Windows-ന് ലാപ്‌ടോപ്പിന്റെ സ്വന്തം സ്ക്രീനിന് മാത്രമേ സ്ലൈഡർ ഉള്ളൂ; Dock-ന്റെ കൺട്രോൾ സെന്ററിൽ ഓരോ മോണിറ്ററിനും ഓരോ സ്ലൈഡറുണ്ട്. ബാഹ്യ മോണിറ്ററുകൾ DDC/CI വഴിയാണ് ക്രമീകരിക്കുന്നത്, കഴിഞ്ഞ പതിനഞ്ച് വർഷത്തെ മിക്കവാറും എല്ലാ ഡെസ്ക്ടോപ്പ് മോണിറ്ററുകളും DisplayPort, HDMI, DVI എന്നിവയിലൂടെ ഇത് ഉപയോഗിക്കുന്നു. ഒരു മോണിറ്ററിന് സ്ലൈഡർ ഇല്ലെങ്കിൽ, അതിന്റെ സ്വന്തം മെനുവിൽ DDC/CI പ്രവർത്തനക്ഷമമാക്കിയിട്ടുണ്ടോ എന്ന് പരിശോധിക്കുക; ചില ഡോക്കുകൾ, KVM സ്വിച്ചുകൾ, അഡാപ്റ്ററുകൾ എന്നിവ ഇത് കടത്തിവിടുന്നില്ല.
 
 </details>
@@ -572,6 +575,7 @@ rustyfiles പുതിയതാണ്, ഇതിന്റെ രചയിതാ
 ## ലിസ്റ്റ് ചെയ്തിരിക്കുന്ന ഇടങ്ങൾ
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), ഫയൽ എക്സ്പ്ലോററിന് പകരമുള്ള ഒരു ആപ്പായി
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), Productivity വിഭാഗത്തിൽ
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), ഫയൽ മാനേജർ വിഭാഗത്തിൽ
 - [Scoop](https://scoop.sh), സ്വന്തം ബക്കറ്റിൽ നിന്ന് ([ഇൻസ്റ്റാളേഷൻ](#ഇൻസ്റ്റാളേഷൻ) കാണുക)
@@ -591,6 +595,7 @@ rustyfiles സൗജന്യമാണ്, തുടർന്നും സൗജ
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## കടപ്പാട്
 

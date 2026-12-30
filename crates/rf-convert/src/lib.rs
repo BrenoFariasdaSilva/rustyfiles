@@ -20,6 +20,7 @@ pub mod audio;
 pub mod doc;
 mod doc_read;
 mod doc_write;
+mod equation;
 pub mod mp3;
 mod mp3_tables;
 pub mod pdf;
@@ -36,6 +37,7 @@ pub use doc::{
     Block, Converted, DocFormat, Document, convert_document_file, convert_document_file_with_template, document_targets, is_document_source, natural_cmp, read_document,
     write_document, write_document_with_template,
 };
+pub use equation::equation_text;
 pub use pdf::PicturePdf;
 pub use text::{TextFormat, convert_text_file, text_targets};
 pub use video::{Encoders, VideoJob, VideoOptions, VideoQuality, VideoTarget, is_video, video_targets};
@@ -367,7 +369,7 @@ pub fn target_name(source: &Path, ext: &str) -> String {
 /// extension. A name too long for a folder is shortened from the stem: a source already at the limit, converted to a longer
 /// extension, otherwise fails outright, and so does the number on a name that only just fits. Both limits count — 255 UTF-16
 /// units on Windows, 255 bytes on Linux and macOS — so the result fits wherever the converter runs.
-pub(crate) fn candidate_name(name: &str, n: u32) -> String {
+pub fn candidate_name(name: &str, n: u32) -> String {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),

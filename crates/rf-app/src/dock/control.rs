@@ -145,6 +145,63 @@ static TOLD: Mutex<Told> = Mutex::new(Told { started: None, keys: None });
 /// glass with the engine's process-wide look and decides by the animations setting whether sizes ease or jump.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keys {
+    pub backdrop_hide_maximized: bool,
+    pub weather_colors: bool,
+    pub start_icon: String,
+    pub monitor_brightness: bool,
+    pub volume_preview_sound: bool,
+    pub volume_right_click_menu: bool,
+    pub cc_windows_button: bool,
+    pub cc_hidden: Vec<String>,
+    pub language_hint: bool,
+    pub autohide: bool,
+    pub autohide_windows: bool,
+    pub autohide_search: bool,
+    pub autohide_delay: u8,
+    pub autohide_slide: bool,
+    pub start_main_only: bool,
+    pub calendar_url: String,
+    pub reveal_delay: u8,
+    pub opaque: bool,
+    pub opacity: Option<u8>,
+    pub adaptive_tone: bool,
+    pub performance: bool,
+    /// The saved width is a float. Compare its bits so the key remains Eq.
+    pub left_width: u32,
+    pub switcher_hover_selects: bool,
+    pub switcher_leave_grave: bool,
+    pub leave_win_shift_s: bool,
+    pub leave_win_v: bool,
+    pub leave_digits: bool,
+    pub switcher_glass: bool,
+    pub app_badges: bool,
+    pub attention_bounce: bool,
+    pub ignore_attention: bool,
+    pub lively: bool,
+    pub animation_speed: u8,
+    pub lock_icons: bool,
+    pub preview_near: bool,
+    pub fullscreen_ignored_apps: String,
+    pub search: crate::settings::DockSearch,
+    pub search_hypersearch: bool,
+    pub win_search: bool,
+    pub scroll_volume: bool,
+    pub scroll_volume_overall: bool,
+    pub scroll_volume_step: u8,
+    pub hyperisland_lock_keys: bool,
+    pub hyperisland_hide_music_fullscreen: bool,
+    pub preview_middle_close: bool,
+    pub middle_click_end_task: bool,
+    pub open_on_clicked_monitor: bool,
+    pub minimize_flight: bool,
+    pub shell_taskbar_fully_hidden: bool,
+    pub quick_search_recent: bool,
+    pub quick_search_bookmarks: bool,
+    pub web_search: crate::settings::WebSearch,
+    pub hypertask_key: bool,
+    pub hypersnip_snip: bool,
+    pub snip_autosave: bool,
+    pub snip_sound: bool,
     pub reserve: bool,
     pub position: crate::settings::DockPosition,
     pub city: String,
@@ -203,6 +260,9 @@ pub struct Keys {
     pub battery_block: bool,
     /// The speed beside the network symbol: the right island starts or stops reading it.
     pub network_speed: bool,
+    pub volume_bar: bool,
+    pub network_brightness: bool,
+    pub clock_clips: bool,
     pub labels: bool,
     pub pins_left: bool,
     /// The bottom dock's apps beside Start and search (issue 2004): the islands are laid out again.
@@ -221,6 +281,8 @@ pub struct Keys {
     /// A middle click on a running app's icon closes it instead of starting another instance: read from the file when the click
     /// comes.
     pub middle_click_close: bool,
+    /// A click on the icon of the app in front goes to its next window: read from the file when the click comes.
+    pub click_next_window: bool,
     /// The room between the islands opens the dock's menu on a right click: the running dock makes or removes the windows for it.
     pub gap_menu: bool,
     /// A click between two icons does not wait for a second one: the running dock reads it when the click comes.
@@ -247,6 +309,8 @@ pub struct Keys {
     pub app_theme: Option<(crate::settings::ThemePref, String, String, crate::settings::BackdropPref)>,
     /// The Start panel's "Önerilenler" section: read from the settings when the panel opens.
     pub start_recommended: bool,
+    pub search_history: bool,
+    pub search_home: bool,
     /// Restart and Shut down skip the confirmation question in the Start panel and Dock menu (issue 3196): read when an item is chosen.
     pub power_skip_confirmation: bool,
     pub start_app_overview: bool,
@@ -275,6 +339,8 @@ pub struct Keys {
     pub desktop_only: bool,
     /// The islands' corner radius: the running dock lays its islands out again.
     pub corner_radius: u8,
+    /// The corners of the panels, read when one opens, and of the search field, which the islands draw again.
+    pub panel_corners: (u8, u8),
     pub edge_gap: u8,
     /// The gap between the middle island's icons (issue 3197): the running dock lays its islands out again.
     pub icon_gap: u8,
@@ -288,6 +354,8 @@ pub struct Keys {
     pub desktop_live_wallpaper: bool,
     /// Whether the band stays reserved while the dock hides itself: the running dock reserves it or gives it back at once.
     pub keep_room: bool,
+    /// Screens whose dock stays while the others hide (`Settings::dock_autohide_shown_on`).
+    pub shown_on: Vec<String>,
     /// Pointer motion blur: its switch and three sliders. While the Dock is on, its process owns the helper (`cursor_blur::owner`), so
     /// a change made in the file manager's Settings reaches the helper only through this reload, not 5 s later at the dock's look at
     /// the file's date.
@@ -309,6 +377,62 @@ pub struct Keys {
 impl Keys {
     pub fn of(s: &Settings) -> Keys {
         Keys {
+            backdrop_hide_maximized: s.dock_backdrop_hide_maximized,
+            weather_colors: s.dock_weather_colors,
+            start_icon: s.dock_start_icon.clone(),
+            monitor_brightness: s.dock_monitor_brightness,
+            volume_preview_sound: s.dock_volume_preview_sound,
+            volume_right_click_menu: s.dock_volume_right_click_menu,
+            cc_windows_button: s.dock_cc_windows_button,
+            cc_hidden: s.dock_cc_hidden.clone(),
+            language_hint: s.dock_language_hint,
+            autohide: s.dock_autohide,
+            autohide_windows: s.dock_autohide_windows,
+            autohide_search: s.dock_autohide_search,
+            autohide_delay: s.dock_autohide_delay,
+            autohide_slide: s.dock_autohide_slide,
+            start_main_only: s.dock_start_main_only,
+            calendar_url: s.dock_calendar_url.clone(),
+            reveal_delay: s.dock_reveal_delay,
+            opaque: s.dock_opaque,
+            opacity: s.dock_opacity,
+            adaptive_tone: s.dock_adaptive_tone,
+            performance: s.dock_performance,
+            left_width: s.dock_left_width.to_bits(),
+            switcher_hover_selects: s.dock_switcher_hover_selects,
+            switcher_leave_grave: s.dock_switcher_leave_grave,
+            leave_win_shift_s: s.dock_leave_win_shift_s,
+            leave_win_v: s.dock_leave_win_v,
+            leave_digits: s.dock_leave_digits,
+            switcher_glass: s.dock_switcher_glass,
+            app_badges: s.dock_app_badges,
+            attention_bounce: s.dock_attention_bounce,
+            ignore_attention: s.dock_ignore_attention,
+            lively: s.dock_lively,
+            animation_speed: s.dock_animation_speed,
+            lock_icons: s.dock_lock_icons,
+            preview_near: s.dock_preview_near,
+            fullscreen_ignored_apps: s.dock_fullscreen_ignored_apps.clone(),
+            search: s.dock_search,
+            search_hypersearch: s.dock_search_hypersearch,
+            win_search: s.dock_win_search,
+            scroll_volume: s.dock_scroll_volume,
+            scroll_volume_overall: s.dock_scroll_volume_overall,
+            scroll_volume_step: s.dock_scroll_volume_step,
+            hyperisland_lock_keys: s.dock_hyperisland_lock_keys,
+            hyperisland_hide_music_fullscreen: s.dock_hyperisland_hide_music_fullscreen,
+            preview_middle_close: s.dock_preview_middle_close,
+            middle_click_end_task: s.dock_middle_click_end_task,
+            open_on_clicked_monitor: s.dock_open_on_clicked_monitor,
+            minimize_flight: s.dock_minimize_flight,
+            shell_taskbar_fully_hidden: s.shell_taskbar_fully_hidden,
+            quick_search_recent: s.quick_search_recent,
+            quick_search_bookmarks: s.quick_search_bookmarks,
+            web_search: s.web_search,
+            hypertask_key: s.hypertask_key,
+            hypersnip_snip: s.hypersnip_snip,
+            snip_autosave: s.snip_autosave,
+            snip_sound: s.snip_sound,
             reserve: s.dock_reserve,
             position: s.dock_position,
             city: s.dock_weather_city.trim().to_string(),
@@ -346,6 +470,9 @@ impl Keys {
             battery_level: s.dock_battery_level,
             battery_block: s.dock_battery_block,
             network_speed: s.dock_network_speed,
+            volume_bar: s.dock_volume_bar,
+            network_brightness: s.dock_network_brightness,
+            clock_clips: s.dock_clock_clips,
             labels: s.dock_labels,
             text_color: s.dock_text_color.clone(),
             active_accent: s.dock_active_accent,
@@ -359,6 +486,7 @@ impl Keys {
             app_menu: s.dock_app_menu,
             app_menu_hidden: s.dock_app_menu_hidden.clone(),
             middle_click_close: s.dock_middle_click_close,
+            click_next_window: s.dock_click_next_window,
             gap_menu: s.dock_gap_menu,
             gap_click_at_once: s.dock_gap_click_at_once,
             hide_volume_popup: s.dock_hide_volume_popup,
@@ -374,6 +502,8 @@ impl Keys {
             unified: s.dock_unified,
             app_theme: (s.emoji_panel || s.shell_clip_panel || crate::dock::host::follows_app_theme(s)).then(|| (s.theme, s.theme_folder.clone(), s.accent_color.clone(), s.backdrop)),
             start_recommended: s.dock_start_recommended,
+            search_history: s.dock_search_history,
+            search_home: s.dock_search_home,
             power_skip_confirmation: s.dock_power_skip_confirmation,
             start_app_overview: s.dock_start_app_overview,
             start_grow: s.dock_start_grow,
@@ -388,6 +518,7 @@ impl Keys {
             shell: super::parts::run_flags(s),
             desktop_only: s.desktop_only,
             corner_radius: s.dock_corner_radius,
+            panel_corners: (s.dock_panel_radius, s.dock_search_radius),
             edge_gap: s.dock_edge_gap,
             icon_gap: s.dock_icon_gap,
             preview_size: s.dock_preview_size,
@@ -396,6 +527,7 @@ impl Keys {
             preview_close_ms: s.dock_preview_close_ms,
             desktop_live_wallpaper: s.desktop_live_wallpaper,
             keep_room: s.dock_autohide_keep_room,
+            shown_on: s.dock_autohide_shown_on.clone(),
             cursor_blur: (s.cursor_blur, s.cursor_blur_opacity, s.cursor_blur_length, s.cursor_blur_speed, s.cursor_blur_hide, s.cursor_shake, s.cursor_shake_size),
             icon_shadow: s.dock_icon_shadow,
             window_title_size: s.dock_window_title_size,
@@ -487,8 +619,9 @@ pub fn sync_process(s: &Settings) {
         }
         Step::Reload => {
             let send = needs_reload(&mut TOLD.lock().unwrap_or_else(|p| p.into_inner()).keys, Keys::of(s));
-            if send {
-                let _ = rf_win::single_instance::send_to(APP, "reload");
+            if send && !rf_win::single_instance::send_to(APP, "reload") {
+                // BUSY serializes senders. A failed delivery must not suppress the next request for these settings.
+                TOLD.lock().unwrap_or_else(|p| p.into_inner()).keys = None;
             }
         }
         Step::Nothing => {}
@@ -776,7 +909,7 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, keep_room: false, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, weather_fahrenheit: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, emoji_panel: false, emoji_panel_stay_open: false, emoji_look: None, shell_clip_panel: false, clip_keep_pins: false, own_control_centre: true, volume_mixer: false, own_calendar: true, calendar_weeks: false, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, tray_compact: false, tray_two_rows: false, tray_chevron_left: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, start_logo_round: false, battery_level: false, battery_block: false, network_speed: false, labels: false, pins_left: false, apps_left: false, left_centre: None, merge_left: false, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, app_menu_hidden: Vec::new(), middle_click_close: false, gap_menu: false, gap_click_at_once: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, unified: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false, false), task_manager: (false, String::new()), shell: [false; 6], desktop_only: false, corner_radius: 24, edge_gap: 4, icon_gap: 10, preview_size: 100, preview_open_ms: 80, preview_switch_ms: 200, preview_close_ms: 300, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false, rf_win::cursor_blur::SHAKE_SIZE), icon_shadow: false, keep_thin_on_hover: false, thin_when_idle: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), active_accent: false, hide_volume_popup: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, preview_controls: false }
+        Keys { reserve, city: city.into(), ..Keys::of(&Settings::default()) }
     }
 
     #[test]
@@ -821,6 +954,7 @@ mod tests {
             |s| s.dock_app_menu = false,
             |s| s.dock_app_menu_hidden = vec!["admin".into()],
             |s| s.dock_middle_click_close = true,
+            |s| s.dock_click_next_window = true,
             |s| s.dock_gap_menu = true,
             |s| s.dock_gap_click_at_once = true,
             |s| s.dock_hide_volume_popup = true,
@@ -832,6 +966,8 @@ mod tests {
             |s| s.dock_compact_when_thin = true,
             |s| s.dock_window_titles = true,
             |s| s.dock_window_title_size = 14,
+            |s| s.dock_panel_radius = 0,
+            |s| s.dock_search_radius = 4,
             |s| s.dock_clock_hide_date = true,
             |s| s.dock_text_color = "#FFFFFF".into(),
             |s| s.dock_active_accent = true,
@@ -840,6 +976,8 @@ mod tests {
             |s| s.dock_backdrop_always = true,
             |s| s.dock_unified = true,
             |s| s.dock_start_recommended = false,
+            |s| s.dock_search_history = true,
+            |s| s.dock_search_home = true,
             |s| s.dock_power_skip_confirmation = true,
             |s| s.dock_start_app_overview = true,
             |s| s.dock_start_grow = false,
@@ -857,6 +995,9 @@ mod tests {
             |s| s.dock_status_order = vec!["volume".into(), "network".into()],
             |s| s.dock_status_hidden = vec!["security".into()],
             |s| s.dock_network_speed = true,
+            |s| s.dock_volume_bar = false,
+            |s| s.dock_network_brightness = true,
+            |s| s.dock_clock_clips = true,
             |s| s.dock_side_tall = true,
             |s| s.dock_merge_left = true,
             |s| s.dock_side_same = false,
@@ -869,6 +1010,7 @@ mod tests {
             |s| s.dock_places_main_only = true,
             |s| s.desktop_live_wallpaper = true,
             |s| s.dock_autohide_keep_room = true,
+            |s| s.dock_autohide_shown_on.push("screen".into()),
             // the pointer motion blur's helper runs in the dock's process while the Dock is on
             |s| s.cursor_blur = true,
             |s| s.cursor_blur_opacity = 80,

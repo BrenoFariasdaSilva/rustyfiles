@@ -2,6 +2,7 @@
 //! stand side by side in one tab. Let go of in the middle, the tab goes into a window of its own, as before.
 //! Over another window's edge it splits that window's view, and in the middle it becomes one of its tabs, as before.
 //! Where the view is split already, it takes the place of the pane at that edge, and that pane becomes a tab of its own.
+//! The tab of Settings can be dragged beside a folder in the same way (issue 281); nothing else puts them into a pane.
 //! While the tab is held, the half it would take is shown. In the middle it says what letting go does,
 //! and in another window a place for the tab opens among the tabs there. All of it fades in and out (Settings > Animations).
 
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use gpui::*;
 use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, motion, tokens::icon};
 
-use super::{FolderView, Location, Tab, TabDrag, TabDragPopupHost, Workspace, beside_slot, dual_pane_allowed, recent_order};
+use super::{FolderView, Location, Tab, TabDrag, TabDragPopupHost, Workspace, beside_slot, recent_order};
 use crate::t;
 use crate::theme::{self, Palette};
 
@@ -46,6 +47,11 @@ impl<T> Default for Shown<T> {
 }
 
 impl<T: Clone> Shown<T> {
+    /// Up already, in full.
+    fn standing(what: T) -> Self {
+        Self { what: Some(what), from: 1., to: 1., since: None }
+    }
+
     /// What to draw at `now` and how much of it is there (0 to 1), when `what` should be up.
     fn at(&mut self, what: Option<T>, now: Instant, animate: bool) -> Option<(T, f32)> {
         let to = if what.is_some() { 1. } else { 0. };
@@ -104,12 +110,13 @@ fn edge_over(at: Point<Pixels>, b: Bounds<Pixels>, cx: &App) -> Option<bool> {
     }
 }
 
-/// The tab that a dragged tab joins: of the others that `can_split`, the one used last. `dragged`: its index, none for a tab of another
-/// window. WHY not the tab in front: the press that starts a drag brings the dragged tab itself to the front, and Settings can stand
-/// there. WHY not simply the one used last: with Settings looked at just before, no edge took the tab, though a folder was open next to
-/// it. `order` is [`recent_order`]'s.
-fn partner_of(dragged: Option<usize>, order: &[usize], can_split: impl Fn(usize) -> bool) -> Option<usize> {
-    order.iter().copied().find(|i| Some(*i) != dragged && can_split(*i))
+/// The tab that a dragged tab joins: of the others, the one used last that is not Settings alone, and Settings only when there is no
+/// other. `dragged`: its index, none for a tab of another window. WHY not the tab in front: the press that starts a drag brings the
+/// dragged tab itself to the front, and Settings can stand there. WHY not simply the one used last: a folder dragged after a look at
+/// Settings is meant for the folder before them (whoever wants Settings there drags their tab). `order` is [`recent_order`]'s.
+fn partner_of(dragged: Option<usize>, order: &[usize], settings_alone: impl Fn(usize) -> bool) -> Option<usize> {
+    let others = || order.iter().copied().filter(|i| Some(*i) != dragged);
+    others().find(|i| !settings_alone(*i)).or_else(|| others().next())
 }
 
 /// The split shown in the other window a dragged tab is over, if it is over an edge there.
@@ -175,22 +182,30 @@ impl Workspace {
         }
     }
 
-    /// Whether tab `i` can have two panes: Settings and the Open / Save window stay single, as in `toggle_dual_pane`.
-    fn can_split(&self, i: usize, cx: &App) -> bool {
-        self.tabs.get(i).is_some_and(|t| dual_pane_allowed(self.picker.is_some(), matches!(t.left.read(cx).location(), Location::Settings)))
+    /// Whether tab `i` shows Settings and nothing beside them.
+    fn settings_alone(&self, i: usize, cx: &App) -> bool {
+        self.tabs.get(i).is_some_and(|t| t.right.is_none() && matches!(t.left.read(cx).location(), Location::Settings))
     }
 
-    /// Whether tab `i` can become a pane of another tab: one that has two panes itself cannot.
-    fn can_be_pane(&self, i: usize, cx: &App) -> bool {
-        self.can_split(i, cx) && self.tabs[i].right.is_none()
+    /// Whether a tab other than `but` shows Settings in one of its panes: a window has them once (issue 281).
+    fn settings_in_a_tab(&self, but: Option<usize>, cx: &App) -> bool {
+        self.tabs.iter().enumerate().any(|(i, t)| Some(i) != but && t.shows_settings(cx))
     }
 
-    /// Where a tab let go of at `at` goes, with the folder in `b`. `dragged`: its index, none for a tab of another window.
+    /// Where a tab let go of at `at` goes, with the folder in `b`. `dragged`: its index, none for a tab of another window. The Open / Save
+    /// window stays single, and a tab that has two panes itself cannot become one.
     fn tab_split_at(&mut self, dragged: Option<usize>, at: Point<Pixels>, b: Bounds<Pixels>, cx: &App) -> Option<TabSplit> {
         let first = edge_over(at, b, cx)?;
+        let settings = match dragged {
+            Some(ix) => self.tabs.get(ix).filter(|t| t.right.is_none()).map(|_| self.settings_alone(ix, cx))?,
+            None => cx.try_global::<TabDragPopupHost>().is_some_and(|h| h.settings),
+        };
+        // (Settings of another window where this one has its own: letting go brings those to the front, as it does over the tabs)
+        if self.picker.is_some() || settings && self.settings_in_a_tab(dragged, cx) {
+            return None;
+        }
         let order = recent_order(&self.tab_uses());
-        let partner = partner_of(dragged, &order, |i| self.can_split(i, cx))?;
-        dragged.is_none_or(|ix| self.can_be_pane(ix, cx)).then_some(TabSplit { partner, first })
+        partner_of(dragged, &order, |i| self.settings_alone(i, cx)).map(|partner| TabSplit { partner, first })
     }
 
     /// Tab `ix` was let go of over an edge: it becomes a pane of the tab it joins, with its history and selection, and has the focus.
@@ -208,7 +223,8 @@ impl Workspace {
     /// A tab of another window, showing `loc`, was let go of over an edge of this one: it becomes a pane here. As a tab does that goes to
     /// another window, it opens its folder anew. Where it cannot be a pane any more, it becomes a tab, so it is never lost.
     pub(super) fn split_with_place(&mut self, loc: Location, to: TabSplit, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_split(to.partner, cx) {
+        // (a tab may have closed since the last move of the pointer, or Settings been opened here)
+        if self.picker.is_some() || to.partner >= self.tabs.len() || matches!(loc, Location::Settings) && self.settings_in_a_tab(None, cx) {
             return self.open_tab(loc, window, cx);
         }
         let view = self.new_view(loc, window, cx);
@@ -312,6 +328,12 @@ impl Workspace {
         }
     }
 
+    /// The tab of another window that was shown among the tabs here is pulled out again: its place stands open where it was, at once and in
+    /// full, and closes as ever if the pointer has left this window. Opened anew from nothing, the strip jumped back and forth.
+    pub(super) fn tab_pulled_out(&mut self, title: SharedString) {
+        self.landing_shown = Shown::standing(title);
+    }
+
     /// In the middle, what letting go does: a tab of this window goes into a new one, another window's becomes a tab here.
     pub(super) fn render_tab_whole(&mut self, p: &Palette, window: &Window, cx: &App) -> Option<Div> {
         let middle = self.tab_split.is_none() && cx.has_active_drag();
@@ -362,6 +384,16 @@ mod tests {
     }
 
     #[test]
+    fn the_place_of_a_tab_pulled_out_again_stands_at_once_and_closes_as_ever() {
+        let now = Instant::now();
+        assert_eq!(Shown::standing(1).at(Some(1), now, true), Some((1, 1.)), "the pointer is still over the window");
+        let mut s = Shown::standing(1);
+        assert_eq!(s.at(None, now, true), Some((1, 1.)), "it has left: from full");
+        assert!(s.at(None, now + SHOW / 2, true).is_some_and(|(_, v)| v > 0. && v < 1.));
+        assert_eq!(s.at(None, now + SHOW * 2, true), None);
+    }
+
+    #[test]
     fn with_animations_off_it_is_there_and_gone_at_once() {
         let now = Instant::now();
         let mut s = Shown::default();
@@ -393,28 +425,36 @@ mod tests {
     #[test]
     fn a_dragged_tab_joins_the_tab_used_before_it() {
         // tab 2 was pressed, so it is the one used last; tab 0 was in front until then
-        assert_eq!(partner_of(Some(2), &[2, 0, 1], |_| true), Some(0));
-        assert_eq!(partner_of(Some(0), &[2, 0, 1], |_| true), Some(2));
-        assert_eq!(partner_of(Some(0), &[0], |_| true), None);
+        assert_eq!(partner_of(Some(2), &[2, 0, 1], |_| false), Some(0));
+        assert_eq!(partner_of(Some(0), &[2, 0, 1], |_| false), Some(2));
+        assert_eq!(partner_of(Some(0), &[0], |_| false), None);
     }
 
     #[test]
     fn a_dragged_tab_passes_over_settings_to_the_folder_used_before() {
         // tab 1 was pressed, Settings (tab 2) were in front until then, and the folder (tab 0) before them
-        assert_eq!(partner_of(Some(1), &[1, 2, 0], |i| i != 2), Some(0));
-        // nothing but Settings next to it
-        assert_eq!(partner_of(Some(0), &[0, 1], |i| i != 1), None);
+        assert_eq!(partner_of(Some(1), &[1, 2, 0], |i| i == 2), Some(0));
+        // nothing but Settings next to it: the two stand side by side
+        assert_eq!(partner_of(Some(0), &[0, 1], |i| i == 1), Some(1));
         // the dragged tab is never its own partner
-        assert_eq!(partner_of(Some(1), &[1, 2], |i| i == 1), None);
+        assert_eq!(partner_of(Some(1), &[1], |_| false), None);
+    }
+
+    #[test]
+    fn the_tab_of_settings_joins_the_folder_used_before_it() {
+        // Settings (tab 2) were pressed; tab 1 was in front until then
+        assert_eq!(partner_of(Some(2), &[2, 1, 0], |i| i == 2), Some(1));
+        // the window's only tab stays where it is
+        assert_eq!(partner_of(Some(0), &[0], |i| i == 0), None);
     }
 
     #[test]
     fn a_tab_of_another_window_joins_the_tab_in_front_or_past_settings_the_folder_used_before() {
         // the tab in front is the one used last, and none of the tabs here is the dragged one
-        assert_eq!(partner_of(None, &[0, 1], |_| true), Some(0));
+        assert_eq!(partner_of(None, &[0, 1], |_| false), Some(0));
         // Settings (tab 2) are in front, and of the folders tab 1 was used last
-        assert_eq!(partner_of(None, &[2, 1, 0], |i| i != 2), Some(1));
+        assert_eq!(partner_of(None, &[2, 1, 0], |i| i == 2), Some(1));
         // a window with nothing but Settings
-        assert_eq!(partner_of(None, &[0], |_| false), None);
+        assert_eq!(partner_of(None, &[0], |_| true), Some(0));
     }
 }

@@ -20,7 +20,8 @@
   <a href="README.pl.md">Polski</a> ·
   <a href="README.uk.md">Українська</a> ·
   <a href="README.id.md">Bahasa Indonesia</a> ·
-  <a href="README.vi.md">Tiếng Việt</a>
+  <a href="README.vi.md">Tiếng Việt</a> ·
+  <a href="README.uz.md">Oʻzbekcha</a>
 </p>
 
 <p align="center"><sub>Dit is een vertaling; de Engelse <a href="../../README.md">README</a> is leidend.</sub></p>
@@ -90,6 +91,7 @@
 > zijn niet van mij, en de download die rustyfiles.org aanbood was niet ons bestand. Niemand van rustyfiles zal je vragen om een opdracht in
 > PowerShell of in het venster Uitvoeren te plakken om het te installeren of te repareren: een reactie of bericht dat dat wel doet, is malware.
 > GitHub toont de SHA-256 van elk releasebestand ernaast, en de opmerkingen van elke release eindigen met de VirusTotal-scans.
+> rustyfiles heeft geen groep of kanaal op Telegram: een groep die daar een "bèta" aanbiedt, is niet van ons. Buiten GitHub vind je ons op [Discord](https://discord.gg/rustyfiles), [X](https://x.com/rustyfilesapp), [Reddit](https://www.reddit.com/r/rustyfilesapp/) en [YouTube](https://www.youtube.com/@rustyfilesapp).
 
 <p align="center">
   <a href="https://trendshift.io/repositories/346358?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-346358"><img alt="rustyfiles op Trendshift: repository van de dag" src="https://trendshift.io/api/badge/trendshift/repositories/346358/daily" width="250" height="55"></a>
@@ -245,12 +247,12 @@ officiële UnRAR (uitpakken en elke CRC controleren, archieven in de bestandscac
 
 Van de ene NVMe-SSD naar de andere (C: naar E:), elk programma tot het meldt dat het klaar is, mediaan van drie:
 
-| | rustyfiles | Verkenner / Files (engine van Windows) | robocopy /MT:16 | FastCopy 5.12 | TeraCopy |
+| | rustyfiles | Verkenner / Files (engine van Windows) | robocopy | FastCopy 5.12 | TeraCopy |
 |---|--:|--:|--:|--:|--:|
-| 10,000 kleine bestanden (40 MB) | **1.0 s** | 17.0 s | **1.0 s** | 5.1 s | 5.3 s |
-| 150 foto's en clips (3.3 GB) | **0.70 s** | 1.32 s | 0.82 s | 0.98 s | 3.02 s |
-| Eén bestand van 4.3 GB | 1.53 s | 1.92 s | 1.66 s | **1.35 s** | 3.41 s |
-| 10,000 kleine bestanden naar een SSD zonder DRAM (exFAT) | 3.9 s | 44.9 s | **2.0 s** | 32.5 s | 17.4 s |
+| 10,000 kleine bestanden (40 MB) | **1.0 s** | 17.0 s | 3.0 s | 5.1 s | 5.3 s |
+| 150 foto's en clips (3.3 GB) | **0.70 s** | 1.32 s | 1.11 s | 0.98 s | 3.02 s |
+| Eén bestand van 4.3 GB | 1.53 s | 1.92 s | 1.73 s | **1.35 s** | 3.41 s |
+| 10,000 kleine bestanden naar een SSD zonder DRAM (exFAT) | 3.9 s | 44.9 s | **3.6 s** | 32.5 s | 17.4 s |
 
 Op een draaiende harde schijf (ook in een USB-behuizing) kopieert rustyfiles één bestand tegelijk, net als Verkenner.
 
@@ -464,7 +466,7 @@ terug als er iets misgaat, en bij het verwijderen wordt alles teruggezet.
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, de knop in het bedieningscentrum of `rustyfiles --snip`; de
   melding daarvan kan de tekst uit de afbeelding kopiëren, gelezen door de eigen OCR van Windows.
 - **HyperMouse** (standaard uit): de aanwijzer krijgt bewegingsonscherpte, en hij wordt groter
-  als je met de muis schudt.
+  als je met de muis schudt. De bewegingsonscherpte is geïnspireerd op een idee van [zox](https://github.com/Tcpzox).
 - **Helderheid voor elk scherm.** Windows heeft alleen een schuifregelaar voor het eigen scherm van een laptop; het
   bedieningscentrum van de Dock heeft er een voor elk scherm. Externe schermen worden ingesteld via DDC/CI, dat bijna elke
   desktopmonitor van de laatste vijftien jaar ondersteunt via DisplayPort, HDMI en DVI. Heeft een scherm geen
@@ -683,6 +685,7 @@ bèta op dezelfde kern, en op main groeit een Linux-port. Bugmeldingen en pull r
 ## Vermeld op
 
 - [AlternativeTo](https://alternativeto.net/software/rustyfiles/about/), als alternatief voor Verkenner
+- [TechSpot Downloads](https://www.techspot.com/downloads/7958-rustyfiles.html)
 - [Awesome GPUI](https://github.com/zed-industries/awesome-gpui#productivity), in het onderdeel Productivity
 - [Awesome Rust](https://github.com/rust-unofficial/awesome-rust#file-manager), in het onderdeel File manager
 - [Scoop](https://scoop.sh), vanuit de eigen bucket (zie [Installeren](#install))
@@ -702,6 +705,7 @@ rustyfiles is gratis en blijft gratis. Deze mensen steunen het werk eraan via [G
 
 - [mul0095](https://github.com/mul0095)
 - [nqt-mnm](https://github.com/nqt-mnm)
+- Rayzurbock
 
 ## Met dank aan
 
