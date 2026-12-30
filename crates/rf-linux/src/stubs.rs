@@ -260,13 +260,14 @@ pub mod ctxmenu {
     pub fn invoke_verb(_owner: isize, _target: &ShellTarget, _verb: &str, _screen: (i32, i32)) -> anyhow::Result<()> {
         Ok(())
     }
-    pub fn show_for_items(_owner: isize, _paths: &[PathBuf], _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
+    pub type HiddenLabelFilter = dyn Fn(&str) -> bool + Send;
+    pub fn show_for_items(_owner: isize, _paths: &[PathBuf], _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem], _hidden: Option<&HiddenLabelFilter>) -> anyhow::Result<MenuOutcome> {
         Ok(MenuOutcome::Dismissed)
     }
-    pub fn show_for_one(_owner: isize, _path: &Path, _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
+    pub fn show_for_one(_owner: isize, _path: &Path, _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem], _hidden: Option<&HiddenLabelFilter>) -> anyhow::Result<MenuOutcome> {
         Ok(MenuOutcome::Dismissed)
     }
-    pub fn show_for_background(_owner: isize, _dir: &Path, _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
+    pub fn show_for_background(_owner: isize, _dir: &Path, _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem], _hidden: Option<&HiddenLabelFilter>) -> anyhow::Result<MenuOutcome> {
         Ok(MenuOutcome::Dismissed)
     }
     pub fn show_simple(_owner: isize, _pt: (i32, i32), _extras: &[ExtraItem]) -> Option<u32> {

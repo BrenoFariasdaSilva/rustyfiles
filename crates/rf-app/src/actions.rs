@@ -21,6 +21,7 @@ gpui::actions!(
         SelectFirst,
         SelectLast,
         SelectAll,
+        SelectSameType,
         ExtendNext,
         ExtendPrev,
         ExtendFirst,
@@ -129,6 +130,10 @@ gpui::actions!(
         ToggleToolbar,
         Redo,
         DuplicateTab,
+        RenameTab,
+        ToggleTabPin,
+        MoveTabToNewWindow,
+        CloseDuplicateTabs,
         CloseOtherTabs,
         CopyPathQuoted,
         OpenInIde,
@@ -167,6 +172,8 @@ gpui::actions!(
 );
 
 pub const FOLDER_CTX: &str = "FolderView";
+/// Where a key the user gives to "Select the same type" works: not in a text field.
+const SAME_TYPE_CTX: &str = "FolderView && !Input";
 /// The folder tree's key context. Tab is bound in it (to [`LeaveTree`]) because rf-ui binds Tab at the window's
 /// root to "focus the next tab stop": a binding is matched before any key listener is asked, so the tree's own key handler never
 /// saw Tab, and the keyboard stayed in the tree (issue 38: "TAB seems to be buggy, mine is not going anywhere"). A binding in a
@@ -254,7 +261,7 @@ fn bind_user(cx: &mut App) {
 pub(crate) fn user_binding(keys: &str, action: Box<dyn Action>, cx: &App) -> Result<KeyBinding, InvalidKeystrokeError> {
     // ("Input" is the context for every text box; a rule with `!` is false when it is anywhere on the focus path)
     // (Backspace and Delete alone belong to the text box as well: it passes them on when there is nothing to delete)
-    let outside_text = if types_text(keys) || deletes(keys) { KeyBindingContextPredicate::parse("!Input").ok().map(std::rc::Rc::new) } else { None };
+    let outside_text = if action.name() == SelectSameType.name() { KeyBindingContextPredicate::parse(SAME_TYPE_CTX).ok().map(std::rc::Rc::new) } else if types_text(keys) || deletes(keys) { KeyBindingContextPredicate::parse("!Input").ok().map(std::rc::Rc::new) } else { None };
     KeyBinding::load(keys, action, outside_text, false, None, cx)
 }
 
@@ -692,6 +699,21 @@ mod tests {
             assert!(runs("right", &[FOLDER_CTX]) && !runs("right", &[FOLDER_CTX, SLIDER_CTX]));
             assert!(runs("ctrl-a", &[FOLDER_CTX, SLIDER_CTX]));
         }
+    }
+
+    #[test]
+    fn a_key_given_to_select_the_same_type_works_in_the_file_list_only() {
+        use super::{SelectSameType, SAME_TYPE_CTX};
+        // (it has no key of its own: Ctrl+S is "save" everywhere else)
+        let map = Keymap::new(vec![KeyBinding::new("ctrl-s", SelectSameType, Some(SAME_TYPE_CTX))]);
+        let runs = |contexts: &[&str]| {
+            let contexts: Vec<_> = contexts.iter().map(|c| gpui::KeyContext::parse(c).unwrap()).collect();
+            !map.bindings_for_input(&[key("ctrl-s")], &contexts).0.is_empty()
+        };
+        assert!(runs(&[FOLDER_CTX]));
+        assert!(!runs(&["Workspace"]));
+        assert!(!runs(&[FOLDER_CTX, "Input"]));
+        assert_eq!(SelectSameType.name(), "rustyfiles::SelectSameType");
     }
 
     #[test]

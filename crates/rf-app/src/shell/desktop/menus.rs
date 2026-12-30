@@ -245,13 +245,18 @@ impl DesktopView {
         if should_use_classic(menu_set.always_classic, menu_set.shift_classic, shift) {
             if let Some(target) = self.item_shell_target(&ids, user_only, single) {
                 let pt = cursor();
+                let hidden = match &target {
+                    ShellTarget::One(p) => crate::ctx_menu::native_hidden_filter(menu_set, std::slice::from_ref(p), p.parent().unwrap_or(p)),
+                    ShellTarget::Items(paths) => crate::ctx_menu::native_hidden_filter(menu_set, paths, paths.first().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(""))),
+                    ShellTarget::Background(dir) | ShellTarget::Desktop(dir) => crate::ctx_menu::native_hidden_filter(menu_set, &[], dir),
+                };
                 let (tx, rx) = oneshot::channel();
                 rf_win::sta::run_menu(move |owner| {
                     let r = match &target {
-                        ShellTarget::One(p) => rf_win::ctxmenu::show_for_one(owner, p, pt, shift, &[]),
-                        ShellTarget::Items(paths) => rf_win::ctxmenu::show_for_items(owner, paths, pt, shift, &[]),
-                        ShellTarget::Background(dir) => rf_win::ctxmenu::show_for_background(owner, dir, pt, shift, &[]),
-                        ShellTarget::Desktop(dir) => rf_win::ctxmenu::show_for_desktop(owner, dir, pt, shift, &[], &[]),
+                        ShellTarget::One(p) => rf_win::ctxmenu::show_for_one(owner, p, pt, shift, &[], hidden.as_deref()),
+                        ShellTarget::Items(paths) => rf_win::ctxmenu::show_for_items(owner, paths, pt, shift, &[], hidden.as_deref()),
+                        ShellTarget::Background(dir) => rf_win::ctxmenu::show_for_background(owner, dir, pt, shift, &[], hidden.as_deref()),
+                        ShellTarget::Desktop(dir) => rf_win::ctxmenu::show_for_desktop(owner, dir, pt, shift, &[], &[], hidden.as_deref()),
                     };
                     if let Err(e) = &r {
                         log::warn!("desktop native item menu: {e:#}");
@@ -367,9 +372,10 @@ impl DesktopView {
                     ExtraItem { id: DESKTOP_MENU_OPEN_IN_RF, label: t!("rustyfiles'ta aç").into(), enabled: true },
                 ];
                 let (subs, does) = classic_subs(&ctx, &LayoutNow { size, room, sort: sort.key, descending: sort.descending, align, auto, shown });
+                let hidden = crate::ctx_menu::native_hidden_filter(menu_set, &[], &dir);
                 let (tx, rx) = oneshot::channel();
                 rf_win::sta::run_menu(move |owner| {
-                    let r = rf_win::ctxmenu::show_for_desktop(owner, &dir, pt, shift, &extra, &subs);
+                    let r = rf_win::ctxmenu::show_for_desktop(owner, &dir, pt, shift, &extra, &subs, hidden.as_deref());
                     if let Err(e) = &r {
                         log::warn!("desktop native background menu: {e:#}");
                     }

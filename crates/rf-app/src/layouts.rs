@@ -136,6 +136,7 @@ const MAX: usize = 4000;
 enum WriteJob {
     Order(std::path::PathBuf, (bool, bool), (bool, bool)),
     ForgetFolders(std::path::PathBuf),
+    ForgetOverrides(std::path::PathBuf, Vec<String>),
     Rename(std::path::PathBuf, HashMap<String, String>),
     Scopes(std::path::PathBuf, crate::layout_scopes::Edit),
     Layouts(std::path::PathBuf, HashMap<String, FolderLayout>),
@@ -149,7 +150,8 @@ enum WriteJob {
 fn write_job(job: WriteJob) -> Result<(), String> {
     let path = match &job {
         WriteJob::Order(p, ..) | WriteJob::Rename(p, _) | WriteJob::Scopes(p, _) | WriteJob::Layouts(p, _)
-        | WriteJob::Columns(p, _) | WriteJob::FolderDefaults(p, _) | WriteJob::Folds(p, _) | WriteJob::ForgetFolders(p) => p,
+        | WriteJob::Columns(p, _) | WriteJob::FolderDefaults(p, _) | WriteJob::Folds(p, _) | WriteJob::ForgetFolders(p)
+        | WriteJob::ForgetOverrides(p, _) => p,
     };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -190,6 +192,18 @@ fn write_job(job: WriteJob) -> Result<(), String> {
             let mut records: HashMap<String, serde_json::Value> =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             if !rekey(&mut records, pairs) { return Ok(()) }
+            serde_json::to_vec(&records)
+        }
+        WriteJob::ForgetOverrides(_, keys) => {
+            // Only reset the confirmed folders. Another process may have pinned one since then.
+            let Some(bytes) = bytes else { return Ok(()) };
+            let mut records: HashMap<String, serde_json::Value> =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            for key in keys {
+                if records.get(key).and_then(|v| v.get("pinned")).and_then(|v| v.as_bool()) != Some(true) {
+                    records.remove(key);
+                }
+            }
             serde_json::to_vec(&records)
         }
         WriteJob::ForgetFolders(_) => {
@@ -630,6 +644,55 @@ pub fn remove_default(path: &Path, cx: &mut App) {
     }
 }
 
+/// Layouts that stop this folder's default reaching its subfolders (issue 3590).
+/// Leave the parent itself, pinned layouts and subtrees with a nearer default alone.
+fn inherited_overrides<T>(map: &HashMap<String, T>, defaults: &HashMap<String, FolderDefault>, root: &str, pinned: impl Fn(&T) -> bool) -> Vec<String> {
+    if !defaults.contains_key(root) {
+        return Vec::new();
+    }
+    map.iter().filter_map(|(k, l)| {
+        if k == root || pinned(l) || !is_folder_key(k) {
+            return None;
+        }
+        let mut at = k.as_str();
+        loop {
+            if defaults.contains_key(at) {
+                return (at == root).then(|| k.clone());
+            }
+            at = parent_key(at)?;
+        }
+    }).collect()
+}
+
+fn clear_inherited_overrides(map: &mut HashMap<String, FolderLayout>, defaults: &HashMap<String, FolderDefault>, root: &str) -> Vec<String> {
+    let keys = inherited_overrides(map, defaults, root, |l| l.pinned);
+    for k in &keys {
+        map.remove(k);
+    }
+    keys
+}
+
+/// How many remembered layouts prevent the default from applying.
+pub fn subfolder_override_count(path: &Path, cx: &mut App) -> usize {
+    let defaults = defaults_store(cx).map.clone();
+    inherited_overrides(&store(cx).map, &defaults, &key(path), |l| l.pinned).len()
+}
+
+/// Use the existing default in already visited subfolders too, without opening them or changing their files.
+pub fn forget_subfolder_overrides(path: &Path, cx: &mut App) -> usize {
+    let defaults = defaults_store(cx).map.clone();
+    let s = store(cx);
+    let keys = clear_inherited_overrides(&mut s.map, &defaults, &key(path));
+    for k in &keys {
+        s.dirty.remove(k);
+    }
+    let n = keys.len();
+    if n > 0 && let Some(path) = file() {
+        write_later(WriteJob::ForgetOverrides(path, keys));
+    }
+    n
+}
+
 /// The default `path` itself hands down, if any.
 pub fn own_default(path: &Path, cx: &mut App) -> Option<FolderDefault> {
     defaults_store(cx).map.get(&key(path)).cloned()
@@ -789,7 +852,7 @@ mod tests {
     use serde::Deserialize;
 
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
-    use super::{FolderDefault, FolderLayout, MAX, WriteJob, apply_order, covering_columns_in, covering_in, default_grid, default_row, evict_half, folds_of, forget_folders, put_capped, put_folds, rekey, write_job, write_jobs};
+    use super::{FolderDefault, FolderLayout, MAX, WriteJob, apply_order, covering_columns_in, covering_in, default_grid, default_row, evict_half, folds_of, forget_folders, clear_inherited_overrides, inherited_overrides, put_capped, put_folds, rekey, write_job, write_jobs};
 
     #[test]
     fn order_updates_keep_other_process_fields() {
@@ -913,6 +976,81 @@ mod tests {
         left.sort();
         assert_eq!(left, ["<all folders>", "<search results>", "<tag 3>"], "the layouts that are no folder's stay");
         assert_eq!(forget_folders(&mut map), 0);
+    }
+
+    #[test]
+    fn resetting_subfolders_on_disk_keeps_new_and_newly_pinned_records() {
+        let dir = std::env::temp_dir().join(format!("rf-reset-subfolders-{}", std::process::id()));
+        let path = dir.join("layouts.json");
+        let root = r"c:\year";
+        let child = r"c:\year\a";
+        let pinned = r"c:\year\b";
+        let new = r"c:\year\c";
+        let defaults = HashMap::from([(root.to_string(), FolderDefault { layout: layout(SortKey::Name), columns: None })]);
+        let mut saved = HashMap::from([(child.to_string(), layout(SortKey::Type)), (pinned.to_string(), layout(SortKey::Size))]);
+        write_job(WriteJob::Layouts(path.clone(), saved.clone())).unwrap();
+        let keys = clear_inherited_overrides(&mut saved, &defaults, root);
+        let later = HashMap::from([
+            (pinned.to_string(), FolderLayout { pinned: true, ..layout(SortKey::Size) }),
+            (new.to_string(), layout(SortKey::Modified)),
+        ]);
+        write_job(WriteJob::Layouts(path.clone(), later.clone())).unwrap();
+        write_job(WriteJob::ForgetOverrides(path.clone(), keys)).unwrap();
+        let reopened: HashMap<String, FolderLayout> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(reopened, later);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resetting_subfolders_keeps_the_year_and_other_subtrees() {
+        let root = r"c:\example\2026";
+        let nested = r"c:\example\2026\nested";
+        let other_year = r"c:\example\2025\batch";
+        let similar = r"c:\example\20260\batch";
+        let child = r"c:\example\2026\batch";
+        let raw = r"c:\example\2026\batch\raw";
+        let pinned = r"c:\example\2026\pinned";
+        let nested_raw = r"c:\example\2026\nested\raw";
+        let def = FolderDefault { layout: FolderLayout { view: 1, desc: false, ..layout(SortKey::Type) }, columns: None };
+        let defaults = HashMap::from([(root.to_string(), def.clone()), (nested.to_string(), FolderDefault { layout: layout(SortKey::Modified), columns: None })]);
+        let mut saved: HashMap<_, _> = [root, child, raw, other_year, similar, nested, nested_raw, "<all folders>", "<search results>"]
+            .into_iter().map(|k| (k.to_string(), layout(SortKey::Name))).collect();
+        saved.insert(pinned.to_string(), FolderLayout { pinned: true, ..layout(SortKey::Size) });
+        assert_eq!(inherited_overrides(&saved, &defaults, root, |l| l.pinned).len(), 2);
+        assert_eq!(clear_inherited_overrides(&mut saved, &defaults, root).len(), 2);
+        assert_eq!(saved[root].view, 0, "the year stays a list");
+        for k in [other_year, similar, nested, nested_raw, pinned, "<all folders>", "<search results>"] {
+            assert!(saved.contains_key(k), "{k} is outside this reset");
+        }
+        for k in [child, raw, r"c:\example\2026\other batch\raw"] {
+            assert!(!saved.contains_key(k));
+            let inherited = covering_in(&defaults, k).unwrap().1.layout;
+            assert_eq!((inherited.view, inherited.sort, inherited.desc), (1, SortKey::Type, false));
+        }
+        assert_eq!(clear_inherited_overrides(&mut saved, &defaults, root).len(), 0);
+        // A later manual override is still local to one folder.
+        saved.insert(child.to_string(), layout(SortKey::Modified));
+        assert_eq!(saved[child].sort, SortKey::Modified);
+        assert_eq!(covering_in(&defaults, raw).unwrap().1.layout.sort, SortKey::Type);
+        let saved: HashMap<String, FolderLayout> = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(saved[root].view, 0);
+        assert!(!saved.contains_key(raw));
+    }
+
+    #[test]
+    fn resetting_without_a_default_does_nothing_and_linux_uses_whole_folders() {
+        let root = "/photos/2026";
+        let mut saved = HashMap::from([
+            (root.to_string(), layout(SortKey::Name)),
+            ("/photos/2026/raw".to_string(), layout(SortKey::Name)),
+            ("/photos/20260/raw".to_string(), layout(SortKey::Name)),
+        ]);
+        assert_eq!(clear_inherited_overrides(&mut saved, &HashMap::new(), root).len(), 0);
+        let defaults = HashMap::from([(root.to_string(), FolderDefault { layout: layout(SortKey::Type), columns: None })]);
+        assert_eq!(clear_inherited_overrides(&mut saved, &defaults, root).len(), 1);
+        assert_eq!(saved.len(), 2);
+        assert!(saved.contains_key(root));
+        assert!(saved.contains_key("/photos/20260/raw"));
     }
 
     #[test]

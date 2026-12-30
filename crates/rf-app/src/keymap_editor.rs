@@ -351,6 +351,11 @@ pub fn menu_keys(built_in: &'static str, cx: &App) -> SharedString {
         .unwrap_or_else(|| built_in.into())
 }
 
+/// A menu row's keys for a command that has none of its own: the ones the user gave it, else nothing.
+pub fn given_keys(action: &str, cx: &App) -> SharedString {
+    custom_keys(action, cx).filter(|keys| !is_cleared(keys)).map(|keys| pretty(&keys)).unwrap_or_default().into()
+}
+
 /// A button's tooltip with the keys its command has now (issue 6326: a changed shortcut went on showing the built-in one): "Yenile  (F5)"
 /// says the user's own keys, and only "Yenile" once the shortcut was taken away. `built_in` are the built-in keys as the command's
 /// row in Settings has them; they are not read from `tip`, because some languages translate them ("Strg+T").

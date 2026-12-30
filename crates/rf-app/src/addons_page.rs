@@ -947,7 +947,8 @@ fn install(info: AddonInfo, update_only: bool, cx: &mut App) {
             }
             let st = cx.global_mut::<State>();
             st.busy.remove(&id);
-            if let Err(e) = got {
+            // (a cancelled one is no error to show)
+            if let Err(e) = got && e != addons::CANCELLED {
                 st.errors.insert(id, e);
             }
             cx.refresh_windows();

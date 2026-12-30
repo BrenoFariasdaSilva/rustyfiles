@@ -2053,6 +2053,7 @@ impl FolderView {
         // the rows switched off in Settings › Context menu stay off here too (issue 620)
         let mp = cx.global::<crate::settings::Settings>().menu.clone();
         extra.retain(|i| classic_extra_shown(i.id, background, &mp));
+        let hidden = crate::ctx_menu::native_hidden_filter(&mp, &items, &dir);
         // (no terminal rows where no terminal can start, as in the right-click menu)
         if !crate::ctx_menu::can_open_terminal(&target_dir) {
             extra.retain(|i| i.id != MENU_TERMINAL && i.id != MENU_TERMINAL_ADMIN);
@@ -2081,9 +2082,9 @@ impl FolderView {
             #[cfg(not(windows))]
             let pos = (0, 0);
             let r = if background {
-                rf_win::ctxmenu::show_for_background(owner, &dir, pos, extended, &extra)
+                rf_win::ctxmenu::show_for_background(owner, &dir, pos, extended, &extra, hidden.as_deref())
             } else {
-                rf_win::ctxmenu::show_for_items(owner, &items, pos, extended, &extra)
+                rf_win::ctxmenu::show_for_items(owner, &items, pos, extended, &extra, hidden.as_deref())
             };
             let r = r.unwrap_or_else(|e| {
                 log::warn!("context menu: {e:#}");

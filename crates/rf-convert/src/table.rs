@@ -394,10 +394,13 @@ fn iso_duration(s: &str) -> Option<String> {
 /// An Excel date or time as a cell: a date (with its time when it has one), a time of day alone or a duration as text.
 fn excel_date(dt: &calamine::ExcelDateTime) -> Cell {
     let v = dt.as_f64();
-    if dt.is_duration() || (0.0..1.0).contains(&v) {
+    // (below zero there are no dates, and calamine gives its first one for all of it)
+    if dt.is_duration() || v < 1.0 {
         // (a time of day or a length of time: `hh:mm:ss`, hours past 24 counted)
         let secs = (v * 86400.0).round() as i64;
-        return Cell::Text(format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60));
+        // (one minus in front, not one in each part: `-01:30:00`, not `-1:-30:00`)
+        let (sign, secs) = (if secs < 0 { "-" } else { "" }, secs.unsigned_abs());
+        return Cell::Text(format!("{sign}{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60));
     }
     let (year, month, day, hour, minute, second, _) = dt.to_ymd_hms_milli();
     let time = v.fract() != 0.0 && (hour, minute, second) != (0, 0, 0);
@@ -811,6 +814,27 @@ mod tests {
         let book = read_table(&path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(book.unwrap()[0].rows, [[Cell::Text("13:30:00".into())]]);
+    }
+
+    #[test]
+    fn a_time_below_zero_in_an_excel_file_keeps_one_minus() {
+        use rust_xlsxwriter::{Format, Workbook as Book};
+        let dir = tmp("minus");
+        let times = [(-0.0625, "-01:30:00"), (-1.25, "-30:00:00"), (-1.0 / 86400.0, "-00:00:01"), (-1e-9, "00:00:00"), (0.0625, "01:30:00")];
+        for shown_as in ["[h]:mm:ss", "h:mm"] {
+            let mut book = Book::new();
+            let format = Format::new().set_num_format(shown_as);
+            let sheet = book.add_worksheet();
+            for (row, (days, _)) in times.iter().enumerate() {
+                sheet.write_number_with_format(row as u32, 0, *days, &format).unwrap();
+            }
+            let path = dir.join("times.xlsx");
+            book.save(&path).unwrap();
+            let read = read_table(&path).unwrap();
+            let read: Vec<String> = read[0].rows.iter().map(|r| r[0].text()).collect();
+            assert_eq!(read, times.map(|(_, text)| text), "{shown_as}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn tmp(name: &str) -> PathBuf {

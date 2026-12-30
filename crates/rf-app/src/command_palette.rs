@@ -54,6 +54,10 @@ fn commands() -> Vec<Cmd> {
         cmd!("Son kullanım sırasına göre sonraki sekme", "", L::ChevronRight, NextRecentTab),
         cmd!("Son kullanım sırasına göre önceki sekme", "", L::ChevronLeft, PrevRecentTab),
         cmd!("Sekmeyi çoğalt", "Ctrl+Shift+K", L::Copy, DuplicateTab),
+        cmd!("Sekmeyi yeniden adlandır", "", L::Pencil, RenameTab),
+        cmd!("Sekmeyi sabitle veya sabitlemeyi kaldır", "", L::Pin, ToggleTabPin),
+        cmd!("Sekmeyi yeni pencereye taşı", "", L::AppWindow, MoveTabToNewWindow),
+        cmd!("Yinelenen sekmeleri kapat", "", L::X, CloseDuplicateTabs),
         cmd!("Diğer sekmeleri kapat", "", L::X, CloseOtherTabs),
         cmd!("Tüm sekmeleri kapat", "", L::X, CloseAllTabs),
         // (no key of their own: in the list so that Settings › Keyboard shortcuts can give them one, issue 3950)
@@ -133,6 +137,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Yeni pencerede aç", "Ctrl+Alt+Enter", L::AppWindow, OpenInNewWindow),
         cmd!("Yeni sekmede aç", "Shift+Enter", L::SquarePlus, OpenSelectedInNewTab),
         cmd!("Tümünü seç", "Ctrl+A", L::SquareCheck, SelectAll),
+        cmd!("Aynı türdekileri seç", "", L::Files, SelectSameType),
         cmd!("Seçimi tersine çevir", "", L::ArrowLeftRight, InvertSelection),
         cmd!("Tüm grupları daralt / genişlet", "Ctrl+Shift+G", L::ChevronsDownUp, ToggleAllGroups),
         cmd!("Öğeyi seç/bırak", "Ctrl+Space", L::SquareCheck, ToggleSelection),
@@ -611,6 +616,19 @@ mod tests {
 
     fn folders(rows: &[Row]) -> Vec<String> {
         rows.iter().filter_map(|r| if let Row::Folder(p) = r { Some(p.to_string_lossy().into_owned()) } else { None }).collect()
+    }
+
+    #[test]
+    fn tab_menu_commands_can_be_given_shortcuts_but_start_without_keys() {
+        let palette = commands();
+        let shortcuts = super::shortcut_entries();
+        for name in ["RenameTab", "ToggleTabPin", "MoveTabToNewWindow", "CloseDuplicateTabs"] {
+            let count = palette.iter().filter(|c| (c.action)().name().rsplit("::").next() == Some(name)).count();
+            assert_eq!(count, 1, "{name} in the palette");
+            let keys: Vec<_> = shortcuts.iter().filter(|row| row.2 == name).map(|row| row.1).collect();
+            assert_eq!(keys, [""], "{name} in Keyboard shortcuts");
+            assert!(!super::english_name(name).is_empty(), "{name} has an English search term");
+        }
     }
 
     #[test]

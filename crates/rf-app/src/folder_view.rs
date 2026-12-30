@@ -6726,6 +6726,37 @@ impl FolderView {
         crate::layouts::set_default(&p, crate::layouts::FolderDefault { layout: self.layout_now(), columns }, cx);
     }
 
+    /// Make the existing default reach previously visited subfolders, after asking what to forget.
+    pub fn reset_subfolder_layouts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::prompt::{Button, Kind};
+        let Some(p) = own_layout_key(self.location()) else { return };
+        let n = crate::layouts::subfolder_override_count(&p, cx);
+        if n == 0 {
+            crate::prompt::notice(t!("Varsayılanı alt klasörlerde kullan"), t!("Bu varsayılanı engelleyen kayıtlı bir alt klasör düzeni yok.").to_string(), window, cx);
+            return;
+        }
+        let message = crate::organizer::plural(
+            n,
+            t!("1 alt klasörün kayıtlı görünümü, boyutları, sıralaması ve gruplaması sıfırlanır. Yeniden açıldığında varsayılanı kullanır. Bu işlem geri alınamaz. Bu klasör, sabitlenmiş düzenler, diğer klasör varsayılanları ve sütunlar değişmez."),
+            t!("{n} alt klasörün kayıtlı görünümü, boyutları, sıralaması ve gruplaması sıfırlanır. Yeniden açıldıklarında varsayılanı kullanırlar. Bu işlem geri alınamaz. Bu klasör, sabitlenmiş düzenler, diğer klasör varsayılanları ve sütunlar değişmez."),
+        );
+        crate::prompt::show(
+            t!("Varsayılanı alt klasörlerde kullan"),
+            Some(message),
+            None,
+            vec![
+                Button::new(t!("Uygula"), Kind::Danger, move |_, window, cx| {
+                    crate::layouts::forget_subfolder_overrides(&p, cx);
+                    window.refresh();
+                    Ok(())
+                }),
+                Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
     /// "Remove folder default" (issue 3590): drops this folder's default, and with it every
     /// subfolder's inheritance from it. A subfolder's own remembered layout and any default a
     /// deeper folder handed down are left as they are.
@@ -14871,6 +14902,9 @@ impl FolderView {
                                 rf_win::ctxmenu::ExtraItem { id: 1, label: t!("Son kullanılanlardan kaldır").to_string(), enabled: true },
                             ];
                             let remove_path = path.clone();
+                            let hidden = crate::ctx_menu::native_hidden_filter(
+                                &cx.global::<crate::settings::Settings>().menu, std::slice::from_ref(&path), path.parent().unwrap_or(&path),
+                            );
                             let (tx, rx) = futures::channel::oneshot::channel::<rf_win::ctxmenu::MenuOutcome>();
                             rf_win::sta::run(move |owner| {
                                 #[cfg(windows)]
@@ -14883,7 +14917,7 @@ impl FolderView {
                                 };
                                 #[cfg(not(windows))]
                                 let pos = (0, 0);
-                                let outcome = rf_win::ctxmenu::show_for_one(owner, &path, pos, shift, &extra).unwrap_or_else(|e| {
+                                let outcome = rf_win::ctxmenu::show_for_one(owner, &path, pos, shift, &extra, hidden.as_deref()).unwrap_or_else(|e| {
                                     log::warn!("recent item menu: {e:#}");
                                     rf_win::ctxmenu::MenuOutcome::Dismissed
                                 });
@@ -17540,6 +17574,7 @@ impl Render for FolderView {
                 this.focus_walk = false;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &SelectSameType, _, cx| this.select_same_type(cx)))
             .on_action(cx.listener(|this, _: &ToggleAllGroups, _, cx| this.toggle_all_groups(cx)))
             .on_action(cx.listener(|this, _: &InvertSelection, _, cx| {
                 if matches!(this.location(), Location::RecycleBin) {
@@ -19477,6 +19512,8 @@ mod same_type_tests {
     fn the_same_type_is_the_extension_in_any_case_and_folders_are_one_kind() {
         assert_eq!(same_type_key("a.JPG", false), same_type_key("b.jpg", false));
         assert_ne!(same_type_key("a.jpg", false), same_type_key("a.jpeg", false));
+        assert_eq!(same_type_key("IMG_001.CR3", false), same_type_key("IMG_002.cr3", false));
+        assert_ne!(same_type_key("IMG_001.CR3", false), same_type_key("IMG_001.xmp", false));
         assert_eq!(same_type_key("Makefile", false), Some(String::new()));
         assert_eq!(same_type_key("photos.2024", true), None, "a folder's dot is no extension");
         assert_eq!(same_type_key("archive.tar.gz", false), Some("gz".into()));

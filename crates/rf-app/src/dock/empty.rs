@@ -183,6 +183,13 @@ pub fn in_gap(glass: Box4, icons: &[IconBox], point: (f32, f32)) -> bool {
     })
 }
 
+/// Where the icons' rooms begin above the glass `glass`. The window takes the pointer a little beyond the glass's outline
+/// (`rf_win::dock::hit::EDGE_SLACK`, after rounding outward: under 2 px), and a click in that line landed on the Dock and was nobody's:
+/// at the very top edge nothing opened (issue 5796). In the Dock's own units, for its smallest size too; the window's region ends it.
+pub fn rooms_top(glass: Box4) -> f32 {
+    glass[1] - 3.0
+}
+
 /// The item whose square or room is under the pointer; used to keep a press and release on the same item.
 pub fn item_at(icons: &[IconBox], point: (f32, f32), top: f32, edge: f32) -> Option<usize> {
     icons.iter().find(|b| empty_spot::contains(b.icon, point)).map(|b| b.ix).or_else(|| cell_owner(icons, point, top, edge))
@@ -398,6 +405,19 @@ mod tests {
         let close = [icon(0, 10.0), icon(1, 40.0)];
         let owner = |x| cell_owner(&close, (x, 40.0), 20.0, 100.0);
         assert_eq!((owner(46.9), owner(47.0)), (Some(0), Some(1)));
+    }
+
+    /// Issue 5796: the line of pixels the Dock's window takes above its glass opens the icon under it.
+    #[test]
+    fn a_click_on_the_docks_top_edge_is_the_icons_below_it() {
+        let glass = [44.0, 12.4, 600.0, 48.0];
+        let icons = [IconBox { ix: 4, icon: [100.0, 20.0, 32.0, 32.0], mark: [100.0, 52.0, 32.0, 4.0] }];
+        let region = rf_win::dock::hit::parts(glass, 20.0, &[], 700, 100);
+        let top = (0..100).find(|&y| rf_win::dock::hit::takes_pointer(&region, 116, y)).unwrap();
+        assert!((top as f32) < glass[1], "the window takes the pointer above the glass");
+        let point = (116.0, top as f32);
+        assert_eq!(cell_owner(&icons, point, rooms_top(glass), 100.0), Some(4));
+        assert_eq!(item_at(&icons, point, rooms_top(glass), 100.0), Some(4));
     }
 
     #[test]

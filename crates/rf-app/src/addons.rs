@@ -726,11 +726,18 @@ pub fn newer(a: &str, b: &str) -> bool {
 /// again for the rest when it runs out ([`download`]).
 const BODY_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a server may take to begin its answer. There was no such limit, and an update stood at 0 % for good (Discord, 2026-12-30).
+const ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often a running download looks at its cancel switch.
+const CANCEL_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// The agent for a request to `url`. One that begins with https stays with it: a redirect to plain http is refused.
 fn agent_with(body_limit: std::time::Duration, url: &str) -> ureq::Agent {
     let mut config = ureq::Agent::config_builder()
         .https_only(url.starts_with("https://"))
         .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_recv_response(Some(ANSWER_LIMIT))
         .timeout_recv_body(Some(body_limit))
         .http_status_as_error(false)
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build());
@@ -1024,42 +1031,86 @@ fn starts_at(range: &str, from: u64) -> bool {
     range.trim().strip_prefix("bytes ").and_then(|r| r.trim_start().split('-').next()?.parse::<u64>().ok()) == Some(from)
 }
 
+/// What the thread of a request tells the download ([`fetch`]).
+enum Part {
+    /// The answer's status, and where the body begins (`Content-Range`).
+    Head(u16, Option<String>),
+    Bytes(Vec<u8>),
+    End,
+    Broke(String),
+}
+
 /// One request for `url` from the byte the sink stands at. A transfer that breaks off is not an error here: the caller asks again
 /// from where it stopped.
+///
+/// The request runs on a thread of its own, because a wait for the network cannot be broken off: the cancel switch was looked at
+/// between two pieces only, so while a server sent nothing the Cancel button did nothing (Discord, 2026-12-30). A cancelled request's
+/// thread ends by itself, at its next piece or at the request's time limit.
 fn fetch(url: &str, sink: &mut Sink, body_limit: std::time::Duration, cancelled: &dyn Fn() -> bool) -> Result<Got, String> {
+    use std::sync::mpsc::RecvTimeoutError;
     let from = sink.done;
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    let address = url.to_string();
+    std::thread::Builder::new().name("rf-addon-download".into()).spawn(move || request(&address, from, body_limit, &tx)).map_err(|e| e.to_string())?;
+    loop {
+        if cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let part = match rx.recv_timeout(CANCEL_LOOK) {
+            Ok(part) => part,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Ok(Got::Cut("the request ended without an answer".into())),
+        };
+        match part {
+            Part::Head(200, _) if from == 0 => {}
+            Part::Head(206, range) if range.as_deref().is_some_and(|v| starts_at(v, from)) => {}
+            // (another part than the one asked for, or missing Content-Range: all of it again)
+            Part::Head(206, _) => {
+                sink.restart()?;
+                return Ok(Got::Cut("the server sent another part of the file".into()));
+            }
+            Part::Head(200, _) => sink.restart()?,
+            Part::Head(status, _) => return Err(format!("HTTP {status}")),
+            Part::Bytes(bytes) => sink.take(&bytes)?,
+            Part::End => return Ok(Got::All),
+            Part::Broke(why) => return Ok(Got::Cut(why)),
+        }
+    }
+}
+
+/// The request of [`fetch`], told piece by piece to `tx`. Ends when nobody listens any more.
+fn request(url: &str, from: u64, body_limit: std::time::Duration, tx: &std::sync::mpsc::SyncSender<Part>) {
     let mut req = agent_with(body_limit, url).get(url);
     if from > 0 {
         req = req.header("Range", format!("bytes={from}-"));
     }
     let resp = match req.call() {
         Ok(r) => r,
-        Err(e) => return Ok(Got::Cut(e.to_string())),
-    };
-    match (resp.status().as_u16(), from) {
-        (200, 0) => {}
-        (206, _) if resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).is_some_and(|v| starts_at(v, from)) => {}
-        // (another part than the one asked for, or missing Content-Range: all of it again)
-        (206, _) => {
-            sink.restart()?;
-            return Ok(Got::Cut("the server sent another part of the file".into()));
+        Err(e) => {
+            let _ = tx.send(Part::Broke(e.to_string()));
+            return;
         }
-        (200, _) => sink.restart()?,
-        (status, _) => return Err(format!("HTTP {status}")),
+    };
+    let range = resp.headers().get("Content-Range").and_then(|v| v.to_str().ok()).map(str::to_string);
+    if tx.send(Part::Head(resp.status().as_u16(), range)).is_err() {
+        return;
     }
     let mut reader = resp.into_body().into_reader();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        if cancelled() {
-            return Err("cancelled".into());
-        }
-        match reader.read(&mut buf) {
-            Ok(0) => return Ok(Got::All),
-            Ok(n) => sink.take(&buf[..n])?,
-            Err(e) => return Ok(Got::Cut(e.to_string())),
+        let (part, last) = match reader.read(&mut buf) {
+            Ok(0) => (Part::End, true),
+            Ok(n) => (Part::Bytes(buf[..n].to_vec()), false),
+            Err(e) => (Part::Broke(e.to_string()), true),
+        };
+        if tx.send(part).is_err() || last {
+            return;
         }
     }
 }
+
+/// The error of an install the user cancelled.
+pub(crate) const CANCELLED: &str = "cancelled";
 
 /// How many requests in a row may bring nothing new before a download is given up.
 const DRY_TRIES: u32 = 3;
@@ -1085,7 +1136,7 @@ fn download_within(body_limit: std::time::Duration, url: &str, to: &Path, total:
         let mut buf = vec![0u8; 256 * 1024];
         loop {
             if cancelled() {
-                return Err("cancelled".into());
+                return Err(CANCELLED.into());
             }
             let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
             if n == 0 {
@@ -1867,6 +1918,29 @@ mod tests {
         let sha = download_within(std::time::Duration::from_millis(700), &url, &to, body.len() as u64, &|_| {}, &|| false).unwrap();
         assert_eq!(sha, sha_of(&body));
         assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let _ = std::fs::remove_file(&to);
+    }
+
+    /// Discord, 2026-12-30: an update stood at 0 % and its Cancel button did nothing. The server takes the request and never answers.
+    #[test]
+    fn a_download_that_gets_no_answer_can_be_cancelled() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/addon.zip", listener.local_addr().unwrap());
+        // (the connection is kept, unanswered, until the test is over)
+        let (over, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let stream = listener.accept();
+            let _ = wait.recv();
+            drop(stream);
+        });
+        let to = scratch_file("no-answer.zip");
+        let begun = std::time::Instant::now();
+        let cancelled = || begun.elapsed() > std::time::Duration::from_millis(300);
+        let res = download(&url, &to, 50_000, &|_| {}, &cancelled);
+        assert_eq!(res, Err(CANCELLED.to_string()));
+        assert!(begun.elapsed() < std::time::Duration::from_secs(5), "it took {:?}", begun.elapsed());
+        drop(over);
+        server.join().unwrap();
         let _ = std::fs::remove_file(&to);
     }
 
