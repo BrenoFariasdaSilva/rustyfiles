@@ -10,6 +10,11 @@ mod ops;
 pub mod collate;
 pub mod convert_documents;
 pub mod dbus;
+pub mod discovery;
+pub mod editor_entries;
+pub mod terminal_entries;
+pub use rf_core::elf;
+pub mod desktop_icon;
 mod devices;
 pub mod rotate_image;
 pub mod ffmpeg_audio;
@@ -18,6 +23,7 @@ mod inotify;
 pub mod indexer;
 pub mod lockers;
 pub mod gvfs;
+pub mod kio;
 // SFTP (issue 1379), camera embedded thumbnails, and the translator of the shared crates' texts (issue 1225):
 // the Windows build's own pure-Rust code, shared directly on Linux.
 #[path = "../../rf-win/src/embedded_thumb.rs"]
@@ -28,6 +34,7 @@ pub mod sftp;
 pub mod tr;
 pub mod mpegts;
 pub mod openwith;
+pub mod pe;
 pub mod platform;
 pub mod propcols;
 pub mod recent;
@@ -133,7 +140,39 @@ mod tests {
         let other = "[Default Applications]\ninode/directory=thunar.desktop\n";
         assert_eq!(default_fm::without_us(other), other);
         let entry = default_fm::entry_text("/usr/bin/rustyfiles");
-        assert!(entry.contains("MimeType=inode/directory;") && entry.contains("Exec=\"/usr/bin/rustyfiles\" %U"));
+        assert!(entry.contains("MimeType=inode/directory;") && entry.contains("\nExec=/usr/bin/rustyfiles %U\n"));
+        assert!(!entry.contains("StartupWMClass"), "the package's entry is the one the window belongs to");
+    }
+
+    #[test]
+    fn an_older_default_fm_entry_gives_the_window_back_to_the_package_entry() {
+        let file = std::env::temp_dir().join(format!("rf-entry-test-{}.desktop", std::process::id()));
+        let now = default_fm::entry_text("/opt/rf/rustyfiles");
+        std::fs::write(&file, format!("{now}StartupWMClass=com.rustyfiles.linux\n")).unwrap();
+        assert!(default_fm::drop_window_class(&file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), now);
+        assert!(!default_fm::drop_window_class(&file), "nothing left to change");
+        let _ = std::fs::remove_file(&file);
+        assert!(!default_fm::drop_window_class(&file), "no entry of our own");
+    }
+
+    #[test]
+    fn a_default_fm_entry_has_quotes_only_when_the_path_needs_them() {
+        assert!(default_fm::entry_text("/home/josé/rustyfiles-1.3_x.AppImage").contains("\nExec=/home/josé/rustyfiles-1.3_x.AppImage %U\n"));
+        let spaced = default_fm::entry_text("/opt/My Apps/rustyfiles");
+        assert!(spaced.contains("\nExec=\"/opt/My Apps/rustyfiles\" %U\n"));
+
+        // an entry an older version wrote, with the quotes always there
+        let file = std::env::temp_dir().join(format!("rf-entry-quotes-test-{}.desktop", std::process::id()));
+        let now = default_fm::entry_text("/opt/rf/rustyfiles");
+        std::fs::write(&file, now.replace("/opt/rf/rustyfiles", "\"/opt/rf/rustyfiles\"")).unwrap();
+        assert!(default_fm::drop_exec_quotes(&file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), now);
+        assert!(!default_fm::drop_exec_quotes(&file), "nothing left to change");
+        std::fs::write(&file, &spaced).unwrap();
+        assert!(!default_fm::drop_exec_quotes(&file), "quotes the path needs stay");
+        let _ = std::fs::remove_file(&file);
+        assert!(!default_fm::drop_exec_quotes(&file), "no entry of our own");
     }
 
     #[test]

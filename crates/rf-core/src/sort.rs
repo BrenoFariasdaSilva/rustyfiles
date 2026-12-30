@@ -89,11 +89,8 @@ impl SortSpec {
         if by_name_only && !matches!(self.key, SortKey::Name | SortKey::Path) {
             return None;
         }
-        if self.dirs_first && a.is_dir() != b.is_dir() {
-            return Some(if a.is_dir() { Ordering::Less } else { Ordering::Greater });
-        }
-        if self.files_first && a.is_dir() != b.is_dir() {
-            return Some(if a.is_dir() { Ordering::Greater } else { Ordering::Less });
+        if (self.dirs_first || self.files_first) && a.is_dir() != b.is_dir() {
+            return Some(if a.is_dir() == self.dirs_first { Ordering::Less } else { Ordering::Greater });
         }
         None
     }
@@ -129,21 +126,7 @@ impl SortSpec {
     /// only where the name decides, and must give [`natural_cmp`]'s order (a sort gives it from
     /// [`NameKeys`]).
     fn compare_with(&self, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
-        if let Some(o) = self.folder_order(a, b) {
-            return o;
-        }
-        if let Some(o) = self.sync_none_order(a, b) {
-            return o;
-        }
-        let primary = match self.key {
-            SortKey::Name | SortKey::Tag | SortKey::Path => Ordering::Equal,
-            SortKey::Modified => a.modified_ms.cmp(&b.modified_ms),
-            SortKey::Created => a.created_ms.cmp(&b.created_ms),
-            SortKey::Size => a.size.cmp(&b.size),
-            SortKey::Type => a.ext.cmp(&b.ext),
-            SortKey::Sync => crate::sortkeys::sync_rank(a).cmp(&crate::sortkeys::sync_rank(b)),
-        };
-        self.directed(primary.then_with(names))
+        self.compare_key_with(a, b, || Ordering::Equal).then_with(|| self.directed(names()))
     }
 
     /// [`compare`](Self::compare) by the key alone, without breaking ties by name: entries the
@@ -155,6 +138,7 @@ impl SortSpec {
 
     /// [`compare_key`](Self::compare_key) with the order of the two names handed in, for a
     /// caller that made it once (see [`NameKeys`]).
+    #[inline]
     fn compare_key_with(&self, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
         if let Some(o) = self.folder_order(a, b) {
             return o;
@@ -290,6 +274,12 @@ fn sort_big(idx: &mut [u32], cmp: impl Fn(&u32, &u32) -> Ordering + Sync) {
 /// character's weight lies among the ten digits').
 const DIGIT_RUN: u32 = 0x100 + b'0' as u32;
 
+/// Weight between the stem of a name and its extension in a [`NameKeys`] key. It stands below
+/// every character weight so a name whose stem has ended stands before a longer stem that
+/// carries on from the same letters. That is the order Explorer gives a parent document and
+/// the documents named after it (issue 5526).
+const STEM_END: u32 = 0;
+
 /// Each name of a sort turned once into the weights [`natural_cmp`] would work out on every
 /// comparison. WHY: a sort compares ~n·log₂ n pairs, and `natural_cmp` reads both names again
 /// for each, folding case and parsing digit runs every time; 100,000 names took about 130 ms of a
@@ -323,9 +313,7 @@ impl NameKeys {
         if !spread(idx.len()) {
             for &i in idx {
                 if let Some(e) = entries.get(i as usize) {
-                    let start = keys.weights.len();
-                    keys.push_key(e.shown());
-                    keys.spans[i as usize] = (start as u32, (keys.weights.len() - start) as u32);
+                    keys.spans[i as usize] = keys.push_key(e.shown());
                 }
             }
             return keys;
@@ -339,9 +327,8 @@ impl NameKeys {
                 let mut spans = Vec::with_capacity(chunk.len());
                 for &i in chunk {
                     if let Some(e) = entries.get(i as usize) {
-                        let start = piece.weights.len();
-                        piece.push_key(e.shown());
-                        spans.push((i, start as u32, (piece.weights.len() - start) as u32));
+                        let (start, len) = piece.push_key(e.shown());
+                        spans.push((i, start, len));
                     }
                 }
                 (piece, spans)
@@ -363,28 +350,34 @@ impl NameKeys {
         keys
     }
 
-    fn push_key(&mut self, name: &str) {
-        let bytes = name.as_bytes();
-        let mut chars = name.char_indices().peekable();
-        while let Some((i, c)) = chars.next() {
+    fn push_key(&mut self, name: &str) -> (u32, u32) {
+        let start = self.weights.len();
+        let (stem, extension) = split_name(name);
+        self.push_part(stem);
+        self.weights.push(STEM_END);
+        self.push_part(extension);
+        (start as u32, (self.weights.len() - start) as u32)
+    }
+
+    fn push_part(&mut self, mut name: &str) {
+        while let Some(c) = name.chars().next() {
             if c.is_ascii_digit() {
-                let end = digit_end(bytes, i);
-                let run = &bytes[i..end];
+                let end = digit_end(name.as_bytes(), 1);
+                let run = &name.as_bytes()[..end];
                 let zeros = run.iter().take_while(|&&d| d == b'0').count();
                 self.weights.push(DIGIT_RUN);
                 self.weights.push((run.len() - zeros) as u32 + 1);
                 self.weights.extend(run[zeros..].iter().map(|&d| u32::from(d - b'0') + 1));
                 self.weights.push(run.len() as u32 + 1);
-                while chars.peek().is_some_and(|&(k, _)| k < end) {
-                    chars.next();
-                }
+                name = &name[end..];
             } else {
                 let w = rank(c);
                 self.weights.push(w);
-                if w >= OTHER {
+                if w >= OTHER && self.collate.is_some() {
                     self.others.resize(self.weights.len(), '\0');
                     self.others[self.weights.len() - 1] = c;
                 }
+                name = &name[c.len_utf8()..];
             }
         }
     }
@@ -509,6 +502,7 @@ impl SortSpec {
 
     /// [`compare_then`](Self::compare_then) with the order of the two names handed in, so a
     /// sort of several keys makes each name's key once too (see [`NameKeys`]).
+    #[inline]
     fn compare_then_with(&self, then: &SortThen, a: &Entry, b: &Entry, names: impl Fn() -> Ordering) -> Ordering {
         if then.is_empty() {
             return self.compare_with(a, b, &names);
@@ -522,7 +516,7 @@ impl SortSpec {
             let next = SortSpec { key: *key, dir: *dir, dirs_first: false, files_first: false };
             o = next.compare_key_with(a, b, &names);
         }
-        o.then_with(|| names())
+        if o == Ordering::Equal && self.key != SortKey::Name && then.position(SortKey::Name).is_none() { names() } else { o }
     }
 
     /// [`sort_indices`](Self::sort_indices) with `then`. For a key that needs ranks the chain is
@@ -531,10 +525,10 @@ impl SortSpec {
         if then.is_empty() || self.key.needs_ranks() {
             return self.sort_indices(entries, idx);
         }
-        // Names decide ties as often as the single-key path (`names_decide`), and are asked
-        // directly when they stand in the chain or only at the end of it.
-        let by_name = self.names_decide() || then.position(SortKey::Name).is_some();
-        if !by_name {
+        // A date usually settles the order before the name, even inside a type or sync group.
+        let by_date = matches!(self.key, SortKey::Modified | SortKey::Created)
+            || (self.key != SortKey::Name && matches!(then.keys[0], Some((SortKey::Modified | SortKey::Created, _))));
+        if by_date || (!self.names_decide() && then.position(SortKey::Name).is_none()) {
             sort_big(idx, |&x, &y| self.compare_then(then, &entries[x as usize], &entries[y as usize]));
             return;
         }
@@ -576,14 +570,49 @@ pub fn natural_cmp_with(collate: fn(char, char) -> Ordering, a: &str, b: &str) -
 }
 
 fn natural_cmp_inner(collate: Option<fn(char, char) -> Ordering>, a: &str, b: &str) -> Ordering {
+    // The stem decides before the extension. Explorer puts a parent document before
+    // the documents named after it because the shorter stem has ended where the longer
+    // stem carries on. Reading the whole name at once compared the next letter of the
+    // longer stem with the dot of the shorter name and sent the parent document last
+    // (issue 5526).
+    let (a_stem, a_extension) = split_name(a);
+    let (b_stem, b_extension) = split_name(b);
+    natural_cmp_part(collate, a_stem, b_stem)
+        .then_with(|| natural_cmp_part(collate, a_extension, b_extension))
+        .then_with(|| a.cmp(b))
+}
+
+/// The stem and the extension of a name. The extension starts at the last dot of the last
+/// path part. A dot at the start of that part belongs to the stem so a name such as
+/// .gitignore keeps its whole stem. A name with no such dot has an empty extension.
+/// What stands after the dot of a version number is no extension: "1.10" and "1.9.1" are compared
+/// whole, or the stems "1" and "1.9" would put 1.10 before 1.9.1.
+fn split_name(name: &str) -> (&str, &str) {
+    let Some(dot) = name.rfind('.') else { return (name, "") };
+    if dot == 0 || matches!(name.as_bytes()[dot - 1], b'/' | b'\\') || !is_extension(&name[dot + 1..]) {
+        return (name, "");
+    }
+    (&name[..dot], &name[dot + 1..])
+}
+
+/// Letters and digits that begin with a letter ("docx", "mp4"), and the few known extensions that begin with a digit. Not "10",
+/// "3-beta" or "1b" (the end of a version number), nor " Smith".
+fn is_extension(ext: &str) -> bool {
+    const FROM_A_DIGIT: [&str; 6] = ["7z", "3gp", "3g2", "3ds", "3mf", "3dm"];
+    (ext.starts_with(char::is_alphabetic) && ext.chars().all(char::is_alphanumeric)) || FROM_A_DIGIT.iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
+/// One part of a name in [`natural_cmp`] order. Parts that weigh the same compare equal
+/// here. The whole name breaks that tie once both parts have had their say.
+fn natural_cmp_part(collate: Option<fn(char, char) -> Ordering>, a: &str, b: &str) -> Ordering {
     if a.is_ascii() && b.is_ascii() {
-        return natural_ascii(a.as_bytes(), b.as_bytes()).then_with(|| a.cmp(b));
+        return natural_ascii(a.as_bytes(), b.as_bytes());
     }
     let mut ai = a.char_indices().peekable();
     let mut bi = b.char_indices().peekable();
     loop {
         match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return a.cmp(b), // stable tiebreak on exact bytes
+            (None, None) => return Ordering::Equal,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some((ia, ca)), Some((ib, cb))) => {
@@ -657,9 +686,11 @@ fn natural_ascii(a: &[u8], b: &[u8]) -> Ordering {
             i = ea;
             j = eb;
         } else {
-            let (la, lb) = (rank(ca as char), rank(cb as char));
-            if la != lb {
-                return la.cmp(&lb);
+            if ca != cb {
+                let order = rank(ca as char).cmp(&rank(cb as char));
+                if order != Ordering::Equal {
+                    return order;
+                }
             }
             i += 1;
             j += 1;
@@ -1211,6 +1242,44 @@ mod tests {
             assert!(indices.windows(2).all(|w| spec.compare(&entries[w[0] as usize], &entries[w[1] as usize]) != Ordering::Greater));
             assert_eq!(indices, sorted);
         }
+    }
+
+    #[test]
+    fn a_parent_document_stands_before_the_documents_named_after_it() {
+        // issue 5526: the stem decides before the extension so the parent document
+        // stands first as it does in Explorer
+        let mut v = vec!["CO-001-P-01.docx", "CO-001-D-02.docx", "CO-001.docx", "CO-001-D-01.docx"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, vec!["CO-001.docx", "CO-001-D-01.docx", "CO-001-D-02.docx", "CO-001-P-01.docx"]);
+        assert_eq!(natural_cmp("a", "a.txt"), Ordering::Less);
+        assert_eq!(natural_cmp("a.txt", "a-1.txt"), Ordering::Less);
+        assert_eq!(natural_cmp("archive.txt", "archive.tar.gz"), Ordering::Less);
+        assert_eq!(natural_cmp("a.z", "a.a"), Ordering::Greater);
+        // a leading dot belongs to the stem
+        assert_eq!(natural_cmp(".gitignore", ".gitattributes"), Ordering::Greater);
+    }
+
+    #[test]
+    fn version_numbers_keep_their_order_beside_extensions() {
+        let sorted = |names: &[&'static str]| {
+            let mut v = names.to_vec();
+            v.sort_by(|a, b| natural_cmp(a, b));
+            // the prepared keys of a whole listing say the same as the comparison of two names
+            let entries: Vec<Entry> = v.iter().map(|n| Entry::new(n, EntryKind::File, 0, 0, 0, 0)).collect();
+            let all: Vec<u32> = (0..v.len() as u32).collect();
+            let keys = NameKeys::new(&entries, &all, None);
+            for i in 1..v.len() {
+                assert_eq!(keys.compare(i as u32 - 1, i as u32, &entries[i - 1], &entries[i]), Ordering::Less, "{} {}", v[i - 1], v[i]);
+            }
+            v
+        };
+        assert_eq!(sorted(&["1.10", "1.9.1", "1.9", "1.2"]), ["1.2", "1.9", "1.9.1", "1.10"]);
+        assert_eq!(sorted(&["1.10-beta", "1.9.1-beta"]), ["1.9.1-beta", "1.10-beta"]);
+        assert_eq!(sorted(&["1.10b", "1.9.1b"]), ["1.9.1b", "1.10b"]);
+        assert_eq!(sorted(&["app-1.10.exe", "app-1.9.1.exe", "app-1.9.exe"]), ["app-1.9.exe", "app-1.9.1.exe", "app-1.10.exe"]);
+        assert_eq!(sorted(&["disk.010", "disk.002", "disk.001"]), ["disk.001", "disk.002", "disk.010"]);
+        // the known extensions that begin with a digit are extensions
+        assert_eq!(sorted(&["CO-001-old.7z", "CO-001.7z"]), ["CO-001.7z", "CO-001-old.7z"]);
     }
 
     #[test]

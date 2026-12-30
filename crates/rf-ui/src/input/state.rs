@@ -2,6 +2,7 @@ use super::*;
 use crate::{Theme, tokens::input};
 use gpui::{Bounds, ClipboardItem, Context, EntityInputHandler, Point, UTF16Selection, Window};
 use std::borrow::Cow;
+use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 pub(super) fn plain(text: &str, rows: Option<Rows>, paste: bool) -> Cow<'_, str> {
@@ -55,6 +56,18 @@ fn bytes(text: &str, range: Range<usize>) -> Range<usize> {
         }
     }
     start.unwrap_or(text.len())..text.len()
+}
+
+/// How long composed text stands still before a search box hears of it.
+const SETTLE: Duration = Duration::from_millis(250);
+
+/// Whether a search box should hear of this composed text: it ends with a whole Korean syllable, or it is gone after one was told. The
+/// letters of Pinyin and kana on the way to a word are no text to search for, and neither is a single Korean letter.
+fn tells(marked: &str, told: bool) -> bool {
+    match marked.chars().next_back() {
+        Some(c) => ('\u{AC00}'..='\u{D7A3}').contains(&c),
+        None => told,
+    }
 }
 
 impl Value {
@@ -118,7 +131,7 @@ impl InputState {
         });
         Self {
             focus, _listeners: [enter, leave, activation], value: Value::default(), placeholder: SharedString::default(),
-            rows: None, masked: false, menu_enabled: true, composition: None,
+            rows: None, masked: false, menu_enabled: true, composition: None, settling: None, told: false,
             undo: Vec::new(), redo: Vec::new(), replaced: None, typing: None, layout: None, visual_path: Default::default(), scroll: Point::default(),
             reveal: false, goal_x: None, dragging: false, thumb_grab: None, blink: None, caret_visible: true,
         }
@@ -196,6 +209,8 @@ impl InputState {
         self.undo.clear();
         self.redo.clear();
         self.composition = None;
+        self.settling = None;
+        self.told = false;
         self.typing = None;
         self.scroll = Point::default();
         self.changed(window, cx);
@@ -235,7 +250,26 @@ impl InputState {
         cx.notify();
     }
 
+    /// Tells a search box about a syllable that is still being composed, once the typing rests.
+    ///
+    /// WHY (issue 7824): Korean ends a syllable only when the next one begins, so the last one was missing from the search until another
+    /// key was pressed. The wait is there because the text on the way is no word: before 러스티 it is 러슽, which finds nothing, and the
+    /// results would go and come back between two keys.
+    fn tell_composing(&mut self, cx: &mut Context<Self>) {
+        self.settling = None;
+        if !self.composition.as_ref().is_some_and(|c| tells(&self.value.text[c.marked.clone()], self.told)) { return; }
+        self.settling = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            let _ = this.update(cx, |s, cx| {
+                s.told = true;
+                cx.emit(InputEvent::Composing);
+            });
+        }));
+    }
+
     pub(super) fn commit(&mut self, before: Value, typing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.settling = None;
+        let told = std::mem::take(&mut self.told);
         if before.text != self.value.text {
             let join = typing && self.typing.is_some_and(|t| t.elapsed().as_millis() < 1000);
             self.typing = typing.then(Instant::now);
@@ -247,6 +281,9 @@ impl InputState {
                 self.undo.push(before);
             }
             self.redo.clear();
+            cx.emit(InputEvent::Change);
+        } else if told {
+            // (the composed syllable was given up: a search box still has it)
             cx.emit(InputEvent::Change);
         }
         self.changed(window, cx);
@@ -349,6 +386,7 @@ impl EntityInputHandler for InputState {
         let before = self.composition.take().map_or_else(|| self.value.clone(), |c| c.before);
         let marked = self.value.preedit(target, &plain(text, self.rows, false), selection);
         self.composition = Some(Composition { before, marked });
+        self.tell_composing(cx);
         self.changed(window, cx);
     }
 
@@ -420,6 +458,18 @@ mod tests {
         assert_eq!(v.range(), 6..6);
         v.replace(mark, "日");
         assert_eq!(v.text.as_str(), "猫日.txt");
+    }
+
+    #[test]
+    fn a_search_box_hears_of_whole_korean_syllables_only() {
+        assert!(tells("티", false));
+        assert!(tells("러스티", false), "Some input methods compose a whole word");
+        assert!(!tells("ㅌ", false), "A single letter is no syllable yet");
+        assert!(!tells("ㅌ", true));
+        assert!(!tells("zhang", false), "Pinyin before the characters are chosen");
+        assert!(!tells("ち", false), "Kana before the word is chosen");
+        assert!(tells("", true), "The syllable a search box has was deleted");
+        assert!(!tells("", false));
     }
 
     #[test]

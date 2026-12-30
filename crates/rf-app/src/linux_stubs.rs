@@ -38,8 +38,6 @@ pub mod gpui_platform_windows {
         pub fn set_mode(_m: RendererMode) {}
         pub fn set_auto_policy(_on: bool) {}
         pub fn switch_count() -> u64 { 0 }
-        pub fn using_cpu() -> bool { false }
-        pub fn gpu_name() -> Option<String> { None }
         pub fn current_backend_label() -> &'static str { "GPU" }
         pub fn load_snapshot() -> LoadSnapshot { LoadSnapshot::default() }
         pub fn watch_load(_on: bool) {}
@@ -238,6 +236,9 @@ pub mod dock_page {
         pub control: Control,
     }
     pub(crate) fn entries() -> Vec<Entry> { Vec::new() }
+    /// (asked by a test of the settings search only)
+    #[allow(dead_code)]
+    pub(crate) fn choice_names(_e: &Entry) -> Vec<String> { Vec::new() }
     pub(crate) fn changed_rows(_s: &Settings) -> Vec<(&'static str, Option<String>, Option<String>, Vec<&'static str>)> { Vec::new() }
     pub(crate) fn reset_field(_s: &Settings, _field: &str) -> Option<Settings> { None }
     pub(crate) fn words_of(_field: &str, _s: &Settings) -> Option<Option<String>> { None }
@@ -246,6 +247,7 @@ pub mod dock_page {
     pub(crate) fn switch_of(_s: &Settings, _field: &str) -> Option<(bool, bool, fn(&mut Settings, bool))> { None }
     pub fn while_turkish(_body: impl Fn()) {}
     pub fn switch_on_for_shell(_cx: &mut App) {}
+    pub(crate) fn as_the_dock_is(s: &Settings) -> std::borrow::Cow<'_, Settings> { std::borrow::Cow::Borrowed(s) }
     pub(crate) fn draws_glass(_s: &crate::settings::Settings) -> bool { false }
     pub(crate) fn opacity_slider(_p: &crate::theme::Palette, _s: &crate::settings::Settings, _cx: &mut App) -> AnyElement {
         div().into_any_element()
@@ -454,7 +456,6 @@ pub mod shell_view {
     // (cutting from a server and pasting there moves on the server; Linux keeps no pending server cut)
     pub fn take_pending_server_cut(_dir_url: &str) -> Option<Vec<String>> { None }
     pub fn read_only_notice(_cx: &mut gpui::App) {}
-    pub fn sftp_read_only_notice(_cx: &mut gpui::App) {}
     pub fn take_server_cut(_pasted: &[PathBuf], _dir_url: &str) -> Option<Vec<String>> { None }
 
     impl crate::folder_view::FolderView {
@@ -593,6 +594,7 @@ pub mod cursor_blur {
     pub fn params(_s: &crate::settings::Settings) -> rf_win::cursor_blur::Params {
         rf_win::cursor_blur::Params::default()
     }
+    pub fn take_over(_s: &crate::settings::Settings) {}
     pub fn sync(_s: &crate::settings::Settings) {}
 }
 

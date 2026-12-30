@@ -15,6 +15,9 @@ use rf_win::weather::Condition;
 
 /// Space between the island's edge and its first / last item.
 pub const SIDE_PAD: f32 = 8.0;
+/// The strip at the island's end that takes the drag of its width: the padding and a little of the last item. The padding alone was hard
+/// to get hold of beside the search, and the glass's round corners take some of it (issue 7201).
+pub const RESIZE_GRAB: f32 = SIDE_PAD + 4.0;
 /// The Windows logo button (a square).
 pub const LOGO: f32 = 32.0;
 /// Gap between the logo and the search field.
@@ -169,6 +172,19 @@ pub fn search_for(mode: crate::settings::DockSearch, room: rf_win::dock::monitor
     }
 }
 
+/// The left island's dragged width (`Settings::dock_left_width`, 0: automatic) once the search goes from `from` to `to`: the room the user
+/// left after the search stays the same. The width was kept as it was, and an icon in place of the field left the field's room empty
+/// (issue 7201). `vertical`: on a side edge the field is a button too.
+pub fn dragged_width_for_search(width: f32, from: crate::settings::DockSearch, to: crate::settings::DockSearch, vertical: bool) -> f32 {
+    use crate::settings::DockSearch;
+    let part = |s| match s {
+        DockSearch::Field if !vertical => LOGO_GAP + SEARCH_W,
+        DockSearch::Field | DockSearch::Icon => LOGO_GAP + SEARCH_BUTTON,
+        DockSearch::Hidden => 0.0,
+    };
+    if width <= 0.0 { 0.0 } else { (width + part(to) - part(from)).max(0.0) }
+}
+
 /// The search shrunk to a button on a narrow secondary monitor: as big as the logo, with the search picture in it.
 pub const SEARCH_BUTTON: f32 = LOGO;
 
@@ -244,7 +260,7 @@ pub const RIGHT_SEP_HEIGHT: f32 = 20.0;
 const CLOCK_CHAR: f32 = 7.0;
 /// The clock block is never narrower than a ten character date ("12.11.2026"), so 9:59 -> 10:00 does not move the island.
 const CLOCK_MIN_CHARS: usize = 10;
-/// Padding inside the clock block, so its click target is not tight around the digits.
+/// Padding inside the clock block, on each side of its text, so its click target is not tight around the digits.
 pub const CLOCK_PAD: f32 = 8.0;
 /// The clock block's height (its click target).
 pub const CLOCK_H: f32 = 36.0;
@@ -484,6 +500,13 @@ pub(super) fn leading_rect(glass: Rect, edge: rf_win::dock::layout::DockEdge, wi
     edge_axes_back(Rect::new(r.left, r.top, r.left + px(width, unit).clamp(0, r.width()), r.bottom), edge)
 }
 
+/// `glass` (screen coordinates) with its beginning along the edge `by` device px later, and never past its end.
+pub(super) fn begun_later(glass: Rect, edge: rf_win::dock::layout::DockEdge, by: i32) -> Rect {
+    use rf_win::dock::layout::{edge_axes, edge_axes_back};
+    let r = edge_axes(glass, edge);
+    edge_axes_back(Rect { left: (r.left + by).min(r.right), ..r }, edge)
+}
+
 /// Keep the leading row fixed while the app icons magnify or compact (issue 1939).
 pub(super) fn align_leading(mut frame: Frame) -> Frame {
     for (x, _) in &mut frame.spans {
@@ -716,6 +739,21 @@ mod tests {
     use super::*;
     use rf_win::dock::hover::slot_spans;
 
+    #[test]
+    fn a_glass_that_begins_later_keeps_its_end_and_its_height() {
+        use rf_win::dock::layout::DockEdge;
+        let glass = Rect::new(800, 1980, 3480, 2088);
+        for edge in [DockEdge::Bottom, DockEdge::Top] {
+            assert_eq!(super::begun_later(glass, edge, 458), Rect::new(1258, 1980, 3480, 2088));
+            assert_eq!(super::begun_later(glass, edge, 0), glass);
+            assert_eq!(super::begun_later(glass, edge, 9000).width(), 0);
+        }
+        let side = Rect::new(5000, 300, 5108, 1900);
+        for edge in [DockEdge::Right, DockEdge::Left] {
+            assert_eq!(super::begun_later(side, edge, 100), Rect::new(5000, 400, 5108, 1900));
+        }
+    }
+
     /// The islands are made before the host holds their dock, so the first width an island asks for is dropped. It must not be
     /// remembered as sent: the next frame has to ask again with the width the vertical edge really needs (issue 2192).
     #[test]
@@ -760,6 +798,20 @@ mod tests {
             assert!(side >= last, "frame {i}: {side} after {last}");
             last = side;
         }
+    }
+
+    #[test]
+    fn a_dragged_width_keeps_its_free_room_when_the_search_changes() {
+        use crate::settings::DockSearch::{Field, Hidden, Icon};
+        let free = 100.0;
+        let with = |search| left_width_with(search, None, None) + free;
+        use rf_win::dock::monitors::Search;
+        let (field, icon, none) = (with(Some(Search::Field)), with(Some(Search::Button)), with(None));
+        assert_eq!(dragged_width_for_search(field, Field, Icon, false), icon);
+        assert_eq!(dragged_width_for_search(icon, Icon, Hidden, false), none);
+        assert_eq!(dragged_width_for_search(none, Hidden, Field, false), field);
+        assert_eq!(dragged_width_for_search(0.0, Hidden, Field, false), 0.0, "automatic stays automatic");
+        assert_eq!(dragged_width_for_search(200.0, Field, Icon, true), 200.0, "a side edge shows a button for both");
     }
 
     #[test]

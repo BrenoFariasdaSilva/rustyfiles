@@ -239,10 +239,21 @@ fn host_lock() -> std::sync::MutexGuard<'static, Option<HostHandle>> {
     HOST.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Our shell-mode `Progman` handle while the host is running, `None` otherwise. Lock-free.
+/// The window of the running host that the desktop's own windows sit directly above, `None` when it is not running. Lock-free.
+/// Our `Progman`, or the `WorkerW` of [`ensure_icons`] above it once that is there (as in [`explorer_desktop_anchor`]): placed
+/// directly above `Progman`, the desktop came under that `WorkerW`, which nobody sees and which took every click on the icons.
 pub fn anchor_hwnd() -> Option<isize> {
     let h = PROGMAN_HWND.load(Ordering::Acquire);
-    (h != 0).then_some(h)
+    (h != 0).then(|| live_icons().unwrap_or(h))
+}
+
+/// Our shell-mode `SHELLDLL_DefView` handle while the host is running, `None` otherwise. Lock-free.
+pub fn defview_hwnd() -> Option<isize> {
+    if !is_running() {
+        return None;
+    }
+    let h = DEFVIEW_HWND.load(Ordering::Acquire);
+    (h != 0 && unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool()).then_some(h)
 }
 
 /// Whether the shell-mode wallpaper host is currently running.
@@ -805,7 +816,7 @@ fn announce_desktop_ready() {
         }
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-        if pid != 0 && pid != my_pid {
+        if pid != 0 && pid != my_pid && !crate::trayhost::win::must_not_hear_announcement(h) {
             let _ = unsafe { SendNotifyMessageW(h, tc, WPARAM(0), LPARAM(0)) };
         }
         after = Some(h);
@@ -1365,6 +1376,19 @@ mod tests {
         let asked = |after: HWND| unsafe { FindWindowExW(None, Some(after), CLASS_WORKERW, PCWSTR::null()) }.map(|h| h.0 as isize).unwrap_or(0);
         println!("progman {:#x}, icons {icons:#x}, worker {worker:#x}; the next WorkerW under icons: {:#x}", progman.0 as isize, asked(icons_h));
         assert_eq!(asked(icons_h), worker, "the next WorkerW under the one with SHELLDLL_DefView is the wallpaper's");
+        // the desktop's own windows stay above all three when they are put back in place: under the one with SHELLDLL_DefView, which
+        // draws nothing but takes the mouse, no icon could be clicked
+        let cover = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0), w!("STATIC"), PCWSTR::null(), WINDOW_STYLE(WS_POPUP.0 | WS_VISIBLE.0), 0, 0, 1, 1, None, None, None, None)
+        }
+        .expect("a window of the desktop");
+        crate::desktop::cover::prepare(cover.0 as isize).unwrap();
+        for _ in 0..3 {
+            crate::desktop::cover::reinsert_all();
+            assert_eq!(prev_of(icons).map(|(p, _)| p), Some(cover.0 as isize), "the desktop is directly above the WorkerW with SHELLDLL_DefView");
+            assert_eq!(asked(icons_h), worker);
+        }
+        let _ = unsafe { DestroyWindow(cover) };
         // a program that sends 0x052C again (Wallpaper Engine repeats it) changes nothing
         let _ = spawn();
         assert_eq!((WORKER_HWND.load(Ordering::Acquire), ICONS_HWND.load(Ordering::Acquire)), (worker, icons));

@@ -128,7 +128,7 @@ fn value_and_control(id: &'static str, p: &Palette, s: &Settings, cx: &mut App) 
         "menu_show_all" => (on_off(s.menu_show_all).to_string(), Some(sw("menu-all", p, s.menu_show_all, |s, v| s.menu_show_all = v))),
         "launch_in_new_window" => (launch_window_choices().into_iter().find(|(c, _)| *c == s.launch_in_new_window).map(|(_, l)| l).unwrap_or_default(), Some(launch_window_control(p, s))),
         "desktop_live_wallpaper" => match crate::desktop_page::switch_of(s, id) {
-            Some((on, set)) => (on_off(on).to_string(), Some(crate::settings_view::switch("desktop-live-wallpaper", p, on, move |_, cx| settings::update(cx, |s| set(s, !on))))),
+            Some((on, set)) => (on_off(on).to_string(), Some(sw("desktop-live-wallpaper", p, on, set))),
             None => (String::new(), None),
         },
         _ => match crate::dock_page::mirror(p, s, id) {
@@ -249,7 +249,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             // (an undo that turns the Windows key back on asks as its switch does, design 4.9)
             crate::settings_risky::ask_if_win_key_turned_on(was, window, cx);
         });
-        out.push(row(p, title.clone(), line, vec![undo, go_button(p, ("ov-recent", i), sub, Some(title))]));
+        out.push(row(p, crate::settings_keys::title_now(&title, s), line, vec![undo, go_button(p, ("ov-recent", i), sub, Some(title))]));
     }
     // (DirectLook's own file counts too, issue 6082: worked out fresh, as it has no change count of its own)
     let changed = drawn(s, |d| d.differ) + crate::settings_changed::look_changed(&crate::look::config::get(cx).clone()).len();
@@ -277,7 +277,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         out.push(heading(p, t!("Bu sürümde yeni")));
         for (i, (field, _)) in NEW_IN.iter().enumerate() {
             if let Some((sub, Some(title))) = crate::settings_view::row_of_id(field) {
-                out.push(row(p, title.clone(), path_text(sub), vec![go_button(p, ("ov-new", i), sub, Some(title))]));
+                out.push(row(p, crate::settings_keys::title_now(&title, s), path_text(sub), vec![go_button(p, ("ov-new", i), sub, Some(title))]));
             }
         }
     }
@@ -404,6 +404,8 @@ fn recordable(field: &str) -> bool {
     use crate::settings_spec::Role;
     crate::settings_spec::place_of(field).is_some_and(|p| matches!(p.role, Role::Hero | Role::Top | Role::Child))
         && !crate::settings_reset::KEEP_PRIVATE.contains(&field)
+        // (its Undo writes the old value and nothing else, which leaves these two half put back)
+        && !crate::settings_changed::MORE_THAN_A_VALUE.contains(&field)
         && crate::settings_view::row_of_id(field).is_some_and(|r| r.1.is_some())
 }
 
@@ -588,6 +590,13 @@ mod tests {
             assert_eq!(l.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["dock_scroll_volume"]);
             let back = with_old_value(&system, &l[0].0, &l[0].1).unwrap();
             assert_eq!((back.dock_scroll_volume, back.dock_scroll_volume_overall), (true, false));
+            // what Tab does, from the round to the other pane: one record, and Undo gives the round back
+            let round = Settings { tab_focus_cycle: true, ..Default::default() };
+            let other = Settings { tab_switches_panes: true, ..Default::default() };
+            let l_tab = recorded(&toml::Table::try_from(&round).unwrap(), &toml::Table::try_from(&other).unwrap(), &[], 9, super::recordable).unwrap();
+            assert_eq!(l_tab.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["tab_focus_cycle"]);
+            let back = with_old_value(&other, &l_tab[0].0, &l_tab[0].1).unwrap();
+            assert_eq!((back.tab_focus_cycle, back.tab_switches_panes), (true, false));
             // a merged row's other field that has a row of its own (the style's maximized backdrop) stays a record of its own
             assert!(crate::dock_page::merged_row_of("dock_maximized_backdrop").is_none());
             // the old value in words, as the row says it (design 4.6): a labelled switch, the Dock's merged choice, the scroll's

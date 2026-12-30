@@ -96,12 +96,19 @@ impl Entry {
 pub struct Picks {
     /// Extensions (lower case) of the types chosen; empty = every type.
     pub exts: std::collections::BTreeSet<String>,
+    /// The files of `exts` are left out instead of being the only ones.
+    pub without_exts: bool,
     /// Changed at this time or later.
     pub since_ms: Option<i64>,
-    /// The smallest and the largest size.
-    pub sizes: Option<(u64, u64)>,
+    /// `since_ms` is about the time a file was created.
+    pub by_created: bool,
+    /// The smallest and the largest size of each step chosen; empty = every size.
+    pub sizes: Vec<(u64, u64)>,
     /// The files that have a tag chosen; `None` = tags do not matter.
     pub tagged: Option<Tagged>,
+    /// The files of `tagged` are left out instead of being the only ones.
+    pub without_tagged: bool,
+    pub without_folders: bool,
 }
 
 /// Which files have a tag chosen.
@@ -128,14 +135,17 @@ impl Picks {
     }
 
     fn keeps(&self, e: &Entry) -> bool {
-        e.is_dir()
-            || ((self.exts.is_empty() || self.exts.contains(&*e.ext))
-                && self.since_ms.is_none_or(|since| e.modified_ms >= since)
-                && self.sizes.is_none_or(|(least, most)| (least..=most).contains(&e.size))
+        if e.is_dir() {
+            return !self.without_folders;
+        }
+        let changed = if self.by_created { e.created_ms } else { e.modified_ms };
+        (self.exts.is_empty() || self.exts.contains(&*e.ext) != self.without_exts)
+                && self.since_ms.is_none_or(|since| changed >= since)
+                && (self.sizes.is_empty() || self.sizes.iter().any(|(least, most)| (*least..=*most).contains(&e.size)))
                 && match &self.tagged {
-                    Some(Tagged::Names(names)) => names.contains(&e.name.to_lowercase()),
+                    Some(Tagged::Names(names)) => names.contains(&e.name.to_lowercase()) != self.without_tagged,
                     Some(Tagged::Paths(_)) | None => true,
-                })
+                }
     }
 }
 
@@ -165,11 +175,7 @@ impl Filter {
     /// cache nor compares the query text for every name.
     pub fn prepare(&self) -> PreparedFilter<'_> {
         let query = (!self.query.is_empty()).then(|| Query::new(&self.query));
-        let patterns = if self.patterns.is_empty() {
-            Vec::new()
-        } else {
-            self.patterns.split(';').map(|p| fold_case(p.trim())).filter(|p| !p.is_empty()).collect()
-        };
+        let patterns = folded_patterns(&self.patterns).collect();
         PreparedFilter { filter: self, query, patterns }
     }
 
@@ -188,42 +194,25 @@ impl Filter {
     }
 
     pub fn accepts(&self, e: &Entry) -> bool {
+        self.keeps(e, || matches_patterns(&self.patterns, &e.name))
+            && (self.query.is_empty() || with_query(&self.query, |q| q.accepts(e)))
+    }
+
+    fn keeps(&self, e: &Entry, matches_type: impl FnOnce() -> bool) -> bool {
         if !self.show_hidden && (e.is_hidden() || (self.dot_hidden && e.name.starts_with('.'))) {
             return false;
         }
         if !self.show_system && e.is_system() && e.is_hidden() {
             return false;
         }
-        if self.hides_by_name(e) {
+        // Keep folders in reach and shortcuts that may lead to them (issue 1298).
+        if !e.is_dir() && (self.folders_only
+            || (!self.hide_names.is_empty() && matches_folded(&self.hide_names, &e.name))
+            || (!self.patterns.is_empty() && &*e.ext != "lnk" && !matches_type()))
+        {
             return false;
         }
-        // (a shortcut is kept whatever the type filter: it may lead to a folder, and Windows' own dialog shows it; issue 1298)
-        let shortcut = &*e.ext == "lnk";
-        if !e.is_dir() && (self.folders_only || (!self.patterns.is_empty() && !shortcut && !matches_patterns(&self.patterns, &e.name))) {
-            return false;
-        }
-        if !self.picks.keeps(e) {
-            return false;
-        }
-        // the shown (localized) name or the real one: "İndir" and "Down" both find Downloads
-        // (a query with * or ? is a pattern, as it is once Enter sends it to the subfolder search: "*.pdf" typed in the search box
-        // emptied the list until Enter)
-        // ("ext:pdf" words ask for the extension, the words beside them for the name: see `namefilter`)
-        if !self.query.is_empty() {
-            let kept = with_query(&self.query, |q| {
-                let found = |name: &str| q.finds(name);
-                !(q.by_ext.as_ref().is_some_and(|f| !f.ext_ok(&e.name)) || (!found(&e.name) && !e.label.as_deref().is_some_and(found)))
-            });
-            if !kept {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// A folder is never left out by its name: what is in it would be out of reach.
-    fn hides_by_name(&self, e: &Entry) -> bool {
-        !self.hide_names.is_empty() && !e.is_dir() && matches_folded(&self.hide_names, &e.name)
+        self.picks.keeps(e)
     }
 }
 
@@ -237,36 +226,8 @@ pub struct PreparedFilter<'a> {
 
 impl PreparedFilter<'_> {
     pub fn accepts(&self, e: &Entry) -> bool {
-        let filter = self.filter;
-        if !filter.show_hidden && (e.is_hidden() || (filter.dot_hidden && e.name.starts_with('.'))) {
-            return false;
-        }
-        if !filter.show_system && e.is_system() && e.is_hidden() {
-            return false;
-        }
-        if filter.hides_by_name(e) {
-            return false;
-        }
-        if !e.is_dir() {
-            // (a shortcut is kept whatever the type filter: see `Filter::accepts`)
-            let shortcut = &*e.ext == "lnk";
-            if filter.folders_only || (!filter.patterns.is_empty() && !shortcut && !matches_folded(&self.patterns, &e.name)) {
-                return false;
-            }
-        }
-        if !filter.picks.keeps(e) {
-            return false;
-        }
-        if let Some(q) = &self.query {
-            let found = |name: &str| q.finds(name);
-            if q.by_ext.as_ref().is_some_and(|f| !f.ext_ok(&e.name)) {
-                return false;
-            }
-            if !found(&e.name) && !e.label.as_deref().is_some_and(found) {
-                return false;
-            }
-        }
-        true
+        self.filter.keeps(e, || matches_folded(&self.patterns, &e.name))
+            && self.query.as_ref().is_none_or(|q| q.accepts(e))
     }
 }
 
@@ -295,7 +256,7 @@ impl Query {
         let has_regex = text.split(';').any(|p| p.trim_start().get(..3).is_some_and(|q| q.eq_ignore_ascii_case("re:")));
         let cond = |p: &str| match regex_query(p) {
             Some(re) => Cond::Regex(re),
-            None if p.contains(['*', '?']) => Cond::Patterns(p.split(';').map(|p| fold_case(p.trim())).filter(|p| !p.is_empty()).collect()),
+            None if p.contains(['*', '?']) => Cond::Patterns(folded_patterns(p).collect()),
             // (folded once here, not once per name)
             None => Cond::Text(fold_case(p)),
         };
@@ -309,17 +270,18 @@ impl Query {
         Query { query: query.to_string(), by_ext, conds }
     }
 
+    fn accepts(&self, e: &Entry) -> bool {
+        // Check the real extension, then try both the real name and the local one.
+        self.by_ext.as_ref().is_none_or(|f| f.ext_ok(&e.name))
+            && (self.finds(&e.name) || e.label.as_deref().is_some_and(|label| self.finds(label)))
+    }
+
     fn finds(&self, name: &str) -> bool {
-        let matches = |c: &Cond| match c {
+        self.conds.is_empty() || self.conds.iter().any(|c| match c {
             Cond::Regex(re) => re.is_match(name),
             Cond::Patterns(p) => matches_folded(p, name),
             Cond::Text(t) => contains_folded(name, t),
-        };
-        match self.conds.as_slice() {
-            [] => true,
-            [one] => matches(one),
-            conds => conds.iter().any(matches),
-        }
+        })
     }
 }
 
@@ -340,7 +302,11 @@ fn with_query<R>(query: &str, f: impl FnOnce(&Query) -> R) -> R {
 /// The patterns of a list the user wrote ("ZZZZZ*; *.tmp"), folded for [`Filter::hide_names`]. One that says nothing about the name
 /// (`*`, `*.*`) is left out: it would empty every folder.
 pub fn name_patterns(spec: &str) -> Vec<String> {
-    spec.split(';').map(|p| fold_case(p.trim())).filter(|p| p.chars().any(|c| !matches!(c, '*' | '?' | '.'))).collect()
+    folded_patterns(spec).filter(|p| p.chars().any(|c| !matches!(c, '*' | '?' | '.'))).collect()
+}
+
+fn folded_patterns(spec: &str) -> impl Iterator<Item = String> + '_ {
+    spec.split(';').map(|p| fold_case(p.trim())).filter(|p| !p.is_empty())
 }
 
 /// [`matches_patterns`] with the patterns folded beforehand.
@@ -348,76 +314,53 @@ fn matches_folded(patterns: &[String], name: &str) -> bool {
     if patterns.iter().any(|p| p == "*" || p == "*.*") {
         return true;
     }
-    if name.is_ascii() && patterns.iter().all(|p| p.is_ascii()) {
-        return patterns.iter().any(|p| glob_ascii(p.as_bytes(), name.as_bytes()));
-    }
-    let name: Vec<char> = fold_case(name).chars().collect();
-    patterns.iter().any(|p| glob(&p.chars().collect::<Vec<_>>(), &name))
-}
-
-/// [`glob`] on an ASCII name against a lowercase ASCII pattern, without case.
-fn glob_ascii(p: &[u8], s: &[u8]) -> bool {
-    let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
-    while si < s.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si].to_ascii_lowercase()) {
-            pi += 1;
-            si += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            mark = si;
-            pi += 1;
-        } else if let Some(st) = star {
-            pi = st + 1;
-            mark += 1;
-            si = mark;
-        } else {
-            return false;
+    with_folded(name, |s| patterns.iter().any(|p| {
+        if let Some(suffix) = p.strip_prefix('*').filter(|tail| !tail.contains(['*', '?']) && !s.starts_with('*')) {
+            return s.ends_with(suffix);
         }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
+        glob(p.chars(), s.chars())
+    }))
 }
 
 /// Does `name` match one of the patterns of `spec` ("*.txt;*.md", "*.*", "rapor-??.pdf")?
 /// Case-insensitive, like Windows.
 pub fn matches_patterns(spec: &str, name: &str) -> bool {
-    let name: Vec<char> = fold_case(name).chars().collect();
-    spec.split(';').map(|p| fold_case(p.trim())).filter(|p| !p.is_empty()).any(|p| p == "*" || p == "*.*" || glob(&p.chars().collect::<Vec<_>>(), &name))
+    if spec.is_ascii() && name.is_ascii() {
+        let lower = |b: u8| b.to_ascii_lowercase() as char;
+        return spec.split(';').map(str::trim).filter(|p| !p.is_empty())
+            .any(|p| p == "*" || p == "*.*" || glob(p.bytes().map(lower), name.bytes().map(lower)));
+    }
+    with_folded(name, |s| folded_patterns(spec).any(|p| p == "*" || p == "*.*" || glob(p.chars(), s.chars())))
 }
 
-/// '*' any run, '?' one character.
-fn glob(p: &[char], s: &[char]) -> bool {
-    let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
-    while si < s.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
-            pi += 1;
-            si += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = si;
-            pi += 1;
-        } else if let Some(st) = star {
-            pi = st + 1;
-            mark += 1;
-            si = mark;
-        } else {
-            return false;
+/// Keep cursors after the last star so a retry needs no copy of the name or pattern.
+fn glob(mut pattern: impl Iterator<Item = char> + Clone, mut name: impl Iterator<Item = char> + Clone) -> bool {
+    let mut retry = None;
+    let mut ch = name.next();
+    while let Some(c) = ch {
+        match pattern.next() {
+            Some(p) if p == '?' || p == c => ch = name.next(),
+            Some('*') => retry = Some((pattern.clone(), name.clone())),
+            _ => {
+                let Some((p, mark)) = &mut retry else { return false };
+                pattern = p.clone();
+                ch = mark.next();
+                name = mark.clone();
+            }
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    pattern.all(|c| c == '*')
 }
 
 pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
     if needle.is_ascii() && haystack.is_ascii() {
         let n = needle.as_bytes();
         haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
     } else {
-        fold_case(haystack).contains(&fold_case(needle))
+        contains_folded(haystack, &fold_case(needle))
     }
 }
 
@@ -428,17 +371,21 @@ pub fn contains_folded(haystack: &str, folded_needle: &str) -> bool {
     if folded_needle.is_empty() {
         return true;
     }
-    if folded_needle.is_ascii() && haystack.is_ascii() {
+    if haystack.is_ascii() {
         let n = folded_needle.as_bytes();
-        return haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+        return n.is_ascii() && haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
     }
+    with_folded(haystack, |name| name.contains(folded_needle))
+}
+
+fn with_folded(s: &str, test: impl FnOnce(&str) -> bool) -> bool {
     thread_local! {
         static NAME: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     }
     NAME.with(|buf| {
         let mut buf = buf.borrow_mut();
-        fold_case_into(haystack, &mut buf);
-        buf.contains(folded_needle)
+        fold_case_into(s, &mut buf);
+        test(&buf)
     })
 }
 
@@ -446,7 +393,9 @@ pub fn contains_folded(haystack: &str, folded_needle: &str) -> bool {
 /// NFC (macOS APFS/Finder hands out NFD for accented Latin and Arabic Hamza forms while keyboards
 /// send NFC), lowercase, drop the combining dot `"İ".to_lowercase()` produces (so "işlem" finds
 /// "İşlem"), strip Arabic Tashkeel/Tatweel (`\u{0640}`, `\u{064B}..=\u{065F}`, `\u{0670}`), map
-/// Alef Wasla (`ٱ`) to bare Alef (`ا`), and treat dotless `ı` as `i`.
+/// Alef Wasla (`ٱ`) to bare Alef (`ا`), treat dotless `ı` as `i`, and the Greek final sigma
+/// (`ς`) as `σ`: a name in capitals ends in `Σ`, which lowercases to `σ`, while the same word
+/// typed in small letters ends in `ς`, so the two never met.
 pub fn fold_case(s: &str) -> String {
     let mut out = String::new();
     fold_case_into(s, &mut out);
@@ -455,32 +404,35 @@ pub fn fold_case(s: &str) -> String {
 
 /// [`fold_case`] into `out` (its old text goes), for a caller that folds many names with one buffer.
 pub fn fold_case_into(s: &str, out: &mut String) {
-    use unicode_normalization::{IsNormalized, UnicodeNormalization as _, is_nfc_quick};
     out.clear();
-    // (plain ASCII, and a name already composed, which nearly every name made on Windows is, skip the composing: this runs for
-    // every name a filter or a pattern looks at)
     if s.is_ascii() {
         out.push_str(s);
         out.make_ascii_lowercase();
-        return;
+    } else {
+        fold_unicode(s, |c| out.push(c));
     }
-    let composed: std::borrow::Cow<str> = if is_nfc_quick(s.chars()) == IsNormalized::Yes { s.into() } else { s.nfc().collect::<String>().into() };
-    out.extend(
-        composed
-            .chars()
-            .flat_map(char::to_lowercase)
-            .filter(|&c| {
-                c != '\u{307}'
-                    && c != '\u{0640}'
-                    && !('\u{064B}'..='\u{065F}').contains(&c)
-                    && c != '\u{0670}'
-            })
-            .map(|c| match c {
-                'ı' => 'i',
-                '\u{0671}' => 'ا',
-                _ => c,
-            }),
-    );
+}
+
+// Write straight into the caller's String or Vec, even for a decomposed name from macOS.
+fn fold_unicode(s: &str, push: impl FnMut(char)) {
+    use unicode_normalization::{IsNormalized, UnicodeNormalization as _, is_nfc_quick};
+    fn letters(input: impl Iterator<Item = char>, mut push: impl FnMut(char)) {
+        for c in input {
+            match c {
+                '\u{307}' | '\u{0640}' | '\u{064B}'..='\u{065F}' | '\u{0670}' => {}
+                'ı' | 'İ' => push('i'),
+                'ς' => push('σ'),
+                '\u{0671}' => push('ا'),
+                _ if c.is_ascii() => push(c.to_ascii_lowercase()),
+                _ => c.to_lowercase().for_each(&mut push),
+            }
+        }
+    }
+    if is_nfc_quick(s.chars()) == IsNormalized::Yes {
+        letters(s.chars(), push);
+    } else {
+        letters(s.nfc(), push);
+    }
 }
 
 /// [`fold_case`] plus the plain-letter spellings a search box accepts: the Turkish letters count
@@ -495,7 +447,9 @@ pub fn fold_search(s: &str) -> String {
     if s.is_ascii() {
         return s.to_ascii_lowercase();
     }
-    fold_case(s).chars().filter(|c| !unseen_mark(*c)).map(plain_letter).collect()
+    let mut out = String::with_capacity(s.len());
+    fold_unicode(s, |c| if !unseen_mark(c) { out.push(plain_letter(c)); });
+    out
 }
 
 /// [`fold_search`] as the characters a matcher compares, with no text made in between: this runs for every name a search
@@ -505,7 +459,9 @@ pub fn fold_search_chars(s: &str) -> Vec<char> {
     if s.is_ascii() {
         return s.bytes().map(|b| b.to_ascii_lowercase() as char).collect();
     }
-    fold_case(s).chars().filter(|c| !unseen_mark(*c)).map(plain_letter).collect()
+    let mut out = Vec::new();
+    fold_unicode(s, |c| if !unseen_mark(c) { out.push(plain_letter(c)); });
+    out
 }
 
 /// The marks between letters that show nothing: the half-space (U+200C), which Persian is written with and without ("می‌خواهم",
@@ -552,7 +508,7 @@ pub fn typeahead_row(names: &[impl AsRef<str>], typed: &str, from: usize) -> Opt
         return None;
     }
     let start = from % n;
-    (0..n).map(|k| (start + k) % n).find(|&i| fold_case(names[i].as_ref()).starts_with(&needle))
+    (0..n).map(|k| (start + k) % n).find(|&i| with_folded(names[i].as_ref(), |s| s.starts_with(&needle)))
 }
 
 /// The regular expression of a filter text written as `re:<pattern>` (the prefix in any case),
@@ -582,6 +538,14 @@ mod fold_tests {
         assert!(contains_ignore_case("IMG_001.jpg", "ımg"));
         assert!(contains_ignore_case("Şeker.txt", "şek"));
         assert!(!contains_ignore_case("Şeker.txt", "sek"));
+    }
+
+    #[test]
+    fn a_greek_name_is_found_however_its_last_sigma_is_written() {
+        assert!(contains_ignore_case("ΟΔΟΣ.txt", "οδος"));
+        assert!(contains_ignore_case("οδος.txt", "ΟΔΟΣ"));
+        assert!(contains_ignore_case("Σίσυφος.txt", "ΣΊΣΥΦΟΣ"));
+        assert!(!contains_ignore_case("ΟΔΟΣ.txt", "οδον"));
     }
 
     #[test]
@@ -722,6 +686,21 @@ mod tests {
     }
 
     #[test]
+    fn stars_retry_at_character_boundaries_and_question_marks_count_folded_letters() {
+        for (pattern, name, expected) in [
+            ("*ab*?x", "aAbaBCx", true), ("a**b?x", "aBx", false),
+            ("*.md; C?F?.?XT", "Cafe\u{301}.txt", true), ("?é", "aéé", false),
+            ("*界?界", "世界a界b界", true), ("??", "👋", false), ("?*", "", false),
+            (" ; ", "abc", false), ("*.*", "", true),
+        ] {
+            let filter = Filter { patterns: pattern.into(), ..Default::default() };
+            let entry = Entry::new(name, EntryKind::File, 0, 0, 0, 0);
+            assert_eq!(filter.accepts(&entry), expected, "{pattern:?} / {name:?}");
+            assert_eq!(filter.prepare().accepts(&entry), expected, "{pattern:?} / {name:?}");
+        }
+    }
+
+    #[test]
     fn filter_hidden_and_query() {
         let hidden = Entry::new("h", EntryKind::File, 0, 0, 0, attrs::HIDDEN);
         let normal = Entry::new("Rapor.pdf", EntryKind::File, 0, 0, 0, 0);
@@ -739,6 +718,7 @@ mod tests {
             ("İşlem raporu.txt", "işlem"), ("ılık.txt", "ilik"), ("IMG_001.jpg", "ımg"), ("Şeker.txt", "şek"), ("Şeker.txt", "sek"),
             ("cafe\u{0301}.pdf", "café"), ("مُشْرُوعـنا.docx", "مشروعنا"), ("Report.PDF", "port"), ("Report.PDF", "PORT"), ("Çalışma", "A"),
             ("ılık", "I"), ("abc", "\u{307}"), ("abc", "x"), ("", "a"), ("Rapor Şubat.PDF", "ş"), ("Rapor Şubat.PDF", "S"),
+            ("abc", ""), ("", ""),
         ] {
             assert_eq!(contains_folded(h, &fold_case(n)), contains_ignore_case(h, n), "{h:?} / {n:?}");
         }
@@ -802,7 +782,9 @@ mod tests {
             Filter { folders_only: true, ..Default::default() },
             Filter { picks: Picks { exts: ["pdf".to_string(), "jpg".into()].into(), ..Default::default() }, ..Default::default() },
             Filter { picks: Picks { since_ms: Some(1), ..Default::default() }, ..Default::default() },
-            Filter { picks: Picks { sizes: Some((1, 10)), ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { sizes: vec![(1, 10)], ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { exts: ["pdf".to_string()].into(), without_exts: true, ..Default::default() }, ..Default::default() },
+            Filter { picks: Picks { without_folders: true, ..Default::default() }, ..Default::default() },
             Filter { picks: Picks { tagged: Some(Tagged::Names(std::sync::Arc::new(["notes-1.txt".to_string()].into()))), ..Default::default() }, ..Default::default() },
         ];
         for f in &filters {
@@ -826,9 +808,12 @@ mod tests {
         assert_eq!(kept(Picks::default()), [0, 1, 2, 3]);
         assert_eq!(kept(Picks { exts: ["wav".to_string()].into(), ..Default::default() }), [0, 1, 3]);
         assert_eq!(kept(Picks { since_ms: Some(50), ..Default::default() }), [1, 2, 3]);
-        assert_eq!(kept(Picks { sizes: Some((0, 100)), ..Default::default() }), [0, 2, 3]);
+        assert_eq!(kept(Picks { sizes: vec![(0, 100)], ..Default::default() }), [0, 2, 3]);
+        assert_eq!(kept(Picks { exts: ["wav".to_string()].into(), without_exts: true, ..Default::default() }), [2, 3]);
+        assert_eq!(kept(Picks { without_folders: true, ..Default::default() }), [0, 1, 2]);
         let tagged = Some(Tagged::Names(std::sync::Arc::new(["new.png".to_string()].into())));
-        assert_eq!(kept(Picks { tagged, ..Default::default() }), [2, 3]);
+        assert_eq!(kept(Picks { tagged: tagged.clone(), ..Default::default() }), [2, 3]);
+        assert_eq!(kept(Picks { tagged, without_tagged: true, ..Default::default() }), [0, 1, 3]);
     }
 
     /// Filtering a big list in parallel keeps the listing order and never differs from the

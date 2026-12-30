@@ -28,7 +28,7 @@ use windows::Win32::System::Registry::{
 #[cfg(windows)]
 use windows::core::PCWSTR;
 
-use super::{Cancelled, CompressCtx, CompressStats, Progress, collect};
+use super::{Cancelled, CompressCtx, CompressStats, Progress, collect, has_misread, misread};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -217,6 +217,11 @@ fn run_rar(
     }
     // Used for the statistics and the progress total; also validates the sources.
     let items = collect(sources, &[dest.to_path_buf()])?;
+    // `Rar.exe` reads the paths itself, and might pack the item beside the one that was picked (see `exact`): better none than that.
+    let paths = sources.iter().map(PathBuf::as_path).chain([dest]).filter(|p| has_misread(p)).map(|p| p.display().to_string());
+    if let Some(name) = paths.chain(items.iter().filter(|i| i.name.split('/').any(misread)).map(|i| i.name.clone())).next() {
+        bail!(crate::tr::tr("WinRAR “{name}” yerine başka bir öğeyi alabilir: içindeki bir ad nokta ya da boşlukla bitiyor ya da bir aygıtın adı. Adını değiştirin ya da ZIP veya 7z arşivi yapın.").replace("{name}", &name));
+    }
     let total: u64 = items.iter().map(|i| i.size).sum();
     let mut ctx = CompressCtx {
         progress,
@@ -352,6 +357,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// `Rar.exe` would be given the path of "Studio Inc." and read "Studio Inc": it says so instead, wherever the name is.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_windows_misreads_is_not_handed_to_rar() {
+        let d = scratch("dot");
+        for name in ["Studio Inc", "Studio Inc."] {
+            std::fs::create_dir_all(format!(r"\\?\{}", d.join("job").join(name).display())).unwrap();
+        }
+        for src in [d.join("job"), d.join("job").join("Studio Inc.")] {
+            let e = run_rar(Path::new("nonexistent-rar.exe"), &[src], &d.join("x.rar"), 3, None, &mut |_| {}, &|| false).unwrap_err();
+            assert!(format!("{e:#}").contains("Studio Inc.”"), "{e:#}");
+        }
+        let _ = std::fs::remove_dir_all(format!(r"\\?\{}", d.display()));
+    }
+
     #[test]
     fn missing_exe_gives_error_and_no_output() {
         let d = scratch("noexe");
@@ -395,7 +415,7 @@ mod tests {
         let dest = d.join("o.rar");
         let st = compress_rar(&[d.join("p")], &dest, 5, Some("pw"), &mut |_| {}, &|| false).unwrap();
         assert_eq!(st.files, 1);
-        let l = crate::list_with(&dest, &crate::Options { password: Some("pw".into()), ..Default::default() }).unwrap();
+        let l = crate::list_with(&dest, &crate::Options { password: Some("pw".to_owned().into()), ..Default::default() }).unwrap();
         assert!(l.iter().any(|e| e.path.ends_with("a.txt")));
         let _ = std::fs::remove_dir_all(&d);
     }

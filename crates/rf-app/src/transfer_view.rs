@@ -450,6 +450,12 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
         );
     }
 
+    // the dialog in the middle of a window asks: the strip only says what the copy waits for, and does not ask the same thing again
+    // with buttons that cannot be reached behind it (Discord, 2026-12-28)
+    if v.question.is_some() && ops.read(cx).asked_in_dialog(id, cx) {
+        return Some(frame.child(main(t!("Durum Merkezi").to_string()).child(words(waiting_text().to_string(), p.text_secondary))).into_any_element());
+    }
+
     // the copy waits for an answer
     if v.question.is_some() {
         let cancel = {
@@ -799,7 +805,8 @@ mod tests {
                 assert!(question_in_dialog(mode, true, asking_window), "{mode:?}, asking window: {asking_window}");
             }
         }
-        assert!(!crate::settings::Settings::default().conflict_in_dialog, "off by default");
+        assert!(crate::settings::Settings::default().conflict_in_dialog, "on by default (issue 6414)");
+        assert!(!crate::settings::Settings::parse_migrated("conflict_in_dialog = false\n").unwrap().conflict_in_dialog, "turned off stays off");
         // the strip and the card stay: where the progress shows does not depend on the setting
         assert_eq!(surface(StatusBar, true, false), Surface::Strip);
         assert_eq!(surface(FloatingCard, true, false), Surface::Card);

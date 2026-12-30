@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Cursor, Read as _, Write as _};
 
-use crate::doc::{Block, Document, Image, Span};
+use crate::doc::{Block, Document, Image, Level, Span};
 use crate::doc_read::base64_encode;
 use crate::text::{escape_html, page};
 
@@ -21,14 +21,20 @@ fn noun(n: usize) -> String {
 /// The text of spans: a link's address after its words when they differ, hard breaks as line ends.
 fn plain_spans(spans: &[Span]) -> String {
     let mut out = String::new();
-    for s in spans {
-        out.push_str(&s.text);
-        if let Some(url) = &s.link {
-            let bare = url.trim_start_matches("mailto:");
-            if s.text.trim() != bare && !url.starts_with('#') {
-                let _ = write!(out, " ({url})");
-            }
+    // (a link with a bold word in it is several spans: its address stands once, after the last of them)
+    let mut words = String::new();
+    for (i, s) in spans.iter().enumerate() {
+        out.push_str(&s.level.signs(&s.text));
+        let Some(url) = &s.link else { continue };
+        words.push_str(&s.text);
+        if spans.get(i + 1).is_some_and(|next| next.link == s.link) {
+            continue;
         }
+        let bare = url.trim_start_matches("mailto:");
+        if words.trim() != bare && !url.starts_with('#') {
+            let _ = write!(out, " ({url})");
+        }
+        words.clear();
     }
     out
 }
@@ -92,7 +98,7 @@ fn txt_lines(blocks: &[Block], pictures: &mut usize, tight: bool) -> Vec<String>
 fn md_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
-        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~') {
+        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&') {
             out.push('\\');
         }
         out.push(c);
@@ -116,7 +122,17 @@ fn md_escape_start(line: &str) -> String {
     format!("{pad}{rest}")
 }
 
-fn md_span(s: &Span) -> String {
+/// Text above or below the line in HTML's tags, which Markdown takes too.
+fn level_tag(level: Level, text: String) -> String {
+    match level {
+        Level::Line => text,
+        Level::Above => format!("<sup>{text}</sup>"),
+        Level::Below => format!("<sub>{text}</sub>"),
+    }
+}
+
+/// One span as Markdown; `before` and `after` are the characters it stands between.
+fn md_span(s: &Span, before: Option<char>, after: Option<char>) -> String {
     if s.text == "\n" {
         return "\\\n".to_string();
     }
@@ -137,13 +153,36 @@ fn md_span(s: &Span) -> String {
     } else {
         md_escape(&core).replace('\n', "\\\n")
     };
-    if s.bold && s.italic {
+    // Stars mark nothing between a letter and a sign: `**Name:**Ada` shows its stars. HTML's own tags do there, and between two
+    // marked spans, whose stars would run together.
+    let sign = |c: Option<char>| c.is_some_and(|c| !c.is_alphanumeric() && !c.is_whitespace());
+    let letter = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let (first, last) = if s.code { (Some('`'), Some('`')) } else { (core.chars().next(), core.chars().last()) };
+    // (`<sup>` and `<sub>` stand around the marks: they are between two signs)
+    let (before, after) = if s.level == Level::Line { (before, after) } else { (Some('>'), Some('<')) };
+    let beside = s.link.is_none() && ((lead.is_empty() && (before == Some('*') || sign(first) && letter(before))) || (trail.is_empty() && sign(last) && letter(after)));
+    if beside && (s.bold || s.italic) {
+        if s.italic {
+            body = format!("<em>{body}</em>");
+        }
+        if s.bold {
+            body = format!("<strong>{body}</strong>");
+        }
+    } else if s.bold && s.italic {
         body = format!("***{body}***");
     } else if s.bold {
         body = format!("**{body}**");
     } else if s.italic {
         body = format!("*{body}*");
     }
+    if s.strike {
+        // (the same for the two `~`; inside them stand the marks of the look, which are signs too)
+        let marked = s.bold || s.italic || s.code;
+        let (first, last) = (marked || sign(first), marked || sign(last));
+        let beside = s.link.is_none() && ((lead.is_empty() && (before == Some('~') || first && letter(before))) || (trail.is_empty() && last && letter(after)));
+        body = if beside { format!("<del>{body}</del>") } else { format!("~~{body}~~") };
+    }
+    body = level_tag(s.level, body);
     if let Some(url) = &s.link {
         let url = if url.contains([' ', '(', ')']) { format!("<{}>", url.replace('>', "%3E")) } else { url.clone() };
         body = format!("[{body}]({url})");
@@ -152,7 +191,26 @@ fn md_span(s: &Span) -> String {
 }
 
 fn md_spans(spans: &[Span]) -> String {
-    spans.iter().map(md_span).collect()
+    let mut out = String::new();
+    for (i, s) in spans.iter().enumerate() {
+        let after = spans.get(i + 1).and_then(|next| next.text.chars().next());
+        let piece = md_span(s, out.chars().last(), after);
+        out.push_str(&piece);
+    }
+    out
+}
+
+/// A table cell's Markdown with each `|` escaped: one inside a code span or an address would end the cell too, and there it has no
+/// backslash yet.
+fn md_cell_bars(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    for c in cell.chars() {
+        if c == '|' && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// A document as Markdown (GitHub's: tables, task markers are kept as the text they are).
@@ -169,7 +227,13 @@ pub fn markdown(doc: &Document, notes: &mut Vec<String>) -> String {
 
 fn md_lines(blocks: &[Block], pictures: &mut usize, tight: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for b in blocks {
+    // (two lists of one kind with nothing between them are one list in Markdown, unless the second has another mark)
+    let mut other_mark = false;
+    for (i, b) in blocks.iter().enumerate() {
+        other_mark = match (i.checked_sub(1).map(|p| &blocks[p]), b) {
+            (Some(Block::List { ordered: before, .. }), Block::List { ordered, .. }) if before == ordered => !other_mark,
+            _ => false,
+        };
         let lines: Vec<String> = match b {
             Block::Heading(level, s) => vec![format!("{} {}", "#".repeat((*level).clamp(1, 6) as usize), md_spans(s).replace("\\\n", " ").replace('\n', " "))],
             Block::Para(s) => md_spans(s).split('\n').enumerate().map(|(i, l)| if i == 0 || l.is_empty() { md_escape_start(l) } else { md_escape_start(l) }).collect(),
@@ -189,7 +253,7 @@ fn md_lines(blocks: &[Block], pictures: &mut usize, tight: bool) -> Vec<String> 
             }
             Block::Table { rows, .. } => {
                 let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-                let cell = |r: &Vec<Vec<Span>>, i: usize| r.get(i).map(|c| md_spans(c).replace("\\\n", "<br>").replace('\n', "<br>")).unwrap_or_default();
+                let cell = |r: &Vec<Vec<Span>>, i: usize| r.get(i).map(|c| md_cell_bars(&md_spans(c)).replace("\\\n", "<br>").replace('\n', "<br>")).unwrap_or_default();
                 let mut v = Vec::new();
                 for (ri, r) in rows.iter().enumerate() {
                     v.push(format!("| {} |", (0..cols).map(|i| cell(r, i)).collect::<Vec<_>>().join(" | ")));
@@ -202,7 +266,12 @@ fn md_lines(blocks: &[Block], pictures: &mut usize, tight: bool) -> Vec<String> 
             Block::List { ordered, start, items } => {
                 let mut v = Vec::new();
                 for (n, item) in items.iter().enumerate() {
-                    let marker = if *ordered { format!("{}. ", *start as usize + n) } else { "- ".to_string() };
+                    let marker = match (*ordered, other_mark) {
+                        (true, false) => format!("{}. ", *start as usize + n),
+                        (true, true) => format!("{}) ", *start as usize + n),
+                        (false, false) => "- ".to_string(),
+                        (false, true) => "* ".to_string(),
+                    };
                     let mut inner = md_lines(item, pictures, true);
                     // (a list item's first line is written after the marker: its own start needs no escape from the marker's sake)
                     if inner.is_empty() {
@@ -252,6 +321,10 @@ fn html_spans(spans: &[Span]) -> String {
         if s.bold {
             t = format!("<strong>{t}</strong>");
         }
+        if s.strike {
+            t = format!("<del>{t}</del>");
+        }
+        t = level_tag(s.level, t);
         if let Some(url) = s.link.as_ref().filter(|u| safe_href(u)) {
             t = format!("<a href=\"{}\">{t}</a>", escape_html(url));
         }
@@ -409,8 +482,16 @@ impl DocxOut {
         if s.italic {
             props.push_str("<w:i/>");
         }
+        if s.strike {
+            props.push_str("<w:strike/>");
+        }
         if s.code {
             props.push_str("<w:sz w:val=\"20\"/>");
+        }
+        match s.level {
+            Level::Line => {}
+            Level::Above => props.push_str("<w:vertAlign w:val=\"superscript\"/>"),
+            Level::Below => props.push_str("<w:vertAlign w:val=\"subscript\"/>"),
         }
         let rpr = if props.is_empty() { String::new() } else { format!("<w:rPr>{props}</w:rPr>") };
         let mut run = String::new();
@@ -517,6 +598,10 @@ impl DocxOut {
                                 }
                                 Block::List { .. } => self.blocks(std::slice::from_ref(blk), indent, quote, Some((num_id, depth)), out),
                                 other => {
+                                    // (an item that begins with code, a picture or a table shows its bullet on a line of its own)
+                                    if first {
+                                        self.para(&[], &format!("<w:pStyle w:val=\"ListParagraph\"/><w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"{num_id}\"/></w:numPr>", depth.min(8)), false, out);
+                                    }
                                     // (the rest of an item sits under its text)
                                     let under = indent + 360 * (depth + 1) + 360;
                                     self.blocks(std::slice::from_ref(other), under, quote, num, out);
@@ -831,6 +916,16 @@ mod tests {
     }
 
     #[test]
+    fn a_list_item_that_begins_with_code_has_its_bullet_in_word() {
+        let doc = doc_read::markdown("1. one\n2. ```\n   code\n   ```\n3. three\n", None);
+        let bytes = docx(&doc, &mut Vec::new()).unwrap();
+        let mut xml = String::new();
+        zip::ZipArchive::new(Cursor::new(bytes)).unwrap().by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert_eq!(xml.matches("<w:numId ").count(), 3, "{xml}");
+        assert!(xml.find("<w:numId ").unwrap() < xml.find(">code<").unwrap());
+    }
+
+    #[test]
     fn docx_written_by_us_is_read_back_by_us() {
         let d = sample();
         let mut notes = Vec::new();
@@ -851,11 +946,32 @@ mod tests {
     }
 
     #[test]
+    fn two_lists_after_each_other_stay_two_in_markdown() {
+        let list = |ordered: bool, items: [&str; 2]| Block::List { ordered, start: 1, items: items.map(|t| vec![Block::Para(vec![Span::plain(t)])]).into() };
+        let blocks = vec![list(true, ["a", "b"]), list(true, ["c", "d"]), list(true, ["e", "f"]), list(false, ["g", "h"]), list(false, ["i", "j"])];
+        let md = markdown(&Document { blocks, ..Document::default() }, &mut Vec::new());
+        let sizes: Vec<usize> = doc_read::markdown(&md, None).blocks.iter().map(|b| if let Block::List { items, .. } = b { items.len() } else { panic!("{md}") }).collect();
+        assert_eq!(sizes, [2; 5], "{md}");
+    }
+
+    #[test]
     fn markdown_written_by_us_reads_back_the_same() {
         let d = sample();
         let md = markdown(&d, &mut Vec::new());
         let back = doc_read::markdown(&md, None);
         assert_eq!(texts(&d), texts(&back), "{md}");
+    }
+
+    #[test]
+    fn code_with_a_bar_stays_in_its_table_cell_in_markdown() {
+        let code = Span { text: "a | b".into(), code: true, ..Span::default() };
+        let row = |s: Span| vec![vec![s], vec![Span::plain("x | y")]];
+        let doc = Document { blocks: vec![Block::Table { rows: vec![row(Span::plain("h")), row(code)], header: true }], ..Document::default() };
+        let md = markdown(&doc, &mut Vec::new());
+        let back = doc_read::markdown(&md, None);
+        let Block::Table { rows, .. } = &back.blocks[0] else { panic!("{md}") };
+        let text: Vec<String> = rows[1].iter().map(|c| spans_text(c)).collect();
+        assert_eq!(text, ["a | b", "x | y"], "{md}");
     }
 
     #[test]
@@ -869,6 +985,14 @@ mod tests {
     }
 
     #[test]
+    fn a_character_reference_in_a_document_stays_as_written_in_markdown() {
+        let doc = Document { blocks: vec![Block::Para(vec![Span::plain("write &copy; for a & b")])], ..Document::default() };
+        let md = markdown(&doc, &mut Vec::new());
+        let Block::Para(p) = &doc_read::markdown(&md, None).blocks[0] else { panic!("{md}") };
+        assert_eq!(spans_text(p), "write &copy; for a & b", "{md}");
+    }
+
+    #[test]
     fn html_and_txt_carry_the_words() {
         let d = sample();
         let h = html(&d);
@@ -878,6 +1002,12 @@ mod tests {
         let t = txt(&d, &mut Vec::new());
         assert!(t.starts_with("Başlık İğş\n\nBir kalın, eğik ve kod ile bağlantı (https://example.com/a). İkinci satır.\n"), "{t}");
         assert!(t.contains("- iki\n  1. alt bir\n  2. alt iki\n"), "{t}");
+    }
+
+    #[test]
+    fn a_link_with_a_bold_word_gives_its_address_once_in_text() {
+        let doc = doc_read::markdown("See [the **new** docs](https://a.com), [**https**://b.com](https://b.com) and [x](https://c.com)[y](https://d.com).", None);
+        assert_eq!(txt(&doc, &mut Vec::new()), "See the new docs (https://a.com), https://b.com and x (https://c.com)y (https://d.com).\n");
     }
 
     #[test]
@@ -894,5 +1024,74 @@ mod tests {
         let t = txt(&d, &mut notes);
         assert!(t.contains("[red]"));
         assert_eq!(notes, ["1 picture is not carried into plain text"]);
+    }
+
+    #[test]
+    fn crossed_out_words_stay_crossed_out() {
+        let span = |t: &str, bold: bool, strike: bool| Span { text: t.into(), bold, strike, ..Span::default() };
+        let look = |v: &[Span]| -> Vec<(char, bool, bool)> { v.iter().flat_map(|s| s.text.chars().filter(|c| *c != ' ').map(|c| (c, s.bold, s.strike)).collect::<Vec<_>>()).collect() };
+        let first = |d: &Document| match &d.blocks[0] {
+            Block::Para(s) => look(s),
+            other => panic!("{other:?}"),
+        };
+        for spans in [
+            vec![span("Price: ", false, false), span("20 euros", false, true), span(" 15 euros", false, false)],
+            vec![span("one", false, true), span("two", true, true), span("three", false, true)],
+            vec![span("un", false, false), span("(do)", false, true), span("ne", false, false)],
+            vec![span("a", false, false), span("b", true, true), span("c", true, false)],
+        ] {
+            let (d, notes) = (Document { blocks: vec![Block::Para(spans.clone())], ..Document::default() }, &mut Vec::new());
+            let md = markdown(&d, notes);
+            assert_eq!(first(&doc_read::markdown(&md, None)), look(&spans), "{md}");
+            assert_eq!(first(&doc_read::html(&html(&d), None)), look(&spans));
+            assert_eq!(first(&doc_read::docx(&docx(&d, notes).unwrap()).unwrap()), look(&spans));
+        }
+        assert_eq!(first(&doc_read::markdown("~~old~~ <del>**older**</del> new\n", None)), look(&[span("old", false, true), span("older", true, true), span("new", false, false)]));
+        assert_eq!(first(&doc_read::html("<p><s>a</s><strike>b</strike><del>c</del><ins>d</ins></p>", None)), look(&[span("abc", false, true), span("d", false, false)]));
+    }
+
+    #[test]
+    fn raised_and_lowered_text_keeps_its_level() {
+        let span = |t: &str, level: Level| Span { text: t.into(), level, ..Span::default() };
+        let (line, above, below) = (Level::Line, Level::Above, Level::Below);
+        let bold = |t: &str, level: Level| Span { bold: true, ..span(t, level) };
+        let spans_of = |d: &Document| match &d.blocks[0] {
+            Block::Para(s) => s.clone(),
+            other => panic!("{other:?}"),
+        };
+        for (spans, plain) in [
+            (vec![span("10", line), span("2", above), span(" m", line)], "10² m"),
+            (vec![span("H", line), span("2", below), span("O", line)], "H₂O"),
+            (vec![span("10", line), span("-3", above)], "10⁻³"),
+            (vec![span("the 1", line), span("st", above), span(" time", line)], "the 1st time"),
+            (vec![span("text", line), span("1,2", above), span(" and", line)], "text¹,² and"),
+            (vec![bold("x", line), bold("(2)", above), span("y", line)], "x⁽²⁾y"),
+            (vec![span("a", line), Span { strike: true, italic: true, ..span("2", above) }, span("b", line)], "a²b"),
+            (vec![span("a", line), Span { link: Some("https://a.com/".into()), ..span("1", above) }], "a¹ (https://a.com/)"),
+        ] {
+            let (d, notes) = (Document { blocks: vec![Block::Para(spans.clone())], ..Document::default() }, &mut Vec::new());
+            assert_eq!(txt(&d, notes), format!("{plain}\n"));
+            let md = markdown(&d, notes);
+            assert_eq!(spans_of(&doc_read::markdown(&md, None)), spans, "{md}");
+            assert_eq!(spans_of(&doc_read::html(&html(&d), None)), spans);
+            assert_eq!(spans_of(&doc_read::docx(&docx(&d, notes).unwrap()).unwrap()), spans);
+        }
+    }
+
+    #[test]
+    fn bold_words_right_beside_others_stay_bold_in_markdown() {
+        let span = |t: &str, bold: bool, italic: bool| Span { text: t.into(), bold, italic, ..Span::default() };
+        for spans in [
+            vec![span("Name:", true, false), span("Ada", false, false)],
+            vec![span("see", false, false), span("(a)", false, true), span("b", false, false)],
+            vec![span("one", true, false), span("two", false, true), span("three", true, true)],
+            vec![span("un", false, false), span("believ", true, false), span("able", false, false)],
+            vec![span("a ", true, false), span("b", false, true)],
+        ] {
+            let md = markdown(&Document { blocks: vec![Block::Para(spans.clone())], ..Document::default() }, &mut Vec::new());
+            let Block::Para(back) = &doc_read::markdown(&md, None).blocks[0] else { panic!("{md}") };
+            let look = |v: &[Span]| -> Vec<(char, bool, bool)> { v.iter().flat_map(|s| s.text.chars().filter(|c| *c != ' ').map(|c| (c, s.bold, s.italic)).collect::<Vec<_>>()).collect() };
+            assert_eq!(look(back), look(&spans), "{md}");
+        }
     }
 }

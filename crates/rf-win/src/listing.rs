@@ -86,18 +86,43 @@ fn joined_target(dir: &Path, target: std::path::PathBuf) -> std::path::PathBuf {
 /// While it lives, this thread is shown Cloud Files placeholders as they are. Windows hides their reparse point and its tag from a
 /// program that does not ask, so a file of a connected OneDrive read as an ordinary one and the sync status column went away.
 /// For the listing only: everything else keeps seeing plain files.
+///
+/// The call is asked for by name while the program runs and is not linked into it. It arrived with Windows 10 1709. A linked name
+/// that an older Windows does not have stops the whole program before it opens (issue 7089: Windows 10 LTSB 1607). Such a Windows
+/// has no Cloud Files placeholders either. There is nothing to expose there and the listing goes on as it is.
 struct SeePlaceholders(i8);
 
-#[link(name = "ntdll")]
+type SetPlaceholderMode = unsafe extern "system" fn(i8) -> i8;
+
+#[link(name = "kernel32")]
 unsafe extern "system" {
-    fn RtlSetThreadPlaceholderCompatibilityMode(mode: i8) -> i8;
+    fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> Option<SetPlaceholderMode>;
+}
+
+/// The placeholder mode call of this Windows. Nothing on a Windows too old to have it. Asked once.
+fn set_placeholder_mode() -> Option<SetPlaceholderMode> {
+    static SET: std::sync::OnceLock<Option<SetPlaceholderMode>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let ntdll = crate::wide::wide("ntdll.dll");
+        // SAFETY: ntdll stands in every process and both names end with a NUL. The call found this way takes and returns a mode
+        // by value for the calling thread only.
+        unsafe {
+            let module = GetModuleHandleW(ntdll.as_ptr());
+            if module.is_null() {
+                None
+            } else {
+                GetProcAddress(module, c"RtlSetThreadPlaceholderCompatibilityMode".as_ptr().cast())
+            }
+        }
+    })
 }
 
 impl SeePlaceholders {
     fn new() -> Self {
         const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
-        // SAFETY: takes and returns a mode by value, for the calling thread only
-        Self(unsafe { RtlSetThreadPlaceholderCompatibilityMode(PHCM_EXPOSE_PLACEHOLDERS) })
+        // (nothing found means no earlier mode to go back to, as a negative answer from the call itself does)
+        Self(set_placeholder_mode().map_or(-1, |set| unsafe { set(PHCM_EXPOSE_PLACEHOLDERS) }))
     }
 }
 
@@ -105,8 +130,10 @@ impl Drop for SeePlaceholders {
     fn drop(&mut self) {
         // (a negative answer is an error: there is no earlier mode to go back to)
         if self.0 >= 0 {
-            // SAFETY: as above
-            unsafe { RtlSetThreadPlaceholderCompatibilityMode(self.0) };
+            if let Some(set) = set_placeholder_mode() {
+                // SAFETY: as above
+                unsafe { set(self.0) };
+            }
         }
     }
 }
@@ -117,10 +144,50 @@ fn list_dir_here(
     cancelled: &dyn Fn() -> bool,
     on_batch: &mut dyn FnMut(Vec<Entry>),
 ) -> Result<usize, ListError> {
+    let network = crate::localized::is_network(dir);
     // a sleeping or switched-off server: said in two seconds, not after Windows' own SMB timeout (21 s and more)
-    if crate::localized::is_network(dir) && crate::netprobe::server_of(dir).is_some_and(|s| !crate::netprobe::answers(&s)) {
+    if network && crate::netprobe::server_of(dir).is_some_and(|s| !crate::netprobe::answers(&s)) {
         return Err(ListError::ServerSilent);
     }
+    if !network {
+        return look_through(dir, batch_size, cancelled, on_batch, true);
+    }
+    // A Synology NAS answered the first look at a folder with "invalid name", "invalid handle" or "nothing here", and the same folder
+    // opened when it was asked for again (issue 7641). So a network folder is asked twice before such an answer is shown.
+    let mut given = false;
+    let first = look_through(dir, batch_size, cancelled, &mut |b| { given = true; on_batch(b) }, false);
+    if given || cancelled() || !asks_the_share_again(&first) {
+        return first;
+    }
+    if first.is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    let second = look_through(dir, batch_size, cancelled, on_batch, true);
+    if let (Err(e), Ok(_)) = (&first, &second) {
+        log::warn!("listing: a network folder answered \"{e}\" first and opened at the second look");
+    }
+    second
+}
+
+/// Whether what a share said about a folder is asked for once more: an answer that can be a passing one, or nothing in it.
+fn asks_the_share_again(first: &Result<usize, ListError>) -> bool {
+    matches!(first, Ok(0) | Err(ListError::NotFound | ListError::InvalidName | ListError::Os(_)))
+}
+
+/// The Win32 code of a failed call. Taken from the error itself: making it asks COM for details, and `GetLastError` after that can
+/// be another call's.
+fn win32_code(e: &windows::core::Error) -> u32 {
+    e.code().0 as u32 & 0xFFFF
+}
+
+/// One look through `dir`. `last`: no other look follows, so what was read before a failure is handed over.
+fn look_through(
+    dir: &Path,
+    batch_size: usize,
+    cancelled: &dyn Fn() -> bool,
+    on_batch: &mut dyn FnMut(Vec<Entry>),
+    last: bool,
+) -> Result<usize, ListError> {
     let _see = SeePlaceholders::new();
     let mut pattern = long_path(dir);
     pattern.pop(); // NUL
@@ -143,21 +210,18 @@ fn list_dir_here(
     };
     let handle = match handle {
         Ok(h) => h,
-        Err(_) => {
-            let err = unsafe { GetLastError() };
+        Err(e) => {
+            let err = win32_code(&e);
             // Some volumes do not answer the quick form of this call (basic records, large fetch) and say "no more files" or "bad
             // parameter" for a root that does hold files: the roots of E: and F: on a Windows 10 PC opened as "Listing error code
             // 18" while their folders opened by path (issue 3729). Asked once more the plain way before anything is concluded.
-            if !asks_again_plainly(err.0) {
-                return classify_find_failure(dir, err.0);
+            if !asks_again_plainly(err) {
+                return classify_find_failure(dir, err);
             }
             let again = unsafe { FindFirstFileExW(PCWSTR(pattern.as_ptr()), FindExInfoStandard, &mut data as *mut _ as *mut _, FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0)) };
             match again {
                 Ok(h) => h,
-                Err(_) => {
-                    let err = unsafe { GetLastError() };
-                    return classify_find_failure(dir, err.0);
-                }
+                Err(e) => return classify_find_failure(dir, win32_code(&e)),
             }
         }
     };
@@ -189,18 +253,20 @@ fn list_dir_here(
                 }
             }
         }
-        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_NO_MORE_FILES {
+        if let Err(e) = unsafe { FindNextFileW(handle, &mut data) } {
+            let err = win32_code(&e);
+            if err == ERROR_NO_MORE_FILES.0 {
                 break Ok(());
             }
-            break Err(ListError::Os(err.0));
+            break Err(ListError::Os(err));
         }
     };
     unsafe {
         let _ = FindClose(handle);
     }
-    if !batch.is_empty() {
+    // (nothing handed over yet and another look to come: that one starts from the beginning)
+    let again = !last && total == 0 && result.is_err();
+    if !batch.is_empty() && !again {
         total += batch.len();
         on_batch(batch);
     }
@@ -517,6 +583,21 @@ mod tests {
         }
     }
 
+    /// Issue 7641: a passing answer of a share is asked for again, a plain one is not; the code is the failed call's own.
+    #[test]
+    fn a_share_is_asked_again_only_after_an_answer_that_can_pass() {
+        use super::{asks_the_share_again, win32_code};
+        for again in [Ok(0), Err(ListError::NotFound), Err(ListError::InvalidName), Err(ListError::Os(6))] {
+            assert!(asks_the_share_again(&again), "{again:?}");
+        }
+        for plain in [Ok(3), Err(ListError::AccessDenied), Err(ListError::NetworkPath), Err(ListError::ServerSilent), Err(ListError::Cancelled)] {
+            assert!(!asks_the_share_again(&plain), "{plain:?}");
+        }
+        for code in [2, 6, 18, 123, 267] {
+            assert_eq!(win32_code(&windows::core::Error::from(windows::core::HRESULT::from_win32(code))), code);
+        }
+    }
+
     /// Issue 1834: a blank disc's root lists as empty, not as "List error (code 1)"; only a drive's root, since the same code
     /// elsewhere is a real error.
     #[test]
@@ -698,6 +779,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(listed.ok(), Some(1));
         assert!(seen.iter().any(|e| &*e.name == "inside.txt"));
+    }
+
+    /// Issue 7089: the placeholder mode call is found by name while the program runs and is not linked into it. A Windows too old
+    /// to have the call must still start. This Windows has it so the lookup finds it and the guard can be made and dropped.
+    #[test]
+    fn the_placeholder_mode_call_is_found_by_name() {
+        assert!(set_placeholder_mode().is_some());
+        let _see = SeePlaceholders::new();
     }
 
     #[test]

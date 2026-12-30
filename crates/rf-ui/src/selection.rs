@@ -106,7 +106,8 @@ fn plain_unit(text: &str, at: usize, clicks: usize) -> Range<usize> {
     }).unwrap_or(at..at)
 }
 
-struct Block {
+#[derive(Clone)]
+pub(crate) struct Block {
     id: GlobalElementId,
     hit: Hitbox,
     content: Content,
@@ -300,6 +301,34 @@ impl Selection {
         self.register(id, hit, Content::Custom(block))
     }
 
+    /// How many blocks this frame has so far, and a copy of those after the first `from`.
+    pub(crate) fn len(&self) -> usize { self.state.borrow().blocks.len() }
+    pub(crate) fn since(&self, from: usize) -> Vec<Block> { self.state.borrow().blocks[from..].to_vec() }
+
+    /// Blocks of an earlier frame that are out of sight now and were not laid out again. They keep their place in the reading
+    /// order, for Select All, Copy and the jump to a footnote.
+    pub(crate) fn keep(&self, blocks: &[Block], moved: Point<Pixels>, mask: &ContentMask<Pixels>) {
+        self.state.borrow_mut().blocks.extend(blocks.iter().map(|b| {
+            let mut b = b.clone();
+            b.hit.bounds.origin += moved;
+            b.hit.content_mask = mask.clone();
+            b
+        }));
+    }
+
+    /// The blocks after the first `from` for a screen reader: the nodes their own elements would give it, without their layout.
+    pub(crate) fn read_out(&self, from: usize, window: &mut Window, cx: &mut App) {
+        for index in from..self.len() {
+            let (id, bounds) = {
+                let b = &self.state.borrow().blocks[index];
+                (b.id.last().cloned(), b.hit.bounds)
+            };
+            let mut node = Unseen { id, size: bounds.size, text: Registration { state: self.state.clone(), index } }.into_any_element();
+            node.layout_as_root(AvailableSpace::min_size(), window, cx);
+            node.prepaint_at(bounds.origin, window, cx);
+        }
+    }
+
     fn begin(&self, block: usize, p: Point<Pixels>, clicks: usize, shift: bool, window: &mut Window) {
         self.state.borrow_mut().press(block, p, clicks, shift);
         window.refresh();
@@ -423,6 +452,32 @@ impl Registration {
         let range = state.span.as_ref()?.range(self.index, text.len())?;
         text.get(range.clone()).map(|_| range)
     }
+}
+
+/// A block out of sight, as the accessibility tree has it (see [`Selection::read_out`]).
+struct Unseen {
+    id: Option<ElementId>,
+    size: Size<Pixels>,
+    text: Registration,
+}
+
+impl Element for Unseen {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> { self.id.clone() }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+    fn a11y_role(&self) -> Option<Role> { Some(Role::Document) }
+    fn a11y_synthetic_children(&mut self, _: &mut (), builder: &mut A11ySubtreeBuilder) { self.text.accessible(builder); }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size = self.size.map(Into::into);
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut Window, _: &mut App) {}
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), _: &mut Window, _: &mut App) {}
 }
 
 // Only the two active endpoints survive the frame. Keep their identity and

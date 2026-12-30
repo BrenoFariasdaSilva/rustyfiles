@@ -147,6 +147,7 @@ pub fn unregister_host() {
 }
 
 /// A browser the extension can be loaded into by hand: its name and its program.
+#[derive(Clone)]
 pub struct Browser {
     pub name: &'static str,
     pub exe: PathBuf,
@@ -159,18 +160,36 @@ pub fn browsers() -> Vec<Browser> {
     // Yandex Browser, Vivaldi, Opera and Opera GX read the hosts from Chromium's and Chrome's keys (both in [`HOST_KEYS`]; their
     // DLLs name those two, and each one's extension said "Connected" in a profile of its own), so they only lacked a button here.
     // Yandex Browser's program is plain `browser.exe`.
-    const KNOWN: [(&str, &str, Option<&str>); 6] = [
-        ("Chrome", "chrome.exe", None),
-        ("Edge", "msedge.exe", None),
-        ("Brave", "brave.exe", None),
-        ("Yandex Browser", "browser.exe", Some("yandex")),
-        ("Vivaldi", "vivaldi.exe", None),
-        ("Opera", "opera.exe", None),
+    // The last one is where the browser's own setup puts it, under one of [`install_roots`].
+    const KNOWN: [(&str, &str, Option<&str>, &str); 6] = [
+        ("Chrome", "chrome.exe", None, r"Google\Chrome\Application"),
+        ("Edge", "msedge.exe", None, r"Microsoft\Edge\Application"),
+        ("Brave", "brave.exe", None, r"BraveSoftware\Brave-Browser\Application"),
+        ("Yandex Browser", "browser.exe", Some("yandex"), r"Yandex\YandexBrowser\Application"),
+        ("Vivaldi", "vivaldi.exe", None, r"Vivaldi\Application"),
+        ("Opera", "opera.exe", None, r"Programs\Opera"),
     ];
+    let roots = install_roots();
     KNOWN
         .iter()
-        .filter_map(|&(name, exe, folder)| app_path(exe).filter(|p| in_folder(p, folder)).map(|exe| Browser { name: opera_name(name, &exe), exe }))
+        .filter_map(|&(name, exe, folder, home)| {
+            let places = app_paths(exe).into_iter().chain(roots.iter().map(|r| r.join(home).join(exe)));
+            first_program(places, folder, |p| p.is_file()).map(|exe| Browser { name: opera_name(name, &exe), exe })
+        })
         .collect()
+}
+
+/// The first of `places` that is there and is the browser meant (see `folder` in [`browsers`]). Pure.
+///
+/// WHY not simply the first entry: a browser installed for the user and later for the whole PC leaves the user's old "App Paths"
+/// entry behind, and it hid the one that works (Discord, 2026-12-26: Brave in Program Files was "not found").
+fn first_program(places: impl IntoIterator<Item = PathBuf>, folder: Option<&str>, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    places.into_iter().find(|p| in_folder(p, folder) && is_file(p))
+}
+
+/// The folders programs are installed into: the PC's two and the user's own.
+fn install_roots() -> Vec<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect()
 }
 
 /// Opera GX is `opera.exe` too, and Windows keeps one entry for the name: the one installed last. Its folder tells which. Pure.
@@ -183,20 +202,20 @@ fn in_folder(path: &Path, folder: Option<&str>) -> bool {
     folder.is_none_or(|f| path.components().any(|c| c.as_os_str().to_string_lossy().to_lowercase().starts_with(f)))
 }
 
-/// A program's path from Windows' "App Paths" (the user's entry first, then the machine's), when the file is there.
+/// A program's paths from Windows' "App Paths": the user's entry first, then the machine's. Not looked at whether they are there.
 #[cfg(windows)]
-fn app_path(exe: &str) -> Option<PathBuf> {
+fn app_paths(exe: &str) -> Vec<PathBuf> {
     let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
     [windows_registry::CURRENT_USER, windows_registry::LOCAL_MACHINE]
         .iter()
-        .find_map(|root| root.open(&key).ok()?.get_string("").ok())
+        .filter_map(|root| root.open(&key).ok()?.get_string("").ok())
         .map(|p| PathBuf::from(p.trim().trim_matches('"')))
-        .filter(|p| p.is_file())
+        .collect()
 }
 
 #[cfg(not(windows))]
-fn app_path(_exe: &str) -> Option<PathBuf> {
-    None
+fn app_paths(_exe: &str) -> Vec<PathBuf> {
+    Vec::new()
 }
 
 /// hyperdownload's own window program, beside its engine, when the installed version has one (0.3 and later).
@@ -307,7 +326,8 @@ impl Rpc {
         let mut p = vec![json!(format!("token:{}", self.token))];
         p.extend(params);
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": p });
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
+        // (never through a proxy: with HTTP_PROXY or ALL_PROXY set, a call to this PC went to the proxy and the add-on "did not start")
+        let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
         let resp = agent
             .post(&format!("http://127.0.0.1:{}/jsonrpc", self.port))
             .header("Content-Type", "application/json")
@@ -328,8 +348,21 @@ fn read_rpc(dir: &Path) -> Option<Rpc> {
 }
 
 fn answers(r: &Rpc) -> bool {
-    r.call("aria2.getVersion", vec![]).is_ok()
+    is_there(&r.call("aria2.getVersion", vec![]))
 }
+
+/// One too busy to answer in time is there too: taken for a dead one, its `rpc.json` was removed and nobody found it any more.
+fn is_there(answer: &Result<Value, String>) -> bool {
+    answer.as_ref().map_or_else(|e| e.starts_with("timeout"), |_| true)
+}
+
+/// Whether the add-on's answer says that it knows no download of that id (any more).
+fn is_forgotten(error: &str) -> bool {
+    error.eq_ignore_ascii_case("no such download")
+}
+
+/// How long an add-on that does not answer is asked before it is looked for anew.
+const GONE_AFTER: Duration = Duration::from_secs(5);
 
 /// The running add-on, if it is running (it is not started: a page that only looks must not start it). Blocking: off the UI thread.
 pub fn running() -> Option<Rpc> {
@@ -386,13 +419,28 @@ pub fn connect() -> Result<Rpc, Unavailable> {
     cmd.env_remove("RUSTYFILES_CONFIG_DIR");
     cmd.spawn().map_err(|e| Unavailable::NoAnswer(format!("{}: {e}", exe.display())))?;
     let until = Instant::now() + Duration::from_secs(15);
+    let mut refused = None;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(150));
-        if let Some(r) = read_rpc(&dir).filter(answers) {
-            return Ok(r);
+        if let Some(r) = read_rpc(&dir) {
+            let answer = r.call("aria2.getVersion", vec![]);
+            if is_there(&answer) {
+                return Ok(r);
+            }
+            refused = answer.err();
         }
     }
-    Err(Unavailable::NoAnswer("hyperdownload did not start".into()))
+    Err(Unavailable::NoAnswer(not_reached(refused.as_deref())))
+}
+
+/// What is said after the wait. The add-on writes `rpc.json` once it listens, so with a `refused` answer it did start and something on
+/// this PC stands between (a program that changes connections did, Discord 2026-12-28): "did not start" alone sent people looking for
+/// the wrong thing. Pure.
+fn not_reached(refused: Option<&str>) -> String {
+    match refused {
+        Some(e) => format!("hyperdownload started, but rustyfiles cannot reach it on 127.0.0.1 ({e}). A VPN, a proxy or a DPI bypass program may be in the way."),
+        None => "hyperdownload did not start".into(),
+    }
 }
 
 /// Downloads in progress by their unfinished file (`<file>.hdpart`): the share done, for that file's icon in its folder.
@@ -462,12 +510,12 @@ pub fn seen(v: &Value) -> Seen {
 pub fn label_of(url: &str) -> String {
     if url.starts_with("magnet:") {
         if let Some(dn) = url.split(['?', '&']).find_map(|kv| kv.strip_prefix("dn=")) {
-            return dn.replace('+', " ");
+            return crate::bookmarks::percent_decode(&dn.replace('+', " "));
         }
         return "magnet".into();
     }
     let no_query = url.split(['?', '#']).next().unwrap_or(url);
-    no_query.rsplit('/').find(|s| !s.is_empty()).unwrap_or(url).to_string()
+    crate::bookmarks::percent_decode(no_query.rsplit('/').find(|s| !s.is_empty()).unwrap_or(url))
 }
 
 /// Whether a text is a link HyperDownload takes (http, https, magnet).
@@ -563,6 +611,16 @@ pub fn download_torrent(file: PathBuf, dir: PathBuf, cx: &mut gpui::App) {
     download_source(Source::TorrentFile(file), dir, cx)
 }
 
+/// Whether a download was paused (`true`) or resumed elsewhere, from what the add-on said the last time and says now. Only a change
+/// counts: right after the card's own button the answer can still be the old one. Pure.
+fn changed_elsewhere(last: &str, now: &str, paused: bool) -> Option<bool> {
+    match now {
+        "paused" if !paused && last != now => Some(true),
+        "active" | "waiting" if paused && last == "paused" => Some(false),
+        _ => None,
+    }
+}
+
 pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
     let label = match &source {
         Source::Link(u) => label_of(u),
@@ -611,7 +669,7 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
         title,
         move |t: Arc<rf_win::fileops::Tracker>| {
             let card = card_of_thread;
-            let rpc = match connect() {
+            let mut rpc = match connect() {
                 Ok(r) => r,
                 Err(Unavailable::NotInstalled) => anyhow::bail!("{}", crate::t!("hyperdownload kurulu değil: Ayarlar › Eklentiler'den kurabilirsiniz")),
                 Err(Unavailable::NoAnswer(e)) => anyhow::bail!("{e}"),
@@ -628,11 +686,14 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
             .map_err(anyhow::Error::msg)?;
             let gid = gid.as_str().unwrap_or_default().to_string();
             let mut paused = false;
+            let mut last_status = String::new();
             let mut asked = false;
             let mut offered = false;
             let mut told_start = false;
             let mut watch_path: Option<(PathBuf, String, usize)> = None;
             let mut mark = PartMark(None);
+            // since when the add-on has not answered
+            let mut silent: Option<Instant> = None;
             loop {
                 std::thread::sleep(Duration::from_millis(300));
                 if t.cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -642,11 +703,38 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
                 }
                 let want_pause = t.paused.load(std::sync::atomic::Ordering::Relaxed);
                 if want_pause != paused {
-                    let _ = rpc.call(if want_pause { "aria2.pause" } else { "aria2.unpause" }, vec![json!(gid)]);
-                    paused = want_pause;
+                    // (asked again the next time round when it did not get through)
+                    if rpc.call(if want_pause { "aria2.pause" } else { "aria2.unpause" }, vec![json!(gid)]).is_ok() {
+                        paused = want_pause;
+                    }
                 }
-                let Ok(v) = rpc.call("aria2.tellStatus", vec![json!(gid)]) else { continue };
+                let v = match rpc.call("aria2.tellStatus", vec![json!(gid)]) {
+                    Ok(v) => v,
+                    // taken off its list elsewhere (its own window, another rustyfiles): the card went on "downloading" for ever
+                    // (issue 7580)
+                    Err(e) if is_forgotten(&e) => return Ok(false),
+                    Err(_) => {
+                        // It ended, or was started again with another port and secret: the card asked the old one for ever.
+                        let since = *silent.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= GONE_AFTER {
+                            match running() {
+                                Some(r) => rpc = r,
+                                None => anyhow::bail!("{}", crate::t!("hyperdownload kapandı")),
+                            }
+                            silent = None;
+                        }
+                        continue;
+                    }
+                };
+                silent = None;
                 let s = seen(&v);
+                // paused or resumed on the Downloads page or in the add-on's own window: the card says so too, and its button does the
+                // right thing (it went on showing "downloading", and its first click paused what was paused)
+                if let Some(now) = changed_elsewhere(&last_status, &s.status, paused) {
+                    let _ = t.paused.compare_exchange(paused, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+                    paused = now;
+                }
+                last_status.clone_from(&s.status);
                 t.bytes.set(s.done, s.total.max(s.done));
                 // the card shows this same speed as the Downloads page (issue 5687)
                 t.bytes.report_speed(s.speed);
@@ -788,6 +876,17 @@ mod tests {
 
     /// A download taken from the browser keeps its address, not its GID; a link or a torrent file keeps what it was started with.
     #[test]
+    fn a_browsers_old_entry_does_not_hide_the_one_that_is_there() {
+        let (old, new) = (PathBuf::from("/user/BraveSoftware/brave.exe"), PathBuf::from("/pc/BraveSoftware/brave.exe"));
+        let there = |p: &std::path::Path| p.starts_with("/pc");
+        assert_eq!(super::first_program([old.clone(), new.clone()], None, there), Some(new.clone()));
+        assert_eq!(super::first_program([old.clone()], None, there), None);
+        // `browser.exe` of another program is not Yandex Browser, and the next place is still looked at
+        let yandex = PathBuf::from("/pc/Yandex/YandexBrowser/browser.exe");
+        assert_eq!(super::first_program([PathBuf::from("/pc/Other/browser.exe"), yandex.clone()], Some("yandex"), there), Some(yandex));
+    }
+
+    #[test]
     fn a_download_from_the_browser_keeps_its_address_not_its_id() {
         let status = json!({ "files": [{ "uris": [{ "uri": "https://example.com/a/photo.jpg", "status": "used" }] }] });
         let follow = Source::Follow("0000000000000006".into());
@@ -837,6 +936,27 @@ mod tests {
     }
 
     #[test]
+    fn an_add_on_that_started_but_cannot_be_reached_says_so() {
+        assert_eq!(not_reached(None), "hyperdownload did not start");
+        let text = not_reached(Some("io: Connection refused"));
+        assert!(text.contains("started, but") && text.contains("io: Connection refused"), "{text}");
+    }
+
+    #[test]
+    fn a_busy_add_on_is_not_taken_for_a_dead_one() {
+        assert!(super::is_there(&Ok(serde_json::json!({ "version": "1.37.0" }))));
+        assert!(super::is_there(&Err(ureq::Error::Timeout(ureq::Timeout::Global).to_string())));
+        assert!(!super::is_there(&Err(ureq::Error::ConnectionFailed.to_string())));
+    }
+
+    #[test]
+    fn a_download_the_add_on_forgot_is_told_from_one_that_cannot_be_asked_about_now() {
+        assert!(super::is_forgotten("no such download"));
+        assert!(!super::is_forgotten(&ureq::Error::Timeout(ureq::Timeout::Global).to_string()));
+        assert!(!super::is_forgotten(&ureq::Error::ConnectionFailed.to_string()));
+    }
+
+    #[test]
     fn base64_is_the_standard_one() {
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"f"), "Zg==");
@@ -873,6 +993,16 @@ mod tests {
         assert_eq!(label_of("https://example.com/files/a.zip?x=1"), "a.zip");
         assert_eq!(label_of("magnet:?xt=urn:btih:abc&dn=Big+Buck+Bunny"), "Big Buck Bunny");
     }
+
+    /// A link writes a space or a letter outside English as `%xx`: the card said "My%20Report%20%C3%BC.pdf".
+    #[test]
+    fn a_links_name_is_shown_with_its_letters_not_their_codes() {
+        assert_eq!(label_of("https://example.com/files/My%20Report%20%C3%BC.pdf?x=1"), "My Report ü.pdf");
+        assert_eq!(label_of("magnet:?xt=urn:btih:abc&dn=Big%20Buck%20Bunny%202%2B"), "Big Buck Bunny 2+");
+        assert_eq!(label_of("magnet:?xt=urn:btih:abc&dn=%D0%A4%D0%B8%D0%BB%D1%8C%D0%BC"), "Фильм");
+        // a `+` in a file's address is a plus, and a lone `%` is itself
+        assert_eq!(label_of("https://example.com/C++%20notes%20100%.txt"), "C++ notes 100%.txt");
+    }
 }
 
 /// Manual, end to end: the add-on installed from a zip (`HD_TEST_ZIP`, a zip with hyperdownload.exe), started by `connect`, a file
@@ -894,7 +1024,7 @@ mod e2e {
         // the add-on, installed as the Add-ons page does it
         use sha2::Digest;
         let sha: String = sha2::Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = crate::addons::AddonInfo { id: ID.into(), name: "hyperdownload".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new(), uninstall: None };
+        let mut info = crate::addons::AddonInfo { id: ID.into(), name: "hyperdownload".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, locales: Default::default(), screenshots: Vec::new(), uninstall: None };
         info.files.insert(crate::addons::arch().into(), crate::addons::FileRef { url: zip.display().to_string(), sha256: sha, size: 0 });
         crate::addons::install(&info, &|_, _| {}, &|| false).unwrap();
         // a server: 3 MB with ranges
@@ -951,5 +1081,20 @@ mod e2e {
         std::thread::sleep(Duration::from_millis(800));
         unsafe { std::env::remove_var("RUSTYFILES_CONFIG_DIR") };
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_card_follows_a_pause_made_elsewhere_and_not_its_own() {
+        // paused and resumed on the page
+        assert_eq!(changed_elsewhere("active", "paused", false), Some(true));
+        assert_eq!(changed_elsewhere("paused", "active", true), Some(false));
+        assert_eq!(changed_elsewhere("paused", "waiting", true), Some(false));
+        // it was paused before the card was made
+        assert_eq!(changed_elsewhere("", "paused", false), Some(true));
+        // the card's own button, before and after the add-on says so
+        assert_eq!(changed_elsewhere("active", "active", true), None);
+        assert_eq!(changed_elsewhere("active", "paused", true), None);
+        assert_eq!(changed_elsewhere("paused", "paused", false), None);
+        assert_eq!(changed_elsewhere("active", "complete", false), None);
     }
 }

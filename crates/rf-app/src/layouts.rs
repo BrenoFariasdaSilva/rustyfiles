@@ -136,6 +136,7 @@ const MAX: usize = 4000;
 enum WriteJob {
     Order(std::path::PathBuf, (bool, bool), (bool, bool)),
     ForgetFolders(std::path::PathBuf),
+    Rename(std::path::PathBuf, HashMap<String, String>),
     Scopes(std::path::PathBuf, crate::layout_scopes::Edit),
     Layouts(std::path::PathBuf, HashMap<String, FolderLayout>),
     Columns(std::path::PathBuf, HashMap<String, crate::settings::ColumnPrefs>),
@@ -147,7 +148,7 @@ enum WriteJob {
 // separate processes. Lock a stable sidecar across read, merge and rename.
 fn write_job(job: WriteJob) -> Result<(), String> {
     let path = match &job {
-        WriteJob::Order(p, ..) | WriteJob::Scopes(p, _) | WriteJob::Layouts(p, _)
+        WriteJob::Order(p, ..) | WriteJob::Rename(p, _) | WriteJob::Scopes(p, _) | WriteJob::Layouts(p, _)
         | WriteJob::Columns(p, _) | WriteJob::FolderDefaults(p, _) | WriteJob::Folds(p, _) | WriteJob::ForgetFolders(p) => p,
     };
     if let Some(dir) = path.parent() {
@@ -181,6 +182,14 @@ fn write_job(job: WriteJob) -> Result<(), String> {
                 record.insert("dirs_first".into(), (*dirs).into());
                 record.insert("files_first".into(), (*files).into());
             }
+            serde_json::to_vec(&records)
+        }
+        WriteJob::Rename(_, pairs) => {
+            // Move the latest records under the same lock as saves from other processes.
+            let Some(bytes) = bytes else { return Ok(()) };
+            let mut records: HashMap<String, serde_json::Value> =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if !rekey(&mut records, pairs) { return Ok(()) }
             serde_json::to_vec(&records)
         }
         WriteJob::ForgetFolders(_) => {
@@ -253,6 +262,57 @@ fn file() -> Option<std::path::PathBuf> {
 
 fn key(p: &Path) -> String {
     p.to_string_lossy().trim_end_matches('\\').to_lowercase()
+}
+
+/// What the app remembers of a folder's look (its layout, columns, default for its subfolders and folded groups) goes along when it is
+/// renamed or moved, with that of the folders inside it. `pairs` are the (old, new) paths of one command.
+pub fn follow(cx: &mut App, pairs: &[(std::path::PathBuf, std::path::PathBuf)]) {
+    let pairs: HashMap<String, String> = pairs.iter().map(|(from, to)| (key(from), key(to))).filter(|(from, to)| from != to).collect();
+    if pairs.is_empty() {
+        return;
+    }
+    let layouts = store(cx);
+    if rekey_pending(&mut layouts.map, &mut layouts.dirty, &pairs) && let Some(path) = file() {
+        write_later(WriteJob::Rename(path, pairs.clone()));
+    }
+    let columns = columns_store(cx);
+    if rekey_pending(&mut columns.map, &mut columns.dirty, &pairs) && let Some(path) = columns_file() {
+        write_later(WriteJob::Rename(path, pairs.clone()));
+    }
+    if rekey(&mut defaults_store(cx).map, &pairs) {
+        write_defaults_later(cx);
+    }
+    if rekey(&mut folds_store(cx).map, &pairs) {
+        write_folds_later(cx);
+    }
+}
+
+// A sort or column change can still be waiting for its timer when the folder moves.
+// Keep the timer, but have it read those changes under their new names.
+fn rekey_pending<V>(map: &mut HashMap<String, V>, dirty: &mut HashSet<String>, pairs: &HashMap<String, String>) -> bool {
+    if !rekey(map, pairs) { return false }
+    *dirty = dirty.drain().map(|k| new_key(&k, pairs).unwrap_or(k)).collect();
+    true
+}
+
+fn new_key(k: &str, pairs: &HashMap<String, String>) -> Option<String> {
+    let mut at = k;
+    loop {
+        if let Some(to) = pairs.get(at) {
+            return Some(format!("{to}{}", &k[at.len()..]));
+        }
+        at = parent_key(at)?;
+    }
+}
+
+/// Gives the entries at and under the old keys of `pairs` their new ones, all at once: folders of a batch may take each other's names.
+/// Whether there were any.
+fn rekey<V>(map: &mut HashMap<String, V>, pairs: &HashMap<String, String>) -> bool {
+    let moves: Vec<(String, String)> = map.keys().filter_map(|k| Some((k.clone(), new_key(k, pairs)?))).collect();
+    let moved: Vec<(String, V)> = moves.into_iter().filter_map(|(old, new)| Some((new, map.remove(&old)?))).collect();
+    let any = !moved.is_empty();
+    map.extend(moved);
+    any
 }
 
 fn store(cx: &mut App) -> &mut Layouts {
@@ -446,6 +506,11 @@ pub fn set_columns(path: &Path, cols: crate::settings::ColumnPrefs, cx: &mut App
     }
     s.map.insert(key(path), cols);
     s.dirty.insert(key(path));
+    write_columns_later(cx);
+}
+
+fn write_columns_later(cx: &mut App) {
+    let s = columns_store(cx);
     s.dirty_gen += 1;
     let gen_ = s.dirty_gen;
     cx.spawn(async move |cx| {
@@ -587,13 +652,18 @@ fn covering_in(map: &HashMap<String, FolderDefault>, k: &str) -> Option<(String,
         if let Some(v) = map.get(cur) {
             return Some((cur.to_string(), v.clone()));
         }
-        match cur.rfind('\\') {
-            Some(i) if i > 0 => cur = &cur[..i],
-            _ => return None,
-        }
+        cur = parent_key(cur)?;
     }
 }
 
+/// The key of the folder that holds the one of `k`. A path of Linux or macOS is divided by slashes and ends at the root (`/`).
+fn parent_key(k: &str) -> Option<&str> {
+    if !k.starts_with('/') {
+        return k.rfind('\\').filter(|&i| i > 0).map(|i| &k[..i]);
+    }
+    let i = k.rfind('/').filter(|_| k.len() > 1)?;
+    Some(&k[..i.max(1)])
+}
 
 /// The columns of the nearest folder default above `path` that hands columns down, if any
 /// (issue 3590): a nearer default without columns of its own does not stop the walk, since it
@@ -605,18 +675,11 @@ pub fn covering_default_columns(path: &Path, cx: &mut App) -> Option<crate::sett
 /// The columns of the nearest default in `map` above `k` that hands columns down: a nearer
 /// default without columns of its own does not stop the walk (see `covering_default_columns`).
 fn covering_columns_in(map: &HashMap<String, FolderDefault>, k: &str) -> Option<crate::settings::ColumnPrefs> {
-    let mut cur = k.to_string();
+    let mut cur = k;
     loop {
-        match cur.rfind('\\') {
-            Some(i) if i > 0 => {
-                cur.truncate(i);
-                if let Some(d) = map.get(&cur) {
-                    if let Some(c) = &d.columns {
-                        return Some(c.clone());
-                    }
-                }
-            }
-            _ => return None,
+        cur = parent_key(cur)?;
+        if let Some(c) = map.get(cur).and_then(|d| d.columns.as_ref()) {
+            return Some(c.clone());
         }
     }
 }
@@ -671,9 +734,13 @@ fn folds_of(map: &HashMap<String, FoldedGroups>, path: &Path, group: u8) -> Hash
 /// entry.
 pub fn set_folds(path: &Path, group: u8, folded: &HashSet<String>, cx: &mut App) {
     let s = folds_store(cx);
-    if !put_folds(&mut s.map, path, group, folded) {
-        return;
+    if put_folds(&mut s.map, path, group, folded) {
+        write_folds_later(cx);
     }
+}
+
+fn write_folds_later(cx: &mut App) {
+    let s = folds_store(cx);
     s.dirty_gen += 1;
     let gen_ = s.dirty_gen;
     cx.spawn(async move |cx| {
@@ -722,7 +789,7 @@ mod tests {
     use serde::Deserialize;
 
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
-    use super::{FolderDefault, FolderLayout, MAX, WriteJob, apply_order, covering_columns_in, covering_in, default_grid, default_row, evict_half, folds_of, forget_folders, put_capped, put_folds, write_job, write_jobs};
+    use super::{FolderDefault, FolderLayout, MAX, WriteJob, apply_order, covering_columns_in, covering_in, default_grid, default_row, evict_half, folds_of, forget_folders, put_capped, put_folds, rekey, write_job, write_jobs};
 
     #[test]
     fn order_updates_keep_other_process_fields() {
@@ -1015,6 +1082,21 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_default_covers_its_subtree_on_linux() {
+        let default = |sort| FolderDefault { layout: layout(sort), columns: Some(crate::settings::ColumnPrefs::default()) };
+        let mut map = HashMap::from([("/home/me/photos".to_string(), default(SortKey::Size))]);
+        let from = |map: &HashMap<String, FolderDefault>, k: &str| covering_in(map, k).map(|(k, _)| k);
+        assert_eq!(from(&map, "/home/me/photos/2026/may").as_deref(), Some("/home/me/photos"));
+        assert_eq!((from(&map, "/home/me/photos 2"), from(&map, "/home/me"), from(&map, "/")), (None, None, None));
+        assert!(covering_columns_in(&map, "/home/me/photos/2026").is_some());
+        assert!(covering_columns_in(&map, "/home/me/photos").is_none());
+        // the root covers everything that has no nearer one
+        map.insert("/".to_string(), default(SortKey::Name));
+        assert_eq!(from(&map, "/etc").as_deref(), Some("/"));
+        assert_eq!(from(&map, "/home/me/photos/2026").as_deref(), Some("/home/me/photos"));
+    }
+
+    #[test]
     fn a_folder_default_covers_its_subtree_and_only_its_subtree() {
         // (issue 3590) the nearest default covering a folder: its own first, then each ancestor
         let dl = FolderDefault { layout: layout(SortKey::Size), columns: None };
@@ -1103,6 +1185,44 @@ mod tests {
         assert!(text.contains(r#""pinned":true"#), "{text}");
         let back: FolderLayout = serde_json::from_str(&text).unwrap();
         assert_eq!(back, l);
+    }
+
+    #[test]
+    fn a_rename_moves_pending_changes_and_preserves_other_process_records() {
+        let pairs = HashMap::from([(r"c:\a".into(), r"c:\b".into()), (r"c:\b".into(), r"c:\a".into())]);
+        let mut map = HashMap::from([(r"c:\a\in".into(), 1), (r"c:\b".into(), 2), (r"c:\ab".into(), 3)]);
+        let mut dirty = HashSet::from([r"c:\a\in".into(), r"c:\b".into(), r"c:\ab".into()]);
+        assert!(super::rekey_pending(&mut map, &mut dirty, &pairs));
+        assert_eq!(dirty, HashSet::from([r"c:\b\in".into(), r"c:\a".into(), r"c:\ab".into()]));
+        assert_eq!(map[r"c:\b\in"], 1);
+
+        let dir = std::env::temp_dir().join(format!("rf-layout-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["layouts.json", "folder-columns.json"] {
+            let path = dir.join(name);
+            let before = serde_json::json!({r"c:\a\in": {"other": 7}, r"c:\b": {"value": 2}, r"c:\ab": {"value": 3}});
+            std::fs::write(&path, before.to_string()).unwrap();
+            write_job(WriteJob::Rename(path.clone(), pairs.clone())).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(saved, serde_json::json!({r"c:\b\in": {"other": 7}, r"c:\a": {"value": 2}, r"c:\ab": {"value": 3}}));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_is_remembered_of_a_folder_follows_its_new_name() {
+        let map = |list: &[(&str, u8)]| list.iter().map(|(k, v)| (k.to_string(), *v)).collect::<HashMap<String, u8>>();
+        let pairs = |list: &[(&str, &str)]| list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<HashMap<String, String>>();
+        let mut m = map(&[(r"c:\a", 1), (r"c:\a\in", 2), (r"c:\ab", 3), (r"c:\b", 4), (r"c:\new", 9)]);
+        assert!(rekey(&mut m, &pairs(&[(r"c:\a", r"c:\new")])));
+        assert_eq!(m, map(&[(r"c:\new", 1), (r"c:\new\in", 2), (r"c:\ab", 3), (r"c:\b", 4)]), "what an earlier folder of that name left goes");
+        // two that swap their names
+        assert!(rekey(&mut m, &pairs(&[(r"c:\new", r"c:\b"), (r"c:\b", r"c:\new")])));
+        assert_eq!(m, map(&[(r"c:\b", 1), (r"c:\b\in", 2), (r"c:\ab", 3), (r"c:\new", 4)]));
+        assert!(!rekey(&mut m, &pairs(&[(r"c:\x", r"c:\y")])), "nothing is remembered of it");
+        let mut linux = map(&[("/home/a", 1), ("/home/a/in", 2)]);
+        assert!(rekey(&mut linux, &pairs(&[("/home/a", "/home/b")])));
+        assert_eq!(linux, map(&[("/home/b", 1), ("/home/b/in", 2)]));
     }
 
     #[test]

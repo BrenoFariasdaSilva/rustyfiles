@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use gpui::*;
 use rf_core::desktop::items::{ItemId, Origin};
 
+use super::drag_picture;
 use super::drop::{self, Accepts, DropAction, Effect, Over, Where, Why};
 use super::menupoint::Via;
 use super::policy::Refusal;
@@ -322,6 +323,7 @@ impl DesktopView {
         // an open menu closes on this press at once (a Discord report, 2026-12-10: it sometimes needed a second click): the desktop is
         // never activated by a click, so the menu's own close on losing activation does not run, and its watch of the buttons, a look
         // every 120 ms, misses a short click
+        let dismissed_ui = crate::fluent_menu::is_open(cx) || self.renaming.is_some();
         if crate::fluent_menu::is_open(cx) {
             crate::fluent_menu::close(window, cx);
         }
@@ -336,12 +338,17 @@ impl DesktopView {
             self.commit_rename(window, cx);
         }
         let additive = ev.modifiers.control || ev.modifiers.shift;
+        // Only treat clearing a selection as consuming the click when the desktop itself was already in the foreground;
+        // if another app was active, clicking exposed wallpaper should still reveal the desktop right away.
+        let desktop_was_foreground = self.cover.filter(|h| *h != 0).is_some_and(rf_win::window::is_foreground);
+        let cleared_selection = desktop_was_foreground && !additive && !self.sel.selected.is_empty();
         if !additive {
             self.sel.clear();
         }
         self.band_fade = None;
         let pt = self.map.to_canvas(f32::from(ev.position.x), f32::from(ev.position.y));
-        self.band = Some(Band { start: pt, cur: pt, base: self.sel.selected.clone(), additive });
+        let can_toggle_desktop = !dismissed_ui && !cleared_selection && !additive && ev.click_count == 1;
+        self.band = Some(Band { start: pt, cur: pt, base: self.sel.selected.clone(), additive, can_toggle_desktop, moved: false });
         cx.notify();
     }
 
@@ -383,6 +390,10 @@ impl DesktopView {
         if self.band.is_some() {
             if let Some(b) = &mut self.band {
                 b.cur = pt;
+                let r = rect_of(b.start, b.cur);
+                if r.width() >= 3 || r.height() >= 3 {
+                    b.moved = true;
+                }
             }
             self.apply_band();
             cx.notify();
@@ -432,6 +443,7 @@ impl DesktopView {
         let files = ids.iter().all(|i| self.item(i).is_some_and(|it| !it.is_virtual()));
         let start = self.map.to_canvas(f32::from(press.at.x), f32::from(press.at.y));
         self.sel.drag_began();
+        self.drag_icons.clear();
         self.drag = Some(Drag { ids, grabbed: press.id, start, cur: start, over: None, files });
         cx.notify();
     }
@@ -454,12 +466,23 @@ impl DesktopView {
             return;
         }
         let _ = window;
+        let icons = std::mem::take(&mut self.drag_icons);
+        let start = d.start;
         let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
         }
         rf_win::sta::run_drag(move |owner| {
-            if let Err(e) = rf_win::dnd::drag_out(owner, ui_thread, &paths) {
+            let pieces: Vec<drag_picture::Piece> = icons
+                .iter()
+                .filter_map(|shown| {
+                    let size = shown.image.size(0);
+                    let size = (size.width.0 as u32, size.height.0 as u32);
+                    Some(drag_picture::Piece { data: shown.image.as_bytes(0)?, size, at: shown.at, side: shown.side, name: shown.name.draw() })
+                })
+                .collect();
+            let picture = drag_picture::compose(&pieces, start);
+            if let Err(e) = rf_win::dnd::drag_out_with_picture(owner, ui_thread, &paths, picture) {
                 log::warn!("desktop drag out: {e:#}");
             }
         });
@@ -470,11 +493,17 @@ impl DesktopView {
         if let Some(b) = self.band.take() {
             // the band fades out where it was let go, as KDE Plasma's does, unless animations are off: then it is gone at once
             let r = rect_of(b.start, b.cur);
+            let is_click = !b.moved && r.width() < 3 && r.height() < 3;
             if crate::settings::animations() && crate::settings::selection_fade_ms(cx.global::<crate::settings::Settings>()) > 0 && (r.width() >= 3 || r.height() >= 3) {
                 self.band_fade = Some(BandFade { rect: r, started: std::time::Instant::now() });
             }
             self.drag = None;
             self.press = None;
+            if is_click && b.can_toggle_desktop && self.cover.is_some() && cx.global::<crate::settings::Settings>().desktop_click_show_desktop {
+                crate::shell::keylayer::toggle_show_desktop();
+                cx.notify();
+                return;
+            }
             // The press deliberately did not activate the cover (see activation.rs), so a marquee or drag does not take the keyboard
             // from the program being typed in. A completed background click does: Explorer focuses its desktop on click, and Ctrl+A,
             // Delete and F2 need that focus. Activate on release, after the gesture, not on the press.
@@ -653,7 +682,12 @@ impl DesktopView {
         if paths.is_empty() {
             return;
         }
-        let (action, ids, _) = self.plan_external(&paths, over, pt);
+        let (action, ids, _) = self.plan_external(&paths, over.clone(), pt);
+        // let go with the right button: asked first, as in a folder window and in Explorer (issue 6396)
+        let takes = matches!(action, DropAction::TakeIn | DropAction::HandTo { accepts: Accepts::Folder, .. });
+        if takes && self.asked_keys.is_none() && gpui_platform_windows::dnd_hint::right_button() {
+            return self.ask_drop(paths, over, pt, window, cx);
+        }
         match action {
             DropAction::MoveIcons { .. } => {
                 // Alt or Ctrl+Shift: shortcuts to them where they were let go, the icons stay (issue 862)
@@ -673,6 +707,50 @@ impl DesktopView {
             DropAction::Reject(why) => self.reject(why, cx),
         }
         cx.notify();
+    }
+
+    /// The menu of a right-button drop (Copy here, Move here, Create shortcuts here, Cancel), where the items were let go. A choice
+    /// carries the drop out as the keys for it would.
+    fn ask_drop(&mut self, paths: Vec<PathBuf>, over: Option<Over>, pt: (i32, i32), window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{self, Item, Menu, MenuIcon};
+        use gpui_platform_windows::dnd_hint;
+        use rf_ui::IconName as L;
+        let me = cx.entity().downgrade();
+        let row = |label: &'static str, icon: L, keys: (bool, bool, bool)| {
+            let (me, paths, over) = (me.clone(), paths.clone(), over.clone());
+            Item::action(label, MenuIcon::Lucide(icon), move |window, cx| {
+                let _ = me.update(cx, |v, cx| {
+                    v.asked_keys = Some(keys);
+                    v.drop_external(paths.clone(), over.clone(), pt, window, cx);
+                    v.asked_keys = None;
+                });
+            })
+        };
+        // (what the source allows is known only while the drop is handled)
+        let allowed = dnd_hint::allowed();
+        let mut items = vec![row(crate::t!("Buraya kopyala"), L::Copy, (true, false, false))];
+        if allowed & dnd_hint::MOVE != 0 {
+            items.push(row(crate::t!("Buraya taşı"), L::Scissors, (false, true, false)));
+        }
+        if allowed & dnd_hint::LINK != 0 {
+            items.push(row(crate::t!("Kısayolları burada oluştur"), L::Link, (false, false, true)));
+        }
+        items.push(Item::Separator);
+        items.push(Item::action(crate::t!("İptal"), MenuIcon::Lucide(L::X), |_, _| {}));
+        let (x, y) = self.map.to_window(pt.0, pt.1);
+        let at = point(px(x), px(y));
+        // A drag of our own may still be ending on its thread, and a menu opened before that is closed by it (issue 2714).
+        cx.spawn_in(window, async move |_, cx| {
+            let began = std::time::Instant::now();
+            while rf_win::dnd::our_drag_running() && began.elapsed() < std::time::Duration::from_secs(5) {
+                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+            }
+            cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+            let _ = cx.update(|window, cx| {
+                fluent_menu::show_on_desktop(Menu { quick: Vec::new(), items }, at, window, cx);
+            });
+        })
+        .detach();
     }
 }
 
@@ -700,7 +778,7 @@ impl SlowClick {
 
 /// Whether a desktop item opens on one click under the single-click setting (issue 5013): the same choices as the file
 /// list's `hand_cursor`, so "Home only" leaves the desktop on double click. Pure.
-fn opens_on_single_click(pref: crate::settings::ClickPref, is_dir: bool) -> bool {
+pub(super) fn opens_on_single_click(pref: crate::settings::ClickPref, is_dir: bool) -> bool {
     match pref {
         crate::settings::ClickPref::Never | crate::settings::ClickPref::Home => false,
         crate::settings::ClickPref::Folders => is_dir,

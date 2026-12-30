@@ -17,7 +17,8 @@
 //!
 //! NOTHING TAKES THE FOREGROUND. Every window here is `WS_EX_NOACTIVATE` and answers a click's activation with `MA_NOACTIVATE` itself
 //! (the toolkit answers `MA_ACTIVATE`): the program the user was in keeps the keyboard, a click does not raise an overlay over its own
-//! toolbar, and there is nothing to give back. So Escape is not read from a focused window. While the overlay is up a hook for that one
+//! toolbar, and there is nothing to give back. (The one exception is a game that holds the pointer: it lets go only when it is not in
+//! front, so there an overlay comes to the front and the game gets it back at the end, `Session::held_by`.) So Escape is not read from a focused window. While the overlay is up a hook for that one
 //! key (`rf_win::snip::escape`) reports it AND swallows it, so the same Escape does not also cancel the dialog or leave the full-screen
 //! video underneath; if the hook cannot be installed the key's state is looked at instead (`place::escape_down`) and the key does reach
 //! the other program. Every other key still goes to the program underneath.
@@ -91,6 +92,9 @@ struct Session {
     _tasks: Vec<Task<()>>,
     /// The hook that takes Escape from the program underneath; it goes off with the session.
     _escape: Option<EscapeGrab>,
+    /// The window in front that held the pointer, a game (Discord 2026-12-28: the area could not be picked, the mouse stayed in the
+    /// middle). An overlay took the front from it; it gets it back when the overlay goes.
+    held_by: Option<isize>,
 }
 
 impl Global for Session {}
@@ -156,13 +160,16 @@ pub fn run_standalone(cx: &mut App) {
     ended(cx);
 }
 
-/// Win+Shift+S as a registered hotkey too, while the keyboard layer takes the Windows-key chords (no Explorer is the shell).
+/// Win+Shift+S as a registered hotkey too, while the keyboard layer takes the Windows-key chords (no Explorer is the shell) or
+/// beside Explorer when desktop cover and hidden taskbar are both running (issue 6350).
 ///
 /// WHY: the layer's hook runs without administrator rights, and Windows does not give such a hook the keys pressed while a program
 /// running as administrator is in front (UIPI). With Explorer the shell that only meant Windows' own snipping tool answered; with no
-/// Explorer nothing did, and Win+Shift+S did nothing over an elevated window. A hotkey registered with Windows is answered whatever
-/// is in front. The two never both fire: when the hook sees the chord it swallows the S, and Windows never matches the hotkey.
-/// Registering waits for the hotkey thread's answer, so it is done off the interface thread.
+/// Explorer nothing did, and Win+Shift+S did nothing over an elevated window. Beside Explorer with desktop cover and hidden taskbar
+/// active, Explorer also leaves Win+Shift+S unregistered. A hotkey registered with Windows is answered whatever is in front; the two
+/// never both fire (when the hook sees the chord it swallows the S, and Windows never matches the hotkey), and if Explorer still owns
+/// the chord Windows refuses the duplicate registration. Registering waits for the hotkey thread's answer, so it is done off the
+/// interface thread.
 pub fn set_backup_hotkey(on: bool, cx: &mut App) {
     static WANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let want = if on { 2 } else { 1 };
@@ -368,6 +375,8 @@ fn begin(captured: Captured, cx: &mut App) {
         return fail(&format!("{} pictures for {} monitors", sources.len(), monitors.len()), &monitors, cx);
     }
     let infos = rf_win::desktop::monitors::list();
+    // (read before our own windows are there)
+    let held_by = Some(rf_win::snip::place::foreground()).filter(|&w| w != 0 && !rf_win::snip::place::is_ours(w) && rf_win::switcher::pointer_is_held());
     let pointer = rf_win::snip::place::cursor();
     let on = plan::toolbar_monitor(pointer, &monitors);
     let state = cx.new(|_| State { model: Model::new(monitors.clone(), windows), sources: sources.clone() });
@@ -449,12 +458,13 @@ fn begin(captured: Captured, cx: &mut App) {
             }
         }
     });
-    cx.set_global(Session { state, overlays, toolbar, _tasks: vec![esc], _escape: grab });
+    cx.set_global(Session { state, overlays, toolbar, _tasks: vec![esc], _escape: grab, held_by });
 
     // the style, the procedure, the place and the show: from the message loop, the overlays first and the toolbar above them
     let bar_handle = toolbar;
     cx.spawn(async move |cx| {
         let mut shown = 0usize;
+        let first = placed.first().map(|&(hwnd, _)| hwnd);
         for (hwnd, rect) in placed {
             if let Err(e) = rf_win::snip::place::prepare(hwnd) {
                 log::warn!("snip: {e:#}");
@@ -474,6 +484,10 @@ fn begin(captured: Captured, cx: &mut App) {
             });
             return;
         }
+        // (before the toolbar, which then stands above it)
+        if let (Some(_), Some(hwnd)) = (held_by, first) {
+            rf_win::window::bring_to_front_quietly(hwnd);
+        }
         if let (Some(hwnd), Some(h)) = (toolbar_hwnd, bar_handle) {
             rf_win::snip::place::prepare_small(hwnd);
             rf_win::snip::place::place_small(hwnd, bar);
@@ -491,6 +505,10 @@ fn close_session(cx: &mut App) -> Option<Session> {
         return None;
     }
     let s = cx.remove_global::<Session>();
+    // (only while the front is still ours: a program that came up meanwhile keeps it)
+    if let Some(game) = s.held_by.filter(|_| rf_win::snip::place::is_ours(rf_win::snip::place::foreground())) {
+        rf_win::window::bring_to_front_quietly(game);
+    }
     for h in &s.overlays {
         let _ = h.update(cx, |v, window, _| {
             v.release_picture(window);

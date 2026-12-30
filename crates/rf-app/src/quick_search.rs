@@ -19,6 +19,7 @@ use rf_ui::{Icon, IconName as L, tokens::icon};
 use rf_ui::input::{InputEvent, InputState};
 use gpui::*;
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
+use rf_win::look::target::TargetKind;
 use serde::{Deserialize, Serialize};
 
 use crate::image_cache::ImageCache;
@@ -27,10 +28,15 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 mod bar_look;
+mod commands;
 mod result_menu;
+
+pub(crate) use commands::list as command_list;
 
 /// The shortcut editor records into the quick-search hotkey under this name (keymap_editor).
 pub const CAPTURE_ACTION: &str = "@quick-search";
+/// ... and into the shortcut of its preview under this one.
+pub const PREVIEW_CAPTURE: &str = "@quick-search-preview";
 /// `rustyfiles.exe --quick-search` opens it too (in the running rustyfiles).
 pub const LAUNCH_ARG: &str = "--quick-search";
 
@@ -42,6 +48,8 @@ const ROW_H: f32 = 46.;
 const LIST_ROWS: f32 = 17.;
 /// The height of a section title over its rows (`render`: text_xs, 8 above and 4 below).
 const TITLE_H: f32 = 28.;
+/// How long a typed command waits for the folder of the Explorer window in front.
+const OUTSIDE_WAIT: Duration = Duration::from_secs(1);
 /// How long the window waits for the recent list before it opens without it.
 const FIRST_LIST_WAIT: Duration = Duration::from_millis(30);
 /// What a match on an app's program file name is worth less than the same match on its display name.
@@ -191,6 +199,8 @@ static APPS: Mutex<Option<(Instant, Arc<Vec<rf_win::apps::App>>)>> = Mutex::new(
 static LISTING: Mutex<()> = Mutex::new(());
 /// Flipped when a Start Menu `Programs` folder changes so the next Start/HyperSearch read gets the new app (issue 2662).
 static APPS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Ensures at most one fallback-triggered background refresh runs at a time while `APPS_DIRTY` is set.
+static DIRTY_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static APPS_WATCHES: std::sync::OnceLock<Vec<rf_win::watch::DirWatch>> = std::sync::OnceLock::new();
 
 fn start_menu_program_dirs() -> Vec<PathBuf> {
@@ -382,8 +392,41 @@ pub(crate) fn apps_if_read() -> Option<Arc<Vec<rf_win::apps::App>>> {
     APPS.lock().ok()?.as_ref().map(|(_, l)| l.clone())
 }
 
-/// "All apps": cached; a stale list, or the one of the last run, is served while a fresh one is read. Blocks while the very first
-/// list on this PC is read (a second or more): not on the UI thread.
+fn spawn_dirty_refresh_with(flag: &'static std::sync::atomic::AtomicBool, run: impl FnOnce() + Send + 'static) -> bool {
+    if flag.compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_err() {
+        return false;
+    }
+    struct Reset(&'static std::sync::atomic::AtomicBool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let spawned = std::thread::Builder::new()
+        .name("quick-search-dirty-refresh".into())
+        .spawn(move || {
+            let _reset = Reset(flag);
+            run();
+        });
+    if spawned.is_err() {
+        flag.store(false, std::sync::atomic::Ordering::Release);
+        return false;
+    }
+    true
+}
+
+fn spawn_dirty_refresh(fallback: Arc<Vec<rf_win::apps::App>>) {
+    spawn_dirty_refresh_with(&DIRTY_REFRESHING, move || {
+        if let Some(now) = refresh_apps_now()
+            && *now != *fallback
+        {
+            tell_apps_changed();
+        }
+    });
+}
+
+/// "All apps": cached; a stale, dirty, or previous-run list is served immediately while a fresh one is read off-thread.
+/// Blocks only while the very first list on this PC is read (when no cache exists yet): not on the UI thread.
 pub(crate) fn apps() -> Arc<Vec<rf_win::apps::App>> {
     ensure_apps_watches();
     let dirty = APPS_DIRTY.load(std::sync::atomic::Ordering::Acquire);
@@ -400,7 +443,12 @@ pub(crate) fn apps() -> Arc<Vec<rf_win::apps::App>> {
             }
             list
         }
-        Some((_, fallback)) => refresh_apps_now().unwrap_or(fallback),
+        Some((_, fallback)) => {
+            // Serve the cached list immediately while refreshing in the background so a slow or hung
+            // shell thread never stalls Start search when a Start menu folder changed (#4860).
+            spawn_dirty_refresh(fallback.clone());
+            fallback
+        }
         None => apps_from_last_run().or_else(refresh_apps_now).unwrap_or_else(|| Arc::new(Vec::new())),
     }
 }
@@ -430,22 +478,17 @@ fn bookmark_files() -> Vec<PathBuf> {
 
 fn find_bookmark_files() -> Vec<PathBuf> {
     let Some(local) = dirs::data_local_dir() else { return Vec::new() };
-    let mut out = Vec::new();
-    for browser in ["Google\\Chrome", "Microsoft\\Edge"] {
-        let root = local.join(browser).join("User Data");
-        // the profiles the browser knows (Local State → profile.info_cache), else Default
-        let profiles: Vec<String> = std::fs::read(root.join("Local State"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.pointer("/profile/info_cache").and_then(|c| c.as_object()).map(|o| o.keys().cloned().collect()))
-            .unwrap_or_else(|| vec!["Default".to_string()]);
-        for p in profiles {
-            let f = root.join(p).join("Bookmarks");
-            if f.is_file() {
-                out.push(f);
-            }
-        }
-    }
+    ["Google\\Chrome", "Microsoft\\Edge"].iter().flat_map(|browser| bookmark_files_in(&local.join(browser).join("User Data"))).collect()
+}
+
+/// The `Bookmarks` file of every profile folder in a browser's "User Data", found by the folders themselves. WHY NOT FROM `Local State`,
+/// which lists the profiles: the browser keeps the key of its saved passwords in that file too, so a guard program reported a search in
+/// Start as an attempt on the passwords. Nothing here opens it.
+fn bookmark_files_in(user_data: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(user_data) else { return Vec::new() };
+    let mut out: Vec<PathBuf> =
+        entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path().join("Bookmarks")).filter(|f| f.is_file()).collect();
+    out.sort();
     out
 }
 
@@ -590,8 +633,8 @@ pub(crate) fn remember_for(query: &str, item: &Item) {
 }
 
 pub(crate) fn remember(item: &Item) {
-    // a typed web search or calculation is not something to offer again (and stays off the disk)
-    if matches!(item.target, Target::Web { .. } | Target::Calc { .. }) {
+    // a typed web search or calculation is not something to offer again (and stays off the disk), nor is a command
+    if matches!(item.target, Target::Web { .. } | Target::Calc { .. } | Target::Command { .. }) {
         return;
     }
     let key = item.target.key();
@@ -754,7 +797,7 @@ pub(crate) fn best_is_a_file(query: &str) -> bool {
 /// Keeps the choice of `target` for the typed `query` (not a web search, not without a query). The use count is another matter
 /// ([`remember`]).
 pub(crate) fn remember_pick(query: &str, target: &Target) {
-    if matches!(target, Target::Web { .. } | Target::Calc { .. }) {
+    if matches!(target, Target::Web { .. } | Target::Calc { .. } | Target::Command { .. }) {
         return;
     }
     let key = target.key();
@@ -921,6 +964,8 @@ pub enum Target {
     /// The Recycle Bin (issue 3208): none of the search's sources stands for it, so it is offered
     /// by its own name and opens in rustyfiles.
     RecycleBin,
+    /// A command for the open folder (`commands.rs`): nothing to remember, it depends on where it was typed.
+    Command { does: commands::Does },
 }
 
 impl Target {
@@ -933,12 +978,15 @@ impl Target {
             Target::Setting { launch, name } => format!("setting:{launch}:{}", name.to_lowercase()),
             Target::Calc { result } => format!("calc:{result}"),
             Target::RecycleBin => "recycle-bin".to_string(),
+            Target::Command { does } => format!("command:{does:?}"),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Section {
+    /// A command for the open folder (`commands.rs`): typed for exactly this.
+    Command,
     Recent,
     /// The answer to a typed calculation: above everything else, without a header.
     Calc,
@@ -981,7 +1029,8 @@ pub(crate) fn web_url(engine: WebSearch, q: &str) -> String {
         })
         .collect();
     match engine {
-        WebSearch::Google => format!("https://www.google.com/search?q={enc}"),
+        // (off, there is no row that would ask for the address)
+        WebSearch::Google | WebSearch::Off => format!("https://www.google.com/search?q={enc}"),
         WebSearch::Bing => format!("https://www.bing.com/search?q={enc}"),
         WebSearch::DuckDuckGo => format!("https://duckduckgo.com/?q={enc}"),
         WebSearch::Brave => format!("https://search.brave.com/search?q={enc}"),
@@ -996,6 +1045,7 @@ pub(crate) fn engine_name(engine: WebSearch) -> &'static str {
         WebSearch::DuckDuckGo => "DuckDuckGo",
         WebSearch::Brave => "Brave Search",
         WebSearch::Yandex => "Yandex",
+        WebSearch::Off => "",
     }
 }
 
@@ -1058,8 +1108,8 @@ fn expand_percent_vars(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Resolve a complete drive path directly, even when it has not been indexed.
-fn direct_file_path(query: &str) -> Option<Item> {
+/// The drive path a query spells out, whether it exists or not.
+fn typed_drive_path(query: &str) -> Option<PathBuf> {
     let query = query.trim();
     // Explorer copies paths in double quotes, and PowerShell can quote them either way.
     let query = query.strip_prefix('"').and_then(|path| path.strip_suffix('"'))
@@ -1073,21 +1123,80 @@ fn direct_file_path(query: &str) -> Option<Item> {
     if !path.is_absolute() || !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))) {
         return None;
     }
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() && !metadata.is_dir() {
-        return None;
-    }
-    Some(Item {
-        title: file_name(path),
+    Some(path.to_path_buf())
+}
+
+fn path_item(path: PathBuf, dir: bool) -> Item {
+    Item {
+        title: file_name(&path),
         detail: path.parent().map(|parent| parent.display().to_string()).unwrap_or_default(),
-        target: Target::Path { path: path.to_path_buf(), dir: metadata.is_dir() },
+        target: Target::Path { path, dir },
         section: Section::Files,
         score: 0,
-    })
+    }
+}
+
+/// The letter of a query that names a whole drive: "C:", and "C:\" with it.
+#[cfg(windows)]
+fn typed_drive(query: &str) -> Option<char> {
+    let mut letters = query.trim().chars();
+    let letter = letters.next().filter(char::is_ascii_alphabetic)?;
+    matches!(letters.as_str(), ":" | ":\\" | ":/").then_some(letter)
+}
+
+/// How long a typed drive may take to tell its name.
+#[cfg(windows)]
+const DRIVE_WAIT: Duration = Duration::from_millis(300);
+
+/// The drive a query names, under its name in the sidebar. WHY "C:" too: it is what a drive is called, and it found only the web
+/// search. (For Windows it is the folder the program was last in on that drive, which a search box has none of.)
+#[cfg(windows)]
+fn typed_drive_item(query: &str) -> Option<Item> {
+    let drive = rf_win::drives::drive_within(typed_drive(query)?, DRIVE_WAIT)?;
+    Some(Item { title: crate::places::drive_name(&drive), ..path_item(drive.root, true) })
+}
+
+/// Resolve a complete drive path directly, even when it has not been indexed.
+fn direct_file_path(query: &str) -> Option<Item> {
+    #[cfg(windows)]
+    if typed_drive(query).is_some() {
+        return typed_drive_item(query);
+    }
+    let path = typed_drive_path(query)?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    (metadata.is_file() || metadata.is_dir()).then(|| path_item(path, metadata.is_dir()))
+}
+
+/// The most rows shown for a typed path that does not exist (yet).
+const MAX_NEAR_PATHS: usize = 8;
+
+/// What a typed drive path that does not exist comes closest to: the entries of its folder that start with its last part (it is still
+/// being typed), else the nearest folder above it that is there. Such a path had nothing but the web search (Discord, 2026-12-26).
+fn near_paths(query: &str) -> Vec<Item> {
+    let Some(path) = typed_drive_path(query) else { return Vec::new() };
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return Vec::new() };
+    let start = name.to_string_lossy().to_lowercase();
+    let mut near: Vec<(bool, String, PathBuf)> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            name.starts_with(&start).then(|| (!e.path().is_dir(), name, e.path()))
+        })
+        .collect();
+    if near.is_empty() {
+        return folder.ancestors().find(|a| a.is_dir()).map(|a| path_item(a.to_path_buf(), true)).into_iter().collect();
+    }
+    // folders first, then by name
+    near.sort();
+    near.truncate(MAX_NEAR_PATHS);
+    near.into_iter().map(|(file, _, path)| path_item(path, !file)).collect()
 }
 
 /// Searches every source for `query` (blocks: run off the UI thread).
-fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, show_recent: bool) -> Found {
+/// `here`: the folder the commands are for, when they are on (`Settings::quick_search_commands`); `None` in it: no folder is open.
+fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, show_recent: bool, here: Option<Option<&commands::Here>>) -> Found {
     if let Some(url) = direct_web_url(query) {
         let item = Item { title: url.clone(), detail: t!("Tarayıcıda aç").to_string(), target: Target::Url { url }, section: Section::Web, score: 0 };
         return Found { items: vec![item], index_building: false, index_off: false };
@@ -1095,18 +1204,31 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     if let Some(item) = direct_file_path(query) {
         return Found { items: vec![item], index_building: false, index_off: false };
     }
+    let near = near_paths(query);
+    if !near.is_empty() {
+        let items = near.into_iter().chain(search_local(query, engine, false)).collect();
+        return Found { items, index_building: false, index_off: false };
+    }
     if fold(query.trim()).is_empty() {
         // nothing typed: what was opened most lately, unless the setting says to show nothing (`quick_search_recent`)
         return Found { items: if show_recent { recent() } else { Vec::new() }, index_building: false, index_off: false };
     }
-    let local = search_local(query, engine, with_bookmarks);
+    let commands = here.map(|here| commands::found(query, here)).unwrap_or_default();
+    if commands.alone {
+        return Found { items: commands.rows, index_building: false, index_off: false };
+    }
+    let mut local = search_local(query, engine, with_bookmarks);
     let mut files = search_files(query, index_on);
     let answer = crate::calc::answer(query);
+    // the apps stand above the files: one that is only nearly what was typed comes when nothing at all is exactly it
+    if !files.exact && answer.is_none() && local.iter().all(|i| i.section == Section::Web) {
+        local.splice(0..0, near_apps(query, files.near));
+    }
     // the "*" of a multiplication is not a wildcard: what the index matched with it is noise
     if answer.is_some() && query.contains('*') {
         files.items.clear();
     }
-    let mut items = merge(query, local, files.items);
+    let mut items = commands::with(commands, merge(query, local, files.items));
     if let Some(result) = answer {
         items.insert(0, calc_item(result));
     }
@@ -1122,6 +1244,15 @@ pub(crate) fn calc_item(result: String) -> Item {
 /// taken away on a guess.
 fn still_installed(id: &str, installed: &[rf_win::apps::App]) -> bool {
     installed.is_empty() || installed.iter().any(|a| a.id.eq_ignore_ascii_case(id))
+}
+
+/// IDs and last use only. The Dock resolves these against its current list of installed apps.
+#[cfg(windows)]
+pub(crate) fn recent_app_ids() -> Vec<(u64, String)> {
+    with_usage(|m| m.values().filter_map(|u| match &u.target {
+        Target::App { id, .. } => Some((u.last, id.clone())),
+        _ => None,
+    }).collect())
 }
 
 /// What was opened most lately, for an empty query.
@@ -1170,23 +1301,45 @@ fn app_score(id: &str, name: &str, q: &str) -> Option<i32> {
     score_with(name, q, true).max(by_file.max(by_known).map(|s| s - FILE_NAME_MATCH))
 }
 
+/// The apps that match, `listed` before the shortcuts pinned to Start (`pinned`, issue 4730), so that with equal points the app comes
+/// first. A shortcut named as an app is left out: the app stands for it, as it does for a Start menu shortcut.
+fn app_items(listed: &[rf_win::apps::App], pinned: &[rf_win::apps::App], q: &str, lift: &impl Fn(&Target) -> i32) -> Vec<Item> {
+    let found = |app: &rf_win::apps::App| {
+        let t = Target::App { id: app.id.clone(), name: app.name.clone() };
+        let s = app_score(&app.id, &app.name, q)?;
+        Some(Item { score: s + lift(&t), title: app.name.clone(), detail: String::new(), section: Section::Apps, target: t })
+    };
+    let mut items: Vec<Item> = listed.iter().filter_map(found).collect();
+    let an_app_has_it = |name: &str| listed.iter().any(|a| a.name.trim().to_lowercase() == name.trim().to_lowercase());
+    items.extend(pinned.iter().filter_map(found).filter(|i| !an_app_has_it(&i.title)));
+    items
+}
+
 /// The sources that need no file index and answer at once: installed apps, bookmarks (when asked for) and the web search, in that
 /// order. The dock's search shows these on every keystroke and the files when they arrive. `query` must not be blank.
 pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool) -> Vec<Item> {
+    search_local_with(query, engine, with_bookmarks, &[])
+}
+
+/// What Start's search shows before the files come: the place a typed path names (`C:\Tools`, `%appdata%`), as HyperSearch has it, or
+/// [`search_local_with`]. WHY: the path was looked up by HyperSearch alone, and Start offered to search the web for `%appdata%`
+/// (Discord, 2026-12-30).
+pub(crate) fn search_start(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App]) -> Vec<Item> {
+    if let Some(item) = direct_file_path(query) {
+        return vec![item];
+    }
+    near_paths(query).into_iter().chain(search_local_with(query, engine, with_bookmarks, pinned)).collect()
+}
+
+/// [`search_local`] with the shortcuts pinned to Start among the apps.
+pub(crate) fn search_local_with(query: &str, engine: WebSearch, with_bookmarks: bool, pinned: &[rf_win::apps::App]) -> Vec<Item> {
     let q = fold(query.trim());
     let (_, lift) = lifts(query);
     let mut items = Vec::new();
     // apps: by their display name, and by the file name of their program (`cmd` finds "Komut İstemi"; see `run_names.rs`). A match on
     // the program's name ranks a little below the same kind of match on the display name.
     let listed = apps();
-    let mut a: Vec<Item> = listed
-        .iter()
-        .filter_map(|app| {
-            let t = Target::App { id: app.id.clone(), name: app.name.clone() };
-            let s = app_score(&app.id, &app.name, &q)?;
-            Some(Item { score: s + lift(&t), title: app.name.clone(), detail: String::new(), section: Section::Apps, target: t })
-        })
-        .collect();
+    let mut a = app_items(&listed, pinned, &q, &lift);
     // a run command, as Windows' search and the Run box have it: the query IS the name of a program (`dxdiag`, `regedit`,
     // `services.msc`). Not offered when an app in the list is that very program (the app's own row stands for it).
     if let Some(exe) = crate::run_names::resolve(query.trim()) {
@@ -1221,20 +1374,28 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
         b.sort_by_key(|i| std::cmp::Reverse(i.score));
         items.extend(b.into_iter().take(MAX_BOOKMARKS));
     }
-    // the web, always last
-    items.push(Item {
+    items.extend(web_item(query, engine));
+    items
+}
+
+/// The web search, always last; none with it off in Settings (issue 7283).
+fn web_item(query: &str, engine: WebSearch) -> Option<Item> {
+    (engine != WebSearch::Off).then(|| Item {
         target: Target::Web { query: query.trim().to_string() },
         title: query.trim().to_string(),
         detail: engine_name(engine).to_string(),
         section: Section::Web,
         score: 0,
-    });
-    items
+    })
 }
 
 /// What the file index found for a query.
 pub(crate) struct FilesFound {
     pub items: Vec<Item>,
+    /// Some of them match as typed; false: none was found, or only names that are nearly it.
+    pub exact: bool,
+    /// How near the nearest of the names that are only nearly it is ([`rf_core::loose::Loose::rank`]).
+    near: Option<i32>,
     /// The file index is still being built: files may be missing.
     pub index_building: bool,
     /// No file index (turned off in Settings): no files at all.
@@ -1251,7 +1412,15 @@ static INCLUDE_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 // Both the HyperSearch popup and the Dock search for files off the UI thread.
 static FILE_RESULT_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DEFAULT_FILE_RESULT_LIMIT);
 
-pub(crate) fn set_file_search_options(include_hidden: bool, result_limit: usize) {
+/// `Settings::quick_search_typos`.
+static TYPOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn typos_wanted() -> bool {
+    TYPOS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_file_search_options(include_hidden: bool, result_limit: usize, typos: bool) {
+    TYPOS.store(typos, std::sync::atomic::Ordering::Relaxed);
     INCLUDE_HIDDEN.store(include_hidden, std::sync::atomic::Ordering::Relaxed);
     FILE_RESULT_LIMIT.store(result_limit, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1306,21 +1475,74 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
             add(path.clone(), &mut hits);
         }
     }
-    let mut f: Vec<Item> = hits
-        .into_iter()
-        .map(|(s, p)| {
-            let target = Target::Path { path: p.clone(), dir: false };
-            Item { score: s + lift(&target), title: file_name(&p), detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(), section: Section::Files, target }
-        })
-        .collect();
+    let row = |(s, p): (i32, PathBuf)| {
+        let target = Target::Path { path: p.clone(), dir: false };
+        Item { score: s + lift(&target), title: file_name(&p), detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(), section: Section::Files, target }
+    };
+    let mut f: Vec<Item> = hits.into_iter().map(row).collect();
     f.sort_by_key(|i| std::cmp::Reverse(i.score));
     f.truncate(limit);
+    let exact = !f.is_empty();
+    let mut nearest = None;
+    // the rows left: names that are nearly what was typed. WHY only then: they cost a look at every name there is, and with enough
+    // names that hold the text as it was typed nobody misses them.
+    if let Some(near) = near_query(query, typos_wanted()).filter(|_| f.len() < limit) {
+        let hidden = INCLUDE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
+        // (a name that matches as typed is in the list already)
+        let rank = |name: &str| near.rank(name).filter(|_| file_score(name, &q).is_none());
+        let mut n: Vec<Item> = rf_win::indexer::status()
+            .into_iter()
+            .filter(|(_, state, _, _)| *state == rf_win::indexer::State::Ready)
+            .filter_map(|(root, _, _, _)| rf_win::indexer::search_every_name(&root, hidden, limit, &rank))
+            .flatten()
+            .filter(|(_, p)| seen.insert(p.clone()))
+            .map(|(s, p)| (s * 4 - p.components().count() as i32 * 4, p))
+            .map(row)
+            .collect();
+        n.sort_by_key(|i| std::cmp::Reverse(i.score));
+        n.truncate(limit - f.len());
+        nearest = n.iter().filter_map(|i| near.rank(&i.title)).max();
+        // (after every name that matches, whatever its own score)
+        f.extend(n);
+    }
     for i in &mut f {
         if let Target::Path { path, dir } = &mut i.target {
             *dir = std::fs::metadata(&*path).is_ok_and(|m| m.is_dir());
         }
     }
-    FilesFound { items: f, index_building, index_off }
+    FilesFound { items: f, exact, near: nearest, index_building, index_off }
+}
+
+/// Whether an app this near to what was typed may stand above the files, the nearest of which is `file`. One that is close always, as an
+/// app does whose name matches; one that only has the letters in their order when no file is nearer: "raport" gave the app "Mixed Reality
+/// Portal" above the folder "Reports". Pure.
+fn app_comes(app: i32, file: Option<i32>) -> bool {
+    app >= rf_core::loose::CLOSE || file.is_none_or(|f| app > f)
+}
+
+/// The apps whose names are nearly `query`, best first; `file`: how near the nearest file is.
+fn near_apps(query: &str, file: Option<i32>) -> Vec<Item> {
+    let Some(near) = near_query(query, typos_wanted()) else { return Vec::new() };
+    let (_, lift) = lifts(query);
+    let mut a: Vec<Item> = apps()
+        .iter()
+        .filter_map(|app| {
+            let t = Target::App { id: app.id.clone(), name: app.name.clone() };
+            Some(Item { score: near.rank(&app.name).filter(|r| app_comes(*r, file))? + lift(&t), title: app.name.clone(), detail: String::new(), section: Section::Apps, target: t })
+        })
+        .collect();
+    a.sort_by_key(|i| std::cmp::Reverse(i.score));
+    a.truncate(MAX_APPS);
+    a
+}
+
+/// `query` as the names that are nearly it are looked for, if they are `wanted` (`Settings::quick_search_typos`). Not for a pattern or
+/// an `ext:` word: those say exactly what is meant.
+fn near_query(query: &str, wanted: bool) -> Option<rf_core::loose::Loose> {
+    if !wanted || query.contains(['*', '?']) || rf_core::namefilter::has_ext_word(query) {
+        return None;
+    }
+    rf_core::loose::Loose::new(query)
 }
 
 /// History can include a file beyond the index's result cap. Only probe matching paths on disk.
@@ -1412,7 +1634,10 @@ pub fn close(cx: &mut App) {
 /// the Dock or another topmost window does not cover it while it holds the keyboard.
 pub fn preview_closed(cx: &mut App) {
     if let Some(w) = host(cx).window {
-        let _ = w.update(cx, |this, _, _| rf_win::look::win::set_topmost(this.hwnd, true));
+        let _ = w.update(cx, |this, _, _| {
+            this.previewing = false;
+            rf_win::look::win::set_topmost(this.hwnd, true);
+        });
     }
 }
 
@@ -1450,6 +1675,10 @@ pub fn toggle(cx: &mut App) {
         log::info!("quick search: a full screen program is in front and the window stays closed");
         return;
     }
+    // (the file index is let go of while nobody searches: it is read again while the window comes up)
+    rf_win::indexer::wake();
+    let here = commands::Here::of(cx);
+    let outside = if here.is_none() { commands::Here::window_outside(cx) } else { None };
     let images = match host(cx).images.clone() {
         Some(i) => i,
         None => {
@@ -1547,11 +1776,17 @@ pub fn toggle(cx: &mut App) {
         } else if !test {
             rf_win::window::bring_to_front(hwnd);
         }
-        cx.new(|cx| QuickSearch::new(images, ready, max_h, glassy, bar, origin, window, cx))
+        cx.new(|cx| QuickSearch::new(images, ready, max_h, glassy, bar, origin, here, outside, window, cx))
     }) {
         Ok(w) => host(cx).window = Some(w),
         Err(e) => log::warn!("quick search window: {e:#}"),
     }
+}
+
+/// Opens a rustyfiles tab that searches every drive for `query`.
+fn search_everywhere(query: String, cx: &mut App) {
+    let msg = format!("{}{query}", crate::workspace::SEARCH_PREFIX);
+    cx.defer(move |cx| crate::workspace::route_ipc(msg, cx));
 }
 
 struct DragPress {
@@ -1573,6 +1808,8 @@ pub struct QuickSearch {
     /// The search `items` came from: Enter pressed before the newest results arrive waits
     /// for them (it would open the previous query's result).
     items_generation: u64,
+    /// The text of the last search.
+    searched: Option<SharedString>,
     pending: Option<How>,
     menu_requested: bool,
     /// The window's tallest size (from its top to the screen's bottom): the list scrolls past it.
@@ -1598,20 +1835,34 @@ pub struct QuickSearch {
     frame: Option<Point<Pixels>>,
     /// Where the pointer was last seen over the bar's rows: a row that comes to lie under a pointer at rest is not picked.
     pointer: Option<Point<Pixels>>,
+    /// DirectLook shows a row of this list (until [`preview_closed`]).
+    previewing: bool,
+    /// When the user's own keys opened the preview, while they are still down ([`Self::preview_let_go`]).
+    preview_held: Option<Instant>,
+    /// They were pressed before the rows for the last letter came: the preview opens with them.
+    preview_wanted: bool,
     _glass_watch: Option<Task<()>>,
+    /// The open folder, for the commands.
+    here: Option<commands::Here>,
+    /// The folder of the desktop or the Explorer window in front is being asked for; Enter waits, "mkdir name" would search the web.
+    asking: Option<Task<()>>,
     _search: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
 impl QuickSearch {
     #[allow(clippy::too_many_arguments)]
-    fn new(images: Entity<ImageCache>, ready: Option<Vec<Item>>, max_h: f32, glassy: bool, bar: bool, asked: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(images: Entity<ImageCache>, ready: Option<Vec<Item>>, max_h: f32, glassy: bool, bar: bool, asked: Point<Pixels>, here: Option<commands::Here>, outside: Option<(TargetKind, isize)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Uygulama, dosya ya da web'de ara")));
-        let mut subs = vec![cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
-            if let InputEvent::Change = ev {
+        let mut subs = vec![cx.subscribe_in(&input, window, |this: &mut Self, input, ev: &InputEvent, _, cx| {
+            if ev.changes_search() {
                 // typed into while it still opens: the card is there at once, so that the letters are seen
                 this.opening = None;
-                this.run_search(cx);
+                // (an arrow key ends a composed syllable that was searched for already: a second search would put the selection back
+                // on the first row, issue 7824)
+                if this.searched.as_ref() != Some(&input.read(cx).value()) {
+                    this.run_search(cx);
+                }
             }
         })];
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
@@ -1669,6 +1920,7 @@ impl QuickSearch {
             selected: 0,
             generation: 0,
             items_generation: 0,
+            searched: None,
             pending: None,
             menu_requested: false,
             max_h,
@@ -1684,10 +1936,18 @@ impl QuickSearch {
             placed: asked,
             frame: None,
             pointer: None,
+            previewing: false,
+            preview_held: None,
+            preview_wanted: false,
             _glass_watch: glass_watch,
+            here,
+            asking: None,
             _search: None,
             _subs: subs,
         };
+        if let Some(window) = outside {
+            this.ask_outside(window, cx);
+        }
         match ready {
             Some(items) => this.items = items,
             None => this.run_search(cx),
@@ -1739,15 +1999,35 @@ impl QuickSearch {
         cx.defer(|cx| crate::settings::update(cx, |s| s.quick_search_bar_moved = None));
     }
 
+    fn ask_outside(&mut self, window: (TargetKind, isize), cx: &mut Context<Self>) {
+        let found = cx.background_spawn(async move { commands::Here::outside(window) });
+        // (Explorer may not answer: Enter is not held for longer)
+        let late = cx.background_executor().timer(OUTSIDE_WAIT);
+        self.asking = Some(cx.spawn(async move |this, cx| {
+            let found = match futures::future::select(found, late).await {
+                futures::future::Either::Left((found, _)) => found,
+                futures::future::Either::Right(_) => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                (this.here, this.asking) = (found, None);
+                if commands::names_one(&this.input.read(cx).value()) {
+                    this.run_search(cx);
+                }
+            });
+        }));
+    }
+
     fn run_search(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.menu_requested = false;
         self.drag_press = None;
         let generation = self.generation;
-        let query = self.input.read(cx).value().to_string();
+        let query = self.input.read(cx).value();
+        self.searched = Some(query.clone());
         let s = cx.global::<Settings>();
         let (engine, with_bookmarks, index_on, show_recent) = (s.web_search, s.quick_search_bookmarks, s.name_index, s.quick_search_recent);
-        let work = cx.background_spawn(async move { search(&query, engine, with_bookmarks, index_on, show_recent) });
+        let (commands_on, here) = (s.quick_search_commands, self.here.clone());
+        let work = cx.background_spawn(async move { search(&query, engine, with_bookmarks, index_on, show_recent, commands_on.then_some(here.as_ref())) });
         self._search = Some(cx.spawn(async move |this, cx| {
             let found = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -1760,8 +2040,15 @@ impl QuickSearch {
                 this.items_generation = generation;
                 this.selected = 0;
                 this.reveal = true;
+                this.follow_preview(cx);
                 cx.notify();
+                if std::mem::take(&mut this.preview_wanted) && !this.previewing {
+                    let held = this.preview_held;
+                    this.toggle_preview(cx);
+                    this.preview_held = held;
+                }
                 if let Some(how) = this.pending.take() {
+                    // (kept once more while the folder of a command is not known yet)
                     this.activate(how, cx);
                 }
             });
@@ -1786,8 +2073,51 @@ impl QuickSearch {
         cx.notify();
     }
 
+    /// The user's own keys for it (`Settings::quick_search_preview_keys`): the preview of the selected file, and the same keys close
+    /// it, as Space does in a folder. Only for files and folders: Shift+Enter starts an app, and a key that says "preview" must not.
+    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        if self.previewing {
+            // (not only when DirectLook says it closed: that word goes to the first rustyfiles that runs, and one that missed it would
+            // take every later Esc for the preview's)
+            self.previewing = false;
+            rf_win::look::win::set_topmost(self.hwnd, true);
+            crate::look::ipc::send(crate::look::ipc::Msg::Close, false);
+        } else if self.items_generation != self.generation {
+            // (the rows of the last letter are not there yet, and their first may be an app: looked at again when they come)
+            self.preview_wanted = !self.preview_wanted;
+            self.preview_held = self.preview_wanted.then(Instant::now);
+            crate::folder_view::QUICK_LOOK_USED.store(false, std::sync::atomic::Ordering::Relaxed);
+        } else if self.items.get(self.selected).is_some_and(|i| matches!(i.target, Target::Path { .. })) {
+            self.activate(How::Preview, cx);
+            self.preview_held = Some(Instant::now());
+            crate::folder_view::QUICK_LOOK_USED.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The preview's own keys were let go: held for a while, they showed it only for that long, as a held Space does in a folder.
+    fn preview_let_go(&mut self, cx: &mut Context<Self>) {
+        let Some(pressed) = self.preview_held.take() else { return };
+        let used = crate::folder_view::QUICK_LOOK_USED.load(std::sync::atomic::Ordering::Relaxed);
+        if (self.previewing || self.preview_wanted) && crate::folder_view::peek_ends(pressed.elapsed(), used) && crate::look::config::LookSettings::load().look_hold_to_close {
+            self.preview_wanted = false;
+            if self.previewing {
+                self.toggle_preview(cx);
+            }
+        }
+    }
+
+    /// The open preview goes to the row that is selected now, as it follows the selection in a folder.
+    fn follow_preview(&self, cx: &App) {
+        if self.previewing
+            && !cx.global::<Settings>().quick_search_preview_keys.is_empty()
+            && let Some(Target::Path { path, .. }) = self.items.get(self.selected).map(|i| &i.target)
+        {
+            crate::look::ipc::send(crate::look::ipc::Msg::Follow(path.clone()), false);
+        }
+    }
+
     fn activate(&mut self, how: How, cx: &mut Context<Self>) {
-        if self.items_generation != self.generation {
+        if self.items_generation != self.generation || (self.asking.is_some() && commands::names_one(&self.input.read(cx).value())) {
             self.pending = Some(how);
             return;
         }
@@ -1834,7 +2164,17 @@ impl QuickSearch {
                 // closes when another window takes the foreground
                 rf_win::look::win::set_topmost(self.hwnd, false);
                 rf_win::look::win::allow_any_foreground();
+                self.previewing = true;
                 crate::look::ipc::send(crate::look::ipc::Msg::Show(path.clone(), crate::look::ShowOpts::default()), true);
+            }
+            (Target::Path { path, dir: true }, How::Open) if item.section == Section::Command && self.here.as_ref().is_some_and(|h| !h.outside) => {
+                // (".." and "~" go there in the tab they were typed for)
+                let (view, to) = (self.here.as_ref().map(|h| h.view.clone()), rf_core::Location::Path(path.clone()));
+                cx.defer(move |cx| {
+                    if let Some(view) = view.and_then(|v| v.upgrade()) {
+                        view.update(cx, |v, cx| v.navigate(to, cx));
+                    }
+                });
             }
             (Target::Path { path, dir: true }, How::Open) => {
                 // a folder opens in rustyfiles
@@ -1860,13 +2200,30 @@ impl QuickSearch {
                 });
             }
             (Target::Calc { result }, _) => cx.write_to_clipboard(ClipboardItem::new_string(result.clone())),
+            (Target::Command { does: commands::Does::Fill(text) }, _) => {
+                let text = text.clone();
+                // (this view is being updated, and the box needs its window)
+                cx.defer(move |cx| {
+                    if let Some(w) = host(cx).window {
+                        let _ = w.update(cx, |this, window, cx| {
+                            this.input.update(cx, |s, cx| s.set_value(text, window, cx));
+                            this.run_search(cx);
+                        });
+                    }
+                });
+                return;
+            }
+            (Target::Command { does }, _) => {
+                let (does, here) = (does.clone(), self.here.clone());
+                cx.defer(move |cx| commands::run(does, here.as_ref(), cx));
+            }
             (Target::RecycleBin, _) => {
                 let msg = "shell:RecycleBinFolder".to_string();
                 cx.defer(move |cx| crate::workspace::route_ipc(msg, cx));
             }
         }
         // (an answer has nothing to preview: every way of choosing it copies and closes)
-        if !matches!(how, How::Preview) || matches!(item.target, Target::Calc { .. }) {
+        if !matches!(how, How::Preview) || matches!(item.target, Target::Calc { .. } | Target::Command { .. }) {
             let query = self.input.read(cx).value().to_string();
             remember_for(&query, &item);
             close_later(cx);
@@ -2088,12 +2445,29 @@ fn window_owner(_hwnd: isize) -> String {
     "no window".into()
 }
 
+/// The key of a shortcut, without its modifiers ("ctrl--" is Ctrl and minus).
+fn last_key(keys: &str) -> &str {
+    if keys.ends_with('-') { "-" } else { keys.rsplit('-').next().unwrap_or(keys) }
+}
+
+/// Whether the preview can have these keys: not those the search box needs for typing and editing, nor those that already do something
+/// in the list. Shift+Space is the one that would type and is let through: a space needs no Shift.
+pub(crate) fn preview_can_have(keys: &str) -> bool {
+    let key = last_key(keys);
+    let list = ["enter", "escape", "tab", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "backspace", "delete", "insert", "menu", "apps"];
+    let edits = ["ctrl-a", "ctrl-c", "ctrl-v", "ctrl-x", "ctrl-y", "ctrl-z", "ctrl-shift-z", "shift-f10"];
+    // (Ctrl+Alt with a character is AltGr, which types on many keyboards)
+    let altgr = keys.contains("ctrl-") && keys.contains("alt-") && key.chars().count() == 1;
+    keys == "shift-space" || !(altgr || crate::actions::types_text(keys) || list.contains(&key) || edits.contains(&keys))
+}
+
 fn close_later<T>(cx: &mut Context<T>) {
     cx.defer(close);
 }
 
 pub(crate) fn section_title(s: Section) -> &'static str {
     match s {
+        Section::Command => t!("Komutlar"),
         Section::Recent => t!("Son kullanılanlar"),
         Section::Best => t!("En iyi eşleşme"),
         Section::Apps => t!("Uygulamalar"),
@@ -2134,6 +2508,7 @@ impl QuickSearch {
             Target::Setting { .. } => L::Settings,
             Target::Calc { .. } => L::Copy,
             Target::RecycleBin => L::Trash,
+            Target::Command { does } => does.icon(),
         };
         let bar = self.bar;
         div()
@@ -2379,6 +2754,8 @@ impl Render for QuickSearch {
         // the section titles are list children too: the height they take is not a result row's
         let titles = child - n;
         let on_answer = matches!(self.items.get(self.selected), Some(Item { target: Target::Calc { .. }, .. }));
+        // (a command has no folder to be shown in and nothing to preview)
+        let on_command = matches!(self.items.get(self.selected), Some(Item { target: Target::Command { .. }, .. }));
         let margin = if bar { bar_look::MARGIN } else { 0. };
         let width = if bar { bar_look::WIDTH + 2. * margin } else { WIDTH };
         let vh = window.viewport_size().height;
@@ -2406,8 +2783,18 @@ impl Render for QuickSearch {
             self.opening = None;
         }
         let keys = cx.global::<Settings>().quick_search_keys.clone();
+        let preview_keys = cx.global::<Settings>().quick_search_preview_keys.clone();
+        let held_key = last_key(&preview_keys).to_string();
+        // (the preview keys are asked first: with Ctrl+F for them, the hint would name a key that does something else)
+        let find_hint = preview_keys != "ctrl-f";
+        let preview_hint: SharedString = if preview_keys.is_empty() {
+            t!("Shift+Enter: önizle").into()
+        } else {
+            t!("{keys}: önizle").replace("{keys}", &crate::keymap_editor::pretty(&preview_keys)).into()
+        };
         v_flex()
             .size_full()
+            .children(rf_ui::wheel_pan::in_window(window, cx))
             .when(!bar, |d| d.bg(fill))
             // the transparent margin around the card is not the search: a click there closes it, as a click beside it does
             .when(bar, |d| {
@@ -2431,6 +2818,12 @@ impl Render for QuickSearch {
                     cx.notify();
                 }
             }))
+            // (whichever of them comes up first: Shift may be let go before Space)
+            .capture_key_up(cx.listener(move |this, ev: &KeyUpEvent, _, cx| {
+                if this.preview_held.is_some() && ev.keystroke.key == held_key {
+                    this.preview_let_go(cx);
+                }
+            }))
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 if this.dragging {
                     cx.stop_propagation();
@@ -2447,10 +2840,19 @@ impl Render for QuickSearch {
                     cx.notify();
                     return;
                 }
+                if !preview_keys.is_empty() && crate::keymap_editor::keys_of(&ev.keystroke).as_deref() == Some(preview_keys.as_str()) {
+                    cx.stop_propagation();
+                    // (a held key repeats: one preview per press)
+                    if !ev.is_held {
+                        this.toggle_preview(cx);
+                    }
+                    return;
+                }
                 match key {
                     "down" if n > 0 => {
                         this.selected = (this.selected + 1) % n;
                         this.reveal = true;
+                        this.follow_preview(cx);
                         // the keyboard stays in the search box while it walks the list, so typing keeps working (issue 2287)
                         this.input.update(cx, |s, cx| s.focus(window, cx));
                         cx.stop_propagation();
@@ -2459,6 +2861,7 @@ impl Render for QuickSearch {
                     "up" if n > 0 => {
                         this.selected = (this.selected + n - 1) % n;
                         this.reveal = true;
+                        this.follow_preview(cx);
                         this.input.update(cx, |s, cx| s.focus(window, cx));
                         cx.stop_propagation();
                         cx.notify();
@@ -2467,8 +2870,18 @@ impl Render for QuickSearch {
                     "tab" if n > 0 && !m.control && !m.alt && !m.platform => {
                         this.selected = (this.selected + if m.shift { n - 1 } else { 1 }) % n;
                         this.reveal = true;
+                        this.follow_preview(cx);
                         cx.stop_propagation();
                         cx.notify();
+                    }
+                    // the words to a rustyfiles window, which searches every drive for them (the key hints name it)
+                    "f" if m.control && !m.shift && !m.alt => {
+                        cx.stop_propagation();
+                        let query = this.input.read(cx).value().trim().to_string();
+                        if !query.is_empty() {
+                            search_everywhere(query, cx);
+                            close_later(cx);
+                        }
                     }
                     "delete" if m.shift && this.items.get(this.selected).is_some_and(|i| i.section == Section::Recent) => {
                         cx.stop_propagation();
@@ -2478,6 +2891,11 @@ impl Render for QuickSearch {
                     "enter" => {
                         cx.stop_propagation();
                         this.activate(How::from_keys(m.control, m.shift), cx);
+                    }
+                    // (the preview first, then the search)
+                    "escape" if !preview_keys.is_empty() && this.previewing => {
+                        cx.stop_propagation();
+                        this.toggle_preview(cx);
                     }
                     "escape" => {
                         cx.stop_propagation();
@@ -2553,9 +2971,12 @@ impl Render for QuickSearch {
                             let mut hints: Vec<SharedString> = Vec::new();
                             if on_answer {
                                 hints.push(format!("\u{21b5} {}", t!("Panoya kopyala")).into());
-                            } else {
+                            } else if !on_command {
                                 hints.push(t!("Ctrl+Enter: klasörde göster").into());
-                                hints.push(t!("Shift+Enter: önizle").into());
+                                hints.push(preview_hint.clone());
+                            }
+                            if find_hint {
+                                hints.push(format!("Ctrl+F: {}", t!("Her yerde ara")).into());
                             }
                             hints.push("\u{2191}\u{2193}  \u{21b5}  Esc".into());
                             d.child(bar_look::footer(crate::keymap_editor::pretty(&keys), hints, &p))
@@ -2571,8 +2992,10 @@ impl Render for QuickSearch {
                                     .border_color(p.divider)
                                     .text_xs()
                                     .text_color(p.text_tertiary)
-                                    .when(!on_answer, |d| d.child(t!("Enter: aç")).child(t!("Ctrl+Enter: klasörde göster")).child(t!("Shift+Enter: önizle")))
+                                    .when(on_command, |d| d.child(t!("Enter: çalıştır")))
+                                    .when(!on_answer && !on_command, |d| d.child(t!("Enter: aç")).child(t!("Ctrl+Enter: klasörde göster")).child(preview_hint.clone()))
                                     .when(on_answer, |d| d.child(format!("Enter: {}", t!("Panoya kopyala"))))
+                                    .when(find_hint && !query.trim().is_empty(), |d| d.child(format!("Ctrl+F: {}", t!("Her yerde ara"))))
                                     .child(t!("Esc: kapat")),
                             )
                         }),
@@ -2621,6 +3044,25 @@ impl Render for QuickSearch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bookmarks_are_found_by_the_profile_folders() {
+        let root = std::env::temp_dir().join(format!("rf-bookmark-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for profile in ["Profile 2", "Default", "Crashpad"] {
+            std::fs::create_dir_all(root.join(profile)).unwrap();
+        }
+        // (a `Local State` that names other profiles changes nothing: it is not read)
+        std::fs::write(root.join("Local State"), br#"{"profile":{"info_cache":{"Profile 9":{}}}}"#).unwrap();
+        for profile in ["Profile 2", "Default"] {
+            std::fs::write(root.join(profile).join("Bookmarks"), b"{}").unwrap();
+        }
+        let got = super::bookmark_files_in(&root);
+        let missing = super::bookmark_files_in(&root.join("no such folder"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got, [root.join("Default").join("Bookmarks"), root.join("Profile 2").join("Bookmarks")]);
+        assert!(missing.is_empty());
+    }
+
     #[cfg(windows)]
     #[test]
     fn ctrl_shift_enter_runs_only_programs_as_administrator() {
@@ -2787,6 +3229,58 @@ mod tests {
     }
 
     #[test]
+    fn the_preview_gets_no_keys_that_type_or_that_the_list_has() {
+        for keys in ["shift-space", "ctrl-space", "ctrl-p", "alt-q", "f3", "ctrl-shift-c"] {
+            assert!(super::preview_can_have(keys), "{keys}");
+        }
+        for keys in ["space", "a", "shift-a", "-", "enter", "ctrl-enter", "escape", "down", "shift-tab", "delete", "ctrl-v", "ctrl-shift-z", "ctrl-alt-l", "shift-f10"] {
+            assert!(!super::preview_can_have(keys), "{keys}");
+        }
+        assert_eq!(["shift-space", "f3", "ctrl--", "ctrl-shift-p"].map(super::last_key), ["space", "f3", "-", "p"]);
+    }
+
+    /// Issue 4730: the shortcuts pinned to Start are found by their names, each one, and never beside an app of the same name.
+    #[test]
+    fn a_pinned_shortcut_is_found_after_the_apps_and_not_beside_one_of_its_name() {
+        let app = |name: &str, id: &str| rf_win::apps::App { name: name.into(), id: id.into() };
+        let listed = [app("Phone Link", "phone!App"), app("Firefox", "ff"), app("Paint", "paint!App")];
+        let own = |file: &str| format!(r"C:\cfg\start-pins\{file}.lnk");
+        let pinned = [app("Phone tablet", &own("Phone tablet")), app("firefox ", &own("firefox")), app("Phone", &own("Phone")), app("Phone", &own("Phone (2)"))];
+        let ids = |pinned: &[rf_win::apps::App], q: &str| -> Vec<String> {
+            super::app_items(&listed, pinned, q, &|_: &super::Target| 0).into_iter().map(|i| if let super::Target::App { id, .. } = i.target { id } else { String::new() }).collect()
+        };
+        assert_eq!(ids(&pinned, "phone"), ["phone!App".to_string(), own("Phone tablet"), own("Phone"), own("Phone (2)")]);
+        assert_eq!(ids(&pinned, "firefox"), ["ff"]);
+        assert_eq!(ids(&[], "phone"), ["phone!App"], "nothing pinned: the apps alone, as before");
+    }
+
+    #[test]
+    fn nearly_right_names_are_looked_for_only_when_wanted_and_never_for_a_pattern() {
+        use super::{Settings, near_query};
+        assert!(!Settings::default().quick_search_typos && near_query("projrep", false).is_none(), "off by default");
+        for q in ["projrep", "win tool"] {
+            assert!(near_query(q, true).is_some(), "{q}");
+        }
+        for q in ["*.pdf", "proj?ep", "ext:pdf report", "abc"] {
+            assert!(near_query(q, true).is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn a_loosely_similar_app_does_not_stand_above_a_nearer_file() {
+        let comes = |q: &str, app: &str, file: Option<&str>| {
+            let near = super::near_query(q, true).unwrap();
+            super::app_comes(near.rank(app).unwrap(), file.map(|f| near.rank(f).unwrap()))
+        };
+        assert!(!comes("raport", "Mixed Reality Portal", Some("Reports")));
+        assert!(!comes("reprot", "Repeater Host", Some("report January.docx")));
+        // an app that is meant stays first, also where a file or folder of its name is as near
+        assert!(comes("notpad", "Notepad", Some("not paid.pdf")) && comes("notpad", "Notepad", Some("Notepad")));
+        assert!(comes("photshop", "Adobe Photoshop 2026", Some("Photoshop")));
+        assert!(comes("raport", "Mixed Reality Portal", None), "nothing else was found");
+    }
+
+    #[test]
     fn remote_desktop_is_found_by_its_short_names_in_any_language() {
         let id = "Microsoft.Windows.RemoteDesktop";
         for name in ["Remote Desktop Connection", "Uzak Masaüstü Bağlantısı"] {
@@ -2821,7 +3315,7 @@ mod tests {
         let look_up = |path: &std::path::Path, dir| {
             let path_text = path.display();
             [path_text.to_string(), format!("  \"{path_text}\"  "), format!("'{path_text}'")]
-                .map(|query| (search(&query, WebSearch::Google, false, false, false), path.to_path_buf(), dir))
+                .map(|query| (search(&query, WebSearch::Google, false, false, false, None), path.to_path_buf(), dir))
         };
         let results = look_up(&file, false).into_iter().chain(look_up(&folder, true));
         let missing = super::direct_file_path(&folder.join("missing.png").display().to_string());
@@ -2841,6 +3335,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn a_drive_is_found_by_its_letter_and_colon() {
+        let letter = std::env::var("SystemDrive").unwrap().to_ascii_uppercase();
+        let root = std::path::PathBuf::from(format!("{letter}\\"));
+        for query in [letter.clone(), letter.to_lowercase(), format!(" {letter} "), format!("{letter}\\"), format!("{letter}/")] {
+            let found = search(&query, WebSearch::Google, false, false, false, None).items;
+            assert_eq!(found[0].target, Target::Path { path: root.clone(), dir: true }, "{query:?}");
+            assert!(found[0].title.contains(&format!("({letter})")), "{:?}", found[0].title);
+        }
+        // a letter alone, and a name after the colon, are left to the search
+        for query in ["c", ":", "1:", "cc:", "C:x", "C::"] {
+            assert_eq!(super::typed_drive(query), None, "{query:?}");
+        }
+    }
+
+    /// Start had only the web search for a path (Discord, 2026-12-30).
+    #[test]
+    fn start_opens_a_typed_path_too() {
+        let start = |q: &str| super::search_start(q, crate::settings::WebSearch::Google, false, &[]);
+        let root = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap());
+        let found = start("%systemroot%");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].target, Target::Path { path: root.clone(), dir: true });
+        // still being typed: the folder it is on the way to, and the web search stays
+        let near = start(r"%systemroot%\System3");
+        assert_eq!(near[0].target, Target::Path { path: root.join("System32"), dir: true });
+        assert!(near.iter().any(|i| matches!(i.target, Target::Web { .. })));
+        assert!(start("50% off").iter().all(|i| !matches!(i.target, Target::Path { .. })));
+    }
+
+    #[test]
     fn a_path_written_with_an_environment_variable_is_found() {
         let root = std::env::var("SystemRoot").unwrap();
         let found = super::direct_file_path("%systemroot%").unwrap();
@@ -2856,6 +3381,32 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn a_path_that_is_not_there_offers_what_is_nearest() {
+        let root = std::env::temp_dir().join(format!("rf-near-path-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Reports")).unwrap();
+        std::fs::write(root.join("report.txt"), "a").unwrap();
+        std::fs::write(root.join("other.txt"), "a").unwrap();
+        let paths = |q: &str| super::near_paths(q).into_iter().map(|i| i.target).collect::<Vec<_>>();
+        // half a name: what starts with it, folders first
+        assert_eq!(
+            paths(&root.join("REP").display().to_string()),
+            [Target::Path { path: root.join("Reports"), dir: true }, Target::Path { path: root.join("report.txt"), dir: false }]
+        );
+        // nothing like it: the nearest folder that is there, however far up
+        let above = [Target::Path { path: root.clone(), dir: true }];
+        assert_eq!(paths(&root.join("shell-startup.log").display().to_string()), above);
+        assert_eq!(paths(&root.join(r"no\such\folder").display().to_string()), above);
+        // the web search stays, below them
+        let found = search(&root.join("nope").display().to_string(), WebSearch::Google, false, false, false, None);
+        assert_eq!(found.items[0].target, above[0]);
+        assert_eq!(found.items.last().unwrap().section, Section::Web);
+        // and what is no drive path is left to the search
+        assert!(paths("report").is_empty() && paths("50% off").is_empty() && paths(r"\\server\share\x").is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_pasted_web_address_is_the_direct_result() {
         for (query, url) in [
             (" https://example.com/path?q=a%20b&key=2#part \r\n", "https://example.com/path?q=a%20b&key=2#part"),
@@ -2863,7 +3414,7 @@ mod tests {
             ("http://[::1]:8080/test", "http://[::1]:8080/test"),
             ("www.example.com/path", "https://www.example.com/path"),
         ] {
-            let found = search(query, WebSearch::Google, false, false, false);
+            let found = search(query, WebSearch::Google, false, false, false, None);
             assert_eq!(found.items.len(), 1);
             let item = &found.items[0];
             assert_eq!(item.section, Section::Web);
@@ -2894,6 +3445,14 @@ mod tests {
         }
         assert!(recycle_bin_item(&fold("notepad"), &|_| 0).is_none());
         assert_eq!(drag_path(&Target::RecycleBin), None);
+    }
+
+    #[test]
+    fn the_web_search_can_be_turned_off() {
+        assert!(super::web_item("rust", WebSearch::Off).is_none());
+        assert_eq!(super::web_item(" rust ", WebSearch::Bing).unwrap().target, Target::Web { query: "rust".into() });
+        // an address typed whole is still opened: it is no search
+        assert!(direct_web_url("https://example.com").is_some());
     }
 
     #[test]
@@ -3153,5 +3712,33 @@ mod installed_tests {
         assert!(!super::blocked_by_fullscreen(false, false));
         assert!(!super::blocked_by_fullscreen(true, true));
         assert!(!super::blocked_by_fullscreen(true, false));
+    }
+
+    #[test]
+    fn dirty_refresh_runs_one_background_job_at_a_time_and_resets_after_panic() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        assert!(super::spawn_dirty_refresh_with(&FLAG, move || {
+            let _ = started_tx.send(());
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        }));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A second ask while the first is running is coalesced.
+        assert!(!super::spawn_dirty_refresh_with(&FLAG, || {}));
+        let _ = release.send(());
+        // Wait for the guard to release the flag, then verify a panicking job also releases it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while FLAG.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(super::spawn_dirty_refresh_with(&FLAG, || panic!("simulated refresh panic")));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while FLAG.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!FLAG.load(std::sync::atomic::Ordering::Acquire), "flag resets even when the refresh panics");
     }
 }

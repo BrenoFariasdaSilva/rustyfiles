@@ -218,7 +218,7 @@ const SKIP_ATTRS: u32 = attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_O
 /// Size, last write time and attributes, without opening the file (no recall of a placeholder).
 fn look(path: &Path) -> Option<(u64, u64, u32)> {
     use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA};
-    let w = crate::wide::wide(path.as_os_str());
+    let w = crate::wide::long_path(path);
     let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
     // SAFETY: `w` is NUL-terminated and outlives the call; `d` is the struct GetFileExInfoStandard fills.
     unsafe { GetFileAttributesExW(windows::core::PCWSTR(w.as_ptr()), GetFileExInfoStandard, (&mut d as *mut WIN32_FILE_ATTRIBUTE_DATA).cast()) }.ok()?;
@@ -259,12 +259,16 @@ pub fn protected_roots() -> Vec<String> {
 /// Whether a file must not be ticked for removal by itself (#3251): under one of `roots` ([`protected_roots`]); or directly under
 /// the root of any drive in a folder named like one of them (Windows on another drive, an old install's `\Windows`: wrongly
 /// sparing a folder only costs one click, wrongly ticking one can break a driver or Windows); in the Recycle Bin or `System Volume
-/// Information`; or marked System. Pure; case does not matter, and `C:\WindowsApps-mine` is not `C:\Windows`.
+/// Information`; in a user's `AppData` (programs that install for one user, such as Opera GX or Discord, live there with their
+/// profiles: a search of C: took one apart); in a Steam or Xbox library; a part of a program by its extension ([`PROGRAM_PARTS`]),
+/// wherever it lies; or marked System. Pure; case does not matter, and `C:\WindowsApps-mine` is not `C:\Windows`.
 pub fn is_protected(path: &Path, attributes: u32, roots: &[String]) -> bool {
     if attributes & attrs::SYSTEM != 0 {
         return true;
     }
-    let p = format!("{}\\", path.to_string_lossy().to_lowercase());
+    let low = path.to_string_lossy().to_lowercase();
+    // (a long path is written `\\?\C:\...`)
+    let p = format!("{}\\", low.strip_prefix(r"\\?\").unwrap_or(&low));
     if roots.iter().any(|r| p.starts_with(r.as_str())) {
         return true;
     }
@@ -272,10 +276,23 @@ pub fn is_protected(path: &Path, attributes: u32, roots: &[String]) -> bool {
     let bytes = p.as_bytes();
     if bytes.len() > 3 && bytes[1] == b':' && bytes[2] == b'\\' {
         let first = p[3..].split('\\').next().unwrap_or("");
-        return matches!(first, "windows" | "program files" | "program files (x86)" | "programdata" | "$recycle.bin" | "system volume information");
+        if matches!(first, "windows" | "program files" | "program files (x86)" | "programdata" | "$recycle.bin" | "system volume information" | "windowsapps" | "xboxgames") {
+            return true;
+        }
+        let mut parts = p[3..].split('\\');
+        if parts.next() == Some("users") && parts.nth(1) == Some("appdata") {
+            return true;
+        }
     }
-    false
+    if p.contains("\\steamapps\\") {
+        return true;
+    }
+    path.extension().is_some_and(|e| PROGRAM_PARTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
+
+/// Files a program loads from its own folder: every program brings its own copy, and one without it does not start. `exe` is not
+/// among them: the same installer downloaded twice is what a search is for.
+const PROGRAM_PARTS: [&str; 8] = ["dll", "sys", "ocx", "drv", "mui", "pyd", "node", "winmd"];
 
 /// Opens a file for reading, letting others read, write and delete it meanwhile (a search must not lock anyone out).
 fn open(path: &Path) -> Option<File> {
@@ -562,6 +579,26 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A copy in a deep folder is past 260 characters: the tree lists it, so the search has to read it.
+    #[test]
+    fn copies_past_260_characters_are_found() {
+        let dir = temp("long");
+        let deep = dir.join("a".repeat(120)).join("b".repeat(120));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("one.txt"), b"same text").unwrap();
+        fs::write(deep.join("two.txt"), b"same text").unwrap();
+        assert!(deep.join("one.txt").as_os_str().len() > 260);
+
+        let out = search(&dir, 1);
+        assert_eq!(out.skipped, 0);
+        assert_eq!(out.groups.len(), 1, "{:?}", out.groups);
+        assert_eq!(names(&out.groups[0]), vec!["one.txt", "two.txt"]);
+        // asked again right before the copies go to the Recycle Bin
+        let copy = &out.groups[0].files[1];
+        assert!(unchanged(&copy.path, out.groups[0].size, copy.modified));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn hard_links_of_one_file_are_one_file() {
         let dir = temp("links");
@@ -661,9 +698,9 @@ mod tests {
         assert!(p(r"C:\Program Files\App\b.dll", 0));
         assert!(p(r"C:\ProgramData\NVIDIA Corporation\x.bin", 0));
         // a name that only starts the same is not the folder
-        assert!(!p(r"C:\WindowsApps-mine\a.dll", 0));
-        assert!(!p(r"C:\Program Files Old\b.dll", 0));
-        assert!(!p(r"C:\Users\me\Documents\a.dll", 0));
+        assert!(!p(r"C:\WindowsApps-mine\a.txt", 0));
+        assert!(!p(r"C:\Program Files Old\b.txt", 0));
+        assert!(!p(r"C:\Users\me\Documents\a.txt", 0));
         // marked System anywhere
         assert!(p(r"C:\Users\me\pagefile.sys", attrs::SYSTEM));
         assert!(!p(r"C:\Users\me\a.txt", attrs::HIDDEN));
@@ -673,8 +710,23 @@ mod tests {
         assert!(p(r"E:\$Recycle.Bin\S-1-5-21\$R123.txt", 0));
         assert!(p(r"E:\System Volume Information\x", 0));
         // below the root only: D:\data\Windows is the person's own folder
-        assert!(!p(r"D:\data\Windows\a.dll", 0));
-        assert!(!p(r"D:\WindowsBackup\a.dll", 0));
+        assert!(!p(r"D:\data\Windows\a.txt", 0));
+        assert!(!p(r"D:\WindowsBackup\a.txt", 0));
+        // programs that install themselves for one user, with their profiles (Discord: Opera GX was gone after a search of C:)
+        assert!(p(r"C:\Users\me\AppData\Local\Programs\Opera GX\opera.exe", 0));
+        assert!(p(r"C:\Users\me\AppData\Roaming\Opera Software\Opera GX Stable\Preferences", 0));
+        assert!(p(r"D:\Users\other\appdata\LocalLow\x\a.bin", 0));
+        assert!(!p(r"C:\Users\me\Downloads\AppData\a.txt", 0), "only the profile's own AppData");
+        assert!(p(r"\\?\C:\Users\me\AppData\Local\x\a.bin", 0) && p(r"\\?\C:\Windows\a.txt", 0), "a long path");
+        // a game library on any drive
+        assert!(p(r"E:\SteamLibrary\steamapps\common\Game\data.pak", 0));
+        assert!(p(r"E:\XboxGames\Game\Content\data.pak", 0));
+        assert!(p(r"E:\WindowsApps\App_1.0\logo.png", 0));
+        // a program's parts wherever it lies; an installer twice in Downloads is what the search is for
+        assert!(p(r"D:\Tools\Portable\Qt6Core.DLL", 0));
+        assert!(p(r"D:\Tools\Python\DLLs\_ssl.pyd", 0));
+        assert!(!p(r"C:\Users\me\Downloads\setup (1).exe", 0));
+        assert!(!p(r"C:\Users\me\Pictures\a.jpg", 0));
     }
 
     #[test]

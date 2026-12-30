@@ -219,17 +219,24 @@ impl Activity {
     }
 }
 
-/// A search snapshot shares immutable batches with the list. Only the last batch can be short (issue 2113).
+/// A search snapshot shares immutable batches with the list (issue 2113). Any batch can be short: each drive's bin is read by itself, and
+/// ends with what is left over.
 #[derive(Clone, Default)]
 struct Rows {
     batches: Vec<Arc<[RecycleItem]>>,
+    /// The row each batch begins at.
+    starts: Vec<usize>,
     len: usize,
     total: u64,
 }
 
 impl Rows {
     fn push(&mut self, batch: Vec<RecycleItem>) {
-        debug_assert!(self.len % BATCH == 0 && batch.len() <= BATCH);
+        // (two batches that begin at one row could not be told apart)
+        if batch.is_empty() {
+            return;
+        }
+        self.starts.push(self.len);
         self.len += batch.len();
         self.total = batch.iter().fold(self.total, |sum, item| sum.saturating_add(item.size));
         self.batches.push(batch.into());
@@ -245,15 +252,22 @@ impl Rows {
     fn len(&self) -> usize { self.len }
     fn is_empty(&self) -> bool { self.len == 0 }
 
+    /// The batch row `i` is in, and its place there.
+    fn place(&self, i: usize) -> Option<(usize, usize)> {
+        let at = self.starts.partition_point(|&start| start <= i).checked_sub(1)?;
+        (i < self.len).then(|| (at, i - self.starts[at]))
+    }
+
     fn get(&self, i: usize) -> Option<&RecycleItem> {
-        self.batches.get(i / BATCH)?.get(i % BATCH)
+        let (batch, at) = self.place(i)?;
+        self.batches[batch].get(at)
     }
 }
 
 impl std::ops::Index<usize> for Rows {
     type Output = RecycleItem;
     fn index(&self, i: usize) -> &Self::Output {
-        &self.batches[i / BATCH][i % BATCH]
+        self.get(i).expect("a row of the list")
     }
 }
 
@@ -378,6 +392,16 @@ impl RecycleView {
                 }
             })
         });
+        // a read that takes this long says in the log where it stands: "Loading..." alone told nobody anything (issue 4962)
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(10)).await;
+            let _ = this.update(cx, |v, _| {
+                if v.load_gen == reading && v.activity.loading {
+                    log::warn!("recycle bin: still reading after 10 s, {} items so far, at: {}", v.items.len(), rf_win::recycle::reading_now());
+                }
+            });
+        })
+        .detach();
         self._task = Some(cx.spawn(async move |this, cx| {
             while let Some(batch) = rx.next().await {
                 if this.update(cx, |v, cx| {
@@ -725,7 +749,8 @@ impl RecycleView {
         cx.notify();
     }
 
-    fn run(&mut self, cx: &mut Context<Self>, f: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
+    /// `f` gives back the folders it restored: their pins come back too.
+    fn run(&mut self, cx: &mut Context<Self>, f: impl FnOnce() -> anyhow::Result<Vec<std::path::PathBuf>> + Send + 'static) {
         self.activity.busy = true;
         let work = cx.background_spawn(async move {
             rf_win::shell::ensure_com();
@@ -734,9 +759,12 @@ impl RecycleView {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |v, cx| {
-                if let Err(e) = result {
-                    log::warn!("recycle: {e:#}");
-                    v.status = Some((e.to_string(), true));
+                match result {
+                    Ok(folders) => crate::places::pins_return(cx, &folders),
+                    Err(e) => {
+                        log::warn!("recycle: {e:#}");
+                        v.status = Some((e.to_string(), true));
+                    }
                 }
                 v.activity.busy = false;
                 v.reload(cx);
@@ -754,7 +782,7 @@ impl RecycleView {
         let items: Vec<RecycleItem> = rf_core::recycle_bin::command_targets(&self.order, &self.selected).into_iter().filter_map(|i| self.items.get(i).cloned()).collect();
         if !items.is_empty() {
             self.status = None;
-            self.run(cx, move || rf_win::recycle::restore(&items));
+            self.run(cx, move || rf_win::recycle::restore(&items).map(|()| crate::places::back_from_bin(&items)));
         }
     }
 
@@ -849,7 +877,8 @@ impl RecycleView {
                 if v.activity.blocked() {
                     return;
                 }
-                v.status = None;
+                // (issue 6976: busy only greys the buttons, so say what is happening until the report replaces it)
+                v.status = Some((t!("Geri Dönüşüm Kutusu boşaltılıyor…").to_string(), false));
                 v.activity.busy = true;
                 // (asked already: no Windows dialog, no progress window; verify counts before/after off the UI thread, issue 5160)
                 let work = cx.background_spawn(async move {
@@ -865,6 +894,7 @@ impl RecycleView {
                     let _ = me.update(cx, |v, cx| {
                         v.activity.busy = false;
                         v.status = recycle_text::empty_status(&report);
+                        crate::undo::forget_emptied(cx);
                         v.reload(cx);
                     });
                 })
@@ -930,7 +960,7 @@ impl RecycleView {
         // Issue 5976: the shell's engine shows no window here (issue 870), and tens of thousands of items take minutes: the page says
         // that it is at work, until the answer takes this line's place.
         self.status = Some((format!("{} {}", t!("Kalıcı olarak siliniyor:"), crate::i18n::items(keys.len())), false));
-        let work = cx.background_spawn(async move { rf_core::recycle_bin::delete_through(&rf_win::recycle::ShellBin::new(&keys), &keys) });
+        let work = cx.background_spawn(async move { rf_win::recycle::delete_verified(&keys) });
         cx.spawn(async move |this, cx| {
             let report = work.await;
             if report.error.is_some() || report.collateral > 0 {
@@ -939,6 +969,7 @@ impl RecycleView {
             let _ = this.update(cx, |v, cx| {
                 v.activity.busy = false;
                 v.status = Some(recycle_text::delete_status(&report));
+                crate::undo::forget_emptied(cx);
                 v.reload(cx);
             });
         })
@@ -946,13 +977,18 @@ impl RecycleView {
         cx.notify();
     }
 
+    pub(crate) fn settings_dialog(&self) -> Option<Entity<BinSettingsDialog>> {
+        self.settings.clone()
+    }
+
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.is_some() {
             return;
         }
         let store: Store = std::sync::Arc::new(rf_win::recycle_settings::SystemBinSettings);
+        let restore = window.focused(cx);
         let dlg = cx.new(|cx| BinSettingsDialog::new(store, window, cx));
-        self._settings_sub = Some(cx.subscribe_in(&dlg, window, |this, _, ev: &BinDialogEvent, window, cx| {
+        self._settings_sub = Some(cx.subscribe_in(&dlg, window, move |this, _, ev: &BinDialogEvent, window, cx| {
             let BinDialogEvent::Closed(saved) = ev;
             this.settings = None;
             this.status = match saved {
@@ -960,7 +996,10 @@ impl RecycleView {
                 Some(rf_core::recycle_bin::SaveOutcome::Unchanged) => Some((t!("Ayarlarda değişiklik yok").to_string(), false)),
                 None => this.status.take(),
             };
-            window.focus(&this.focus, cx);
+            // A save can finish after another program opened a tab in front of this one.
+            if this.focus.is_rendered(window) {
+                window.focus(restore.as_ref().filter(|h| h.is_rendered(window)).unwrap_or(&this.focus), cx);
+            }
             cx.notify();
         }));
         self.settings = Some(dlg);
@@ -1117,10 +1156,11 @@ fn picture_tip(images: &Entity<ImageCache>, rows: &Rows, i: usize, cx: &App) -> 
         return None;
     }
     // The immutable batch keeps the right item through a sort. Build the cache key only on hover.
-    let batch = rows.batches[i / BATCH].clone();
+    let (batch, at) = rows.place(i)?;
+    let batch = rows.batches[batch].clone();
     let images = images.clone();
     Some(move |_: &mut Window, cx: &mut App| -> AnyView {
-        let item = &batch[i % BATCH];
+        let item = &batch[at];
         let path = std::path::Path::new(&item.parsing_path);
         let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
             return cx.new(|_| gpui::EmptyView).into();
@@ -1442,7 +1482,7 @@ impl Render for RecycleView {
                                         }
                                     }),
                                 )
-                                .child(name_cell(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::rtl::display_text(&it.name)), this.name_width))
+                                .child(name_cell(crate::rtl::cut_name(div().overflow_hidden().whitespace_nowrap(), crate::rtl::display_text(&it.name)), this.name_width))
                                 .child(
                                     div()
                                         .w(px(this.location_width))
@@ -1669,7 +1709,6 @@ impl Render for RecycleView {
                     })
                     .into_any_element()
             })
-            .children(self.settings.clone())
     }
 }
 
@@ -1701,6 +1740,27 @@ mod tests {
         assert!(!apply_order(2, 1, &mut shown, previous_len, vec![0]));
         assert_eq!(shown, [5, BATCH]);
         assert_eq!(arrange(&items, "txt", Col::Name, false), [BATCH, 5]);
+    }
+
+    /// Each drive ends with a short batch, so the rows of the next one do not begin at a multiple of the batch size (the page closed
+    /// the window of 1.3.6-beta.1 as soon as two drives had something in their bins).
+    #[test]
+    fn the_bins_of_several_drives_make_one_list() {
+        use super::{BATCH, Rows};
+        let mut items = Rows::default();
+        let mut shown = Vec::new();
+        items.append_visible(vec![item("c.txt", "", 1, 1)], "", &mut shown);
+        items.append_visible(Vec::new(), "", &mut shown);
+        items.append_visible(vec![item("d.txt", "", 2, 2); BATCH], "", &mut shown);
+        items.append_visible(vec![item("d last.txt", "", 3, 4)], "", &mut shown);
+        items.append_visible(vec![item("e.txt", "", 4, 8), item("f.txt", "", 5, 16)], "", &mut shown);
+        assert_eq!(items.len(), BATCH + 4);
+        assert_eq!(shown, (0..BATCH + 4).collect::<Vec<_>>());
+        let name = |i: usize| items[i].name.as_str();
+        assert_eq!([name(0), name(1), name(BATCH), name(BATCH + 1), name(BATCH + 2), name(BATCH + 3)], ["c.txt", "d.txt", "d.txt", "d last.txt", "e.txt", "f.txt"]);
+        assert!(items.get(BATCH + 4).is_none() && Rows::default().get(0).is_none());
+        assert_eq!(arrange(&items, "", Col::Deleted, true)[..3], [BATCH + 3, BATCH + 2, BATCH + 1]);
+        assert_eq!(items.total, 1 + 2 * BATCH as u64 + 4 + 8 + 16);
     }
 
     #[test]

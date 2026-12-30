@@ -92,6 +92,11 @@ extension AppSettings {
         set { store(newValue, "slowClickRename") }
     }
 
+    static var renameKeepCaret: Bool {
+        get { flag("renameKeepCaret", false) }
+        set { store(newValue, "renameKeepCaret") }
+    }
+
     /// Letters typed in a folder go to the filter box instead of selecting the item they start (Windows' type_to_filter).
     static var typeToFilter: Bool {
         get { flag("typeToFilter", false) }
@@ -111,6 +116,13 @@ extension AppSettings {
         set { store(newValue, "lastTabClose") }
     }
 
+    /// New tabs stand right after the current one; off: at the end of the strip (Windows'
+    /// new_tabs_beside, which is off there: issue 6078).
+    static var newTabsBeside: Bool {
+        get { flag("newTabsBeside", true) }
+        set { store(newValue, "newTabsBeside") }
+    }
+
     /// A tab opened from a menu ("Open in new tab") becomes the active one.
     static var switchToNewTab: Bool {
         get { flag("switchToNewTab", true) }
@@ -122,6 +134,13 @@ extension AppSettings {
     static var externalInNewWindow: Bool {
         get { flag("externalInNewWindow", true) }
         set { store(newValue, "externalInNewWindow") }
+    }
+
+    /// Files and folders opened from other apps go to a tab that already shows the folder
+    /// (Windows' reuse_existing_tab, issue 5602).
+    static var reuseExistingTab: Bool {
+        get { flag("reuseExistingTab", false) }
+        set { store(newValue, "reuseExistingTab") }
     }
 
     // MARK: General › Right-click menu

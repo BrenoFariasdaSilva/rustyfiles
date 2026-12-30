@@ -166,13 +166,13 @@ fn extract_fs<F: FileSystem>(
     let mut total = 0u64;
     for n in &nodes {
         sanitize(&n.path)?;
-        total += n.size;
+        total = total.saturating_add(n.size);
     }
     let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(only.clone()).collision(collision.clone());
     for (order, n) in nodes.iter().enumerate() {
         let Some(rel) = sanitize(&n.path)? else { continue };
         if n.is_dir {
-            ex.dir(&rel, &n.path, Some(order), None)?;
+            ex.dir(&rel, &n.path, Some(order), None, None)?;
             continue;
         }
         if !only.wants(&rel) {

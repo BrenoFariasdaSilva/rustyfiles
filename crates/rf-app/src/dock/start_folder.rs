@@ -75,7 +75,7 @@ impl StartView {
         let mini = (logical - 2.0 * pad - gap) / 2.0;
         let mut cells: Vec<AnyElement> = Vec::new();
         for &a in apps.iter().take(4) {
-            if let Some(app) = self.apps.get(a).cloned() {
+            if let Some(app) = self.pin_apps.get(a).cloned() {
                 cells.push(div().size(px(mini)).flex().items_center().justify_center().child(self.app_picture(&app, mini, pal, cx)).into_any_element());
             }
         }
@@ -98,6 +98,8 @@ impl StartView {
         let picture = self.folder_picture(&folder.apps, page::TILE_ICON, pal, cx);
         let name = folder.name.clone();
         let held_name = folder.name.clone();
+        // (a long name ends in dots after two lines: the hover gives it whole)
+        let full_name = SharedString::from(folder.name.clone());
         v_flex()
             .id(("pin", i))
             .relative()
@@ -112,7 +114,8 @@ impl StartView {
             .when(selected, |d| d.bg(sel_fill).child(theme::selection_pill(&theme)))
             .when(!selected, |d| d.hover(move |s| s.bg(hover)))
             .child(picture)
-            .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).child(name))
+            .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).text_ellipsis().child(name))
+            .tooltip(move |_, cx| rf_ui::tooltip::text(full_name.clone(), cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.click_allowed() {
                     this.open_folder(i, cx)
@@ -299,7 +302,7 @@ impl StartView {
                 if slot == held_slot {
                     continue;
                 }
-                let Some(app) = self.apps.get(a).cloned() else { continue };
+                let Some(app) = self.pin_apps.get(a).cloned() else { continue };
                 let (col, row) = self.slide_cell(slot, now);
                 let tile = self.folder_app_tile(folder_tile, slot, a, &app, pal, cx);
                 stage = stage.child(tile.absolute().left(px(col * CELL_W)).top(px(row * page::TILE_H)));
@@ -309,7 +312,7 @@ impl StartView {
             for (r, line) in folder.apps.chunks(FOLDER_COLS).enumerate() {
                 let mut row = h_flex().h(px(page::TILE_H)).flex_shrink_0();
                 for (c, &a) in line.iter().enumerate() {
-                    let Some(app) = self.apps.get(a).cloned() else { continue };
+                    let Some(app) = self.pin_apps.get(a).cloned() else { continue };
                     let slot = r * FOLDER_COLS + c;
                     row = row.child(self.folder_app_tile(folder_tile, slot, a, &app, pal, cx));
                 }
@@ -335,7 +338,7 @@ impl StartView {
         });
         let backdrop = div().id("start-folder-backdrop").absolute().inset_0().on_mouse_down(MouseButton::Left, close).on_mouse_down(MouseButton::Right, close_r);
         let name_field = match input {
-            Some(i) => div().w(px((lay.w - 2.0 * FOLDER_PAD).min(260.0))).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(crate::text_menu::input(&i).appearance(false).font_family(rf_ui::theme::system_font(cx))).into_any_element(),
+            Some(i) => div().w(px((lay.w - 2.0 * FOLDER_PAD).min(260.0))).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(crate::text_menu::input(&i).appearance(false).font_family(crate::dock::host::dock_input_font(cx))).into_any_element(),
             None => div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(folder.name.clone()).into_any_element(),
         };
         let card = v_flex()

@@ -32,6 +32,22 @@ pub fn is_runnable(p: &Path) -> bool {
     matches!(e.as_str(), "exe" | "bat" | "cmd" | "ps1" | "com")
 }
 
+/// Whether `p` is a shortcut to such a program: Windows runs it as administrator through the shortcut, its arguments included (issue
+/// 7582). Asked while the menu is built, so the link is read on the thread that starts clicked apps, and a slow disk or an absent
+/// server costs a moment and the row, not the menu.
+pub fn is_program_shortcut(p: &Path) -> bool {
+    // (one on a network drive is not read at all: the wait would be there at every click while the server sleeps)
+    if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) || crate::localized::is_network(p) {
+        return false;
+    }
+    let link = p.to_path_buf();
+    crate::sta::call_launch(Duration::from_millis(250), move || leads_to_program(&link)).unwrap_or(false)
+}
+
+fn leads_to_program(link: &Path) -> bool {
+    crate::shortcut::resolve(link).is_ok_and(|i| is_runnable(&i.target) && i.target.is_file())
+}
+
 /// A Windows Installer package: its verbs are install ("open"), repair and uninstall.
 pub fn is_msi(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("msi"))
@@ -179,12 +195,32 @@ pub fn has_drop_handler(p: &Path) -> bool {
     }
 }
 
+/// Puts `path` on the desktop.
+///
+/// WHY THE REGISTRY VALUE (issue 6482): with a plain colour as the background Windows keeps `BackgroundType` at 1, and only Explorer
+/// takes it back when a picture is set. With no Explorer it stayed, and the desktop went on drawing the colour over every picture chosen.
+/// Before the call, as the call is what tells the desktop to read again. Slideshow and Spotlight keep theirs: those show pictures anyway,
+/// and a theme's slideshow sets its own through here (`desktop::themewall`).
 pub fn set_wallpaper(path: &Path) -> anyhow::Result<()> {
     let mut w = wide(path);
-    unsafe {
-        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_mut_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)?;
+    let kind = windows_registry::CURRENT_USER.options().read().write().open(rf_core::desktop::wallpaper::KEY_WALLPAPERS).ok();
+    let was_colour = kind.as_ref().filter(|k| plain_colour(k.get_u32(BACKGROUND_TYPE).ok()));
+    if let Some(k) = was_colour {
+        let _ = k.set_u32(BACKGROUND_TYPE, 0);
     }
-    Ok(())
+    let set = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_mut_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
+    if set.is_err() && let Some(k) = was_colour {
+        let _ = k.set_u32(BACKGROUND_TYPE, 1);
+    }
+    Ok(set?)
+}
+
+const BACKGROUND_TYPE: &str = "BackgroundType";
+
+/// Whether this `BackgroundType` is a plain colour.
+fn plain_colour(background_type: Option<u32>) -> bool {
+    use rf_core::desktop::wallpaper::BackgroundKind;
+    BackgroundKind::from_registry(background_type) == BackgroundKind::SolidColor
 }
 
 /// Installs a font for the current user: copies it into
@@ -227,6 +263,15 @@ pub fn fonts_changed() {
 mod tests {
     use super::*;
 
+    /// Issue 6482: only a plain colour has to give way to the picture; a slideshow keeps its type (`desktop::themewall` turns it).
+    #[test]
+    fn only_a_plain_colour_background_gives_way_to_a_picture() {
+        assert!(plain_colour(Some(1)));
+        for other in [None, Some(0), Some(2), Some(3), Some(9)] {
+            assert!(!plain_colour(other), "{other:?}");
+        }
+    }
+
     #[test]
     fn only_a_type_with_a_drop_handler_takes_files_dropped_on_it() {
         // (every Windows registers one for programs and batch files: they are started with the files)
@@ -234,6 +279,29 @@ mod tests {
         assert!(has_drop_handler(Path::new(r"C:\x\job.BAT")));
         assert!(!has_drop_handler(Path::new(r"C:\x\notes.rf-no-such-type")));
         assert!(!has_drop_handler(Path::new(r"C:\x\no-extension")));
+    }
+
+    #[test]
+    fn only_a_shortcut_to_a_program_that_is_there_is_a_program_shortcut() {
+        let dir = std::env::temp_dir().join(format!("rf-lnk-admin-{}", std::process::id()));
+        // (a folder may be named like a program)
+        std::fs::create_dir_all(dir.join("site.com")).unwrap();
+        for name in ["tool.exe", "notes.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let link = |name: &str| {
+            let link = dir.join(format!("{name}.LNK"));
+            crate::shortcut::create(&link, &dir.join(name)).unwrap();
+            link
+        };
+        let (tool, notes, site) = (link("tool.exe"), link("notes.txt"), link("site.com"));
+        // (without the menu's time limit, which a busy machine can pass)
+        assert!(leads_to_program(&tool));
+        assert!(!leads_to_program(&notes) && !leads_to_program(&site));
+        assert!(!is_program_shortcut(&dir.join("tool.exe")), "the program itself is no shortcut");
+        std::fs::remove_file(dir.join("tool.exe")).unwrap();
+        assert!(!leads_to_program(&tool), "its program is gone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

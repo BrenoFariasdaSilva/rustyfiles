@@ -44,6 +44,15 @@ pub(crate) fn step(forward: bool) {
     });
 }
 
+/// The preview was pressed with the pointer: a Space held meanwhile no longer closes it when it is let go (issue 404). The Space may
+/// be watched by the system-wide hook here or, for a preview opened from rustyfiles, by the list, which has the keyboard: both hear.
+pub(crate) fn pointer_used() {
+    rf_win::look::hook::pointer_in_preview();
+    std::thread::spawn(|| {
+        let _ = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::Used.encode());
+    });
+}
+
 /// Delete (Shift+Delete: `permanently`) on the shown file: rustyfiles deletes it from the list the preview was opened from, asking
 /// its own question, and answers with `Msg::AfterDelete`. Nothing is deleted here: the list holds the file and knows the user's
 /// way of deleting (the Recycle Bin, Total Commander's question). The window that asks may come in front of this one, so this
@@ -53,6 +62,28 @@ pub(crate) fn delete(path: std::path::PathBuf, permanently: bool) {
     std::thread::spawn(move || {
         let _ = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::Delete(path, permanently).encode());
     });
+}
+
+/// Tells rustyfiles which keys the preview on the screen knows (`ToApp::Keys`), when they are others than it was told last. Through one
+/// thread, so that the last word is the one that stays.
+pub(crate) fn tell_keys(keys: Vec<&'static str>) {
+    static TOLD: std::sync::Mutex<Option<Vec<&'static str>>> = std::sync::Mutex::new(None);
+    static SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<ToApp>> = std::sync::OnceLock::new();
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if told.as_ref() == Some(&keys) {
+        return;
+    }
+    let sender = SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ToApp>();
+        std::thread::spawn(move || {
+            for m in rx {
+                let _ = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &m.encode());
+            }
+        });
+        tx
+    });
+    let _ = sender.send(ToApp::Keys(keys.iter().map(|k| k.to_string()).collect()));
+    *told = Some(keys);
 }
 
 /// Ayarlar sayfasını rustyfiles'ta açar (çalışmıyorsa başlatır).
@@ -109,6 +140,10 @@ pub(super) fn png_save_finished(cx: &mut App) {
 
 fn quit(cx: &mut App) {
     rf_win::tray::hide();
+    // (a page may still be up, or just closed: a process that ends without letting the handler go leaves `prevhost.exe` behind until
+    // Windows notices, minutes later; bounded, quitting must not hang on it)
+    #[cfg(windows)]
+    rf_win::preview_host::let_go(std::time::Duration::from_millis(500));
     cx.quit();
 }
 
@@ -155,14 +190,15 @@ fn handle(msg: Msg, cx: &mut App) {
         }
         Msg::Compare(a, b) => {
             // (the type filter is not asked: two files were chosen to be compared, whatever they are)
-            super::system::app_source(cx);
-            LookManager::compare(a, b, cx);
+            LookManager::toggle_compare(a, b, cx);
         }
         Msg::Close => LookManager::close(cx),
         Msg::AfterDelete(Some(p)) if super::system::allowed(&p, cx) => LookManager::show_after_delete(p, cx),
         Msg::AfterDelete(_) => LookManager::close(cx),
+        Msg::Key(key) => LookManager::key(&key, cx),
         Msg::Reload => {
             cx.set_global(LookSettings::load());
+            look_for_f3d(cx);
             // rustyfiles' settings too: language, theme, and whether it has a tray icon
             let settings = crate::settings::Settings::load();
             let changed = crate::settings::window_theme_changed(cx.global::<crate::settings::Settings>(), &settings);
@@ -225,7 +261,7 @@ pub fn main() {
     // Into rustyfiles.log too, as the app's own lines (the file takes lines from several processes). WHY (issue 660): DirectLook has no
     // console, so its warnings went to a stderr nobody reads; "no audio-related lines in the log" while its sound failed to open.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
-        .target(env_logger::Target::Pipe(Box::new(crate::logfile::Tee::new())))
+        .target(env_logger::Target::Pipe(crate::logfile::Later::new()))
         .format_timestamp_millis()
         .init();
     crate::background::DIRECTLOOK_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -260,12 +296,13 @@ pub fn main() {
     crate::run_ui(rf_ui::Interface::Viewer, move |cx| {
         // rustyfiles'ın ayarları: yalnız dil, tema, tarih biçimi için okunur, asla yazılmaz
         cx.set_global(crate::settings::Settings::load());
-        if !rf_win::encoding::user_locale_is_turkish() {
-            rf_core::textload::set_locale_hint(None);
-        }
+        crate::configure_text_encoding();
         crate::settings::apply_window_theme(cx);
         crate::theme::follow_system_accent(cx);
+        #[cfg(windows)]
+        crate::image_cache::follow_default_apps(cx);
         cx.set_global(LookSettings::load());
+        look_for_f3d(cx);
         sync_tray(cx);
         // önizleme penceresi kapanınca DirectLook çalışmayı sürdürür (arka planda bekler)
         cx.set_quit_mode(QuitMode::Explicit);
@@ -333,6 +370,16 @@ pub fn main() {
         .detach();
         drop(tx);
     });
+}
+
+/// F3D is looked for ahead of the first model, off the UI thread.
+fn look_for_f3d(cx: &App) {
+    #[cfg(windows)]
+    if cx.global::<LookSettings>().look_f3d {
+        cx.background_executor().spawn(async { crate::f3d::look_for() }).detach();
+    }
+    #[cfg(not(windows))]
+    let _ = cx;
 }
 
 #[cfg(test)]

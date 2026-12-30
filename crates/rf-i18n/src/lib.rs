@@ -261,11 +261,17 @@ pub fn set(lang: Lang) {
 /// "Just now" is the Start panel's own text. The three counted ones are templates ("{n} min ago", "vor {n} Min.", "3 分钟前"),
 /// because the place of the number differs: Turkish puts it first ("5 dakika önce"), German and Chinese do not. A language
 /// that has not translated them falls back to English, as every other missing text does. A locale file has one template for
-/// each unit, so the forms Arabic needs for the small numbers come from [`arabic_ago`].
+/// each unit, so the forms Arabic needs for the small numbers come from [`arabic_ago`], and the other languages' "1 day ago" from
+/// [`rf_core::format::few_days_ago`].
 fn relative_words(kind: rf_core::format::Relative, n: i64) -> &'static str {
     use rf_core::format::Relative;
     if active().code() == "ar"
         && let Some(words) = arabic_ago(kind, n)
+    {
+        return words;
+    }
+    if kind == Relative::Day
+        && let Some(words) = rf_core::format::few_days_ago(active().code(), n)
     {
         return words;
     }
@@ -360,49 +366,34 @@ fn locale_blob(i: usize) -> Option<&'static [u8]> {
     LOCALE_DATA.get(start..end)
 }
 
-/// Unpacks one deflated binary table written by build.rs; a corrupt one returns empty (and falls back to English).
+/// Unpacks one language written by build.rs: its texts in the order of the ids at the front of `LOCALE_DATA`, `\0` between them,
+/// `\u{1}` for one it does not have. A corrupt one returns empty (and falls back to English).
 fn unpack(code: &str, packed: &[u8]) -> LocaleTable {
     use std::io::Read as _;
-    let mut raw = Vec::new();
-    if let Err(e) = flate2::read::DeflateDecoder::new(packed).read_to_end(&mut raw) {
+    let mut text = String::new();
+    if let Err(e) = flate2::read::DeflateDecoder::new(packed).read_to_string(&mut text) {
         log::warn!("i18n: {code} could not be unpacked: {e}");
         return LocaleTable::empty();
     }
-    if raw.len() < 8 {
-        log::warn!("i18n: {code} truncated header");
+    let (ids, _) = LOCALE_DATA[..LOCALE_IDS * 4].as_chunks::<4>();
+    if text.split('\0').count() != ids.len() {
+        log::warn!("i18n: {code} has another number of texts than ids");
         return LocaleTable::empty();
     }
-    let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-    let text_len = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
-    let index_end = match count.checked_mul(6).and_then(|n| n.checked_add(8)) {
-        Some(end) if end.checked_add(text_len) == Some(raw.len()) => end,
-        _ => {
-            log::warn!("i18n: {code} invalid table length");
-            return LocaleTable::empty();
+    let mut entries = Vec::with_capacity(ids.len());
+    let mut off = 0usize;
+    for (id, one) in ids.iter().zip(text.split('\0')) {
+        if one != "\u{1}" {
+            let Ok(len) = u16::try_from(one.len()) else {
+                log::warn!("i18n: {code} has a text that is too long");
+                return LocaleTable::empty();
+            };
+            entries.push((u32::from_le_bytes(*id), off as u32, len));
         }
-    };
-    let text = match std::str::from_utf8(&raw[index_end..]) {
-        Ok(s) => s,
-        Err(e) => {
-            log::warn!("i18n: {code} invalid UTF-8: {e}");
-            return LocaleTable::empty();
-        }
-    };
-    let mut entries = Vec::with_capacity(count);
-    let mut off = 0u32;
-    for chunk in raw[8..index_end].chunks_exact(6) {
-        let id = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
-        let len = u16::from_le_bytes(chunk[4..6].try_into().unwrap());
-        let end = off as usize + len as usize;
-        if !text.is_char_boundary(off as usize) || end > text.len() || !text.is_char_boundary(end) {
-            log::warn!("i18n: {code} invalid text slice");
-            return LocaleTable::empty();
-        }
-        entries.push((id, off, len));
-        off = end as u32;
+        off += one.len() + 1;
     }
-    let leaked: &'static str = Box::leak(text.to_owned().into_boxed_str());
-    LocaleTable { text: leaked, entries: entries.into_boxed_slice() }
+    entries.sort_unstable_by_key(|e| e.0);
+    LocaleTable { text: Box::leak(text.into_boxed_str()), entries: entries.into_boxed_slice() }
 }
 
 fn table(i: u16) -> Option<&'static LocaleTable> {
@@ -573,6 +564,16 @@ pub fn items_selected(n: usize) -> String {
     counted(n, "{n} öğe seçildi", "@selected_one", "@selected_other", "{n} item selected", "{n} items selected")
 }
 
+/// "4 klasör" / "4 folders".
+pub fn folders(n: usize) -> String {
+    counted(n, "{n} klasör", "@folders_one", "@folders_other", "{n} folder", "{n} folders")
+}
+
+/// "24 dosya" / "24 files".
+pub fn files(n: usize) -> String {
+    counted(n, "{n} dosya", "@files_one", "@files_other", "{n} file", "{n} files")
+}
+
 #[macro_export]
 macro_rules! t {
     ($s:literal) => {
@@ -682,6 +683,8 @@ mod tests {
         assert_eq!(pct(53.), "%53");
         set(Lang::En);
         assert_eq!(t("Yeni klasör"), "New folder");
+        assert_eq!(t("Pil azaldı"), "Low battery");
+        assert_eq!(t("Pilde"), "On battery");
         assert_eq!(items(1), "1 item");
         assert_eq!(items(3), "3 items");
         assert_eq!(items_selected(2), "2 items selected");
@@ -770,6 +773,15 @@ mod tests {
             ("de-DE", Minute, 5, "vor 5 Min."),
             ("de-DE", Hour, 2, "vor 2 Std."),
             ("de-DE", Day, 5, "vor 5 Tagen"),
+            ("de-DE", Day, 1, "vor 1 Tag"),
+            ("fr-FR", Day, 1, "il y a 1 jour"),
+            ("fr-FR", Day, 2, "il y a 2 jours"),
+            ("fr-FR", Hour, 1, "il y a 1 h"),
+            ("es-ES", Day, 1, "hace 1 día"),
+            ("uk-UA", Day, 1, "1 день тому"),
+            ("uk-UA", Day, 3, "3 дні тому"),
+            ("uk-UA", Day, 5, "5 днів тому"),
+            ("ja-JP", Day, 1, "1 日前"),
             ("ru-RU", Minute, 1, "1 мин назад"),
             ("ru-RU", Minute, 5, "5 мин назад"),
             ("ru-RU", Hour, 2, "2 ч назад"),
@@ -801,16 +813,27 @@ mod tests {
             );
             assert_eq!(relative_words(rf_core::format::Relative::Day, 5), "{n} 天前");
         }
+        // "1 day ago" is not the template of the other days in the languages it is written out for, and it has the same shape
+        // (a language that gets another template later has to change both)
+        for i in 0..LOCALE_CODES.len() as u16 {
+            set(Lang::Other(i));
+            let code = LOCALE_CODES[i as usize];
+            let Some(one) = rf_core::format::few_days_ago(code, 1) else { continue };
+            let many = relative_words(rf_core::format::Relative::Day, 9);
+            assert_ne!(one, many, "{code}");
+            let ends = |s: &'static str| (s.starts_with("{n}"), s.split(' ').count());
+            assert_eq!(ends(one), ends(many), "{code}: {one:?} beside {many:?}");
+        }
         // the word after a number: not every language has its singular for 1 alone
         for (code, n, shown) in [
             ("ar", 0, "0 عنصر"),
             ("ar", 1, "1 عنصر"),
-            ("ar", 3, "3 عناصر"),
-            ("ar", 10, "10 عناصر"),
+            ("ar", 3, "3 من العناصر"),
+            ("ar", 10, "10 من العناصر"),
             ("ar", 11, "11 عنصر"),
             ("ar", 25, "25 عنصر"),
             ("ar", 100, "100 عنصر"),
-            ("ar", 103, "103 عناصر"),
+            ("ar", 103, "103 من العناصر"),
             ("ru-RU", 5, "5 элементов"),
             ("ru-RU", 11, "11 элементов"),
             ("ru-RU", 21, "21 элемент"),
@@ -826,7 +849,7 @@ mod tests {
         }
         set(Lang::from_code("ar"));
         assert_eq!(items_selected(25), "تم تحديد 25 عنصر");
-        assert_eq!(items_selected(4), "تم تحديد 4 عناصر");
+        assert_eq!(items_selected(4), "تم تحديد 4 من العناصر");
         // the singular text is shown with other numbers too, so the number has to be in it in every language
         for i in 0..LOCALE_CODES.len() as u16 {
             set(Lang::Other(i));
