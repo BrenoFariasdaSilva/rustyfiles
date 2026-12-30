@@ -192,6 +192,12 @@ impl Area {
         self.room + (self.height - self.room) * t.clamp(0.0, 1.0)
     }
 
+    /// The open detail wants another height and the glass is still on its way there, `short` px less high than it will be (below 0:
+    /// higher): the card has the room the glass gives it.
+    pub fn go_with_the_glass(&mut self, short: f32) {
+        self.height = (self.height - short).max(0.0);
+    }
+
     /// The card's own height then: it GROWS from nothing at the edge that stays, and the spring may carry it a little past.
     pub fn card(&self, t: f32) -> f32 {
         (self.height * t).max(0.0)
@@ -300,6 +306,43 @@ pub fn height_at(s: &Shown, t: f32) -> f32 {
     2.0 * PAD + sum + GAP * parts.saturating_sub(1) as f32
 }
 
+/// A section as it is drawn while the panel's glass is still on its way to the height the sections want: `hidden` px of it (and of
+/// the gap under it) are not there yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    /// `of`: how much there is to hide of it, for the fade of one that is new; 0 for one that only got taller.
+    Section { section: Section, hidden: f32, of: f32 },
+    /// The room (px) a section that is gone still has.
+    Gone(f32),
+}
+
+/// The sections while the glass goes from the height of `rest` (what stood there at rest) to the one of `now`; `short` is how much
+/// shorter than its end the glass is at this moment (below 0: taller). A section that comes grows WITH the glass and one that goes
+/// leaves its room with it. (The displays answer some 200 ms after the panel is on the screen: the brightness card stood there
+/// whole at once, everything above it jumped up by its height, and the top was cut off until the glass had followed.)
+pub fn parts(rest: &[Section], now: &[Section], short: f32) -> Vec<Part> {
+    let same = |a: &Section, b: &Section| std::mem::discriminant(a) == std::mem::discriminant(b);
+    let mut left = short.max(0.0);
+    let mut out = Vec::with_capacity(now.len() + 1);
+    // (from the bottom, the edge that stays, to the top)
+    for s in now.iter().rev() {
+        let old = rest.iter().find(|r| same(r, s));
+        let of = section_height(s) - old.map_or(-GAP, section_height);
+        let hidden = if rest.is_empty() { 0.0 } else { left.min(of.max(0.0)) };
+        left -= hidden;
+        out.push(Part::Section { section: *s, hidden, of: if old.is_none() { of } else { 0.0 } });
+    }
+    out.reverse();
+    if short < 0.0
+        && let Some(gone) = rest.iter().position(|r| !now.iter().any(|s| same(r, s)))
+    {
+        // (above the first of the sections that stood under it and still stand)
+        let under = rest[gone + 1..].iter().find_map(|r| now.iter().position(|s| same(r, s))).unwrap_or(now.len());
+        out.insert(under, Part::Gone(-short));
+    }
+    out
+}
+
 /// How far a detail is opened out, moving on a spring: 0 folded, 1 open, a little past either on the way (the bounce). A motion
 /// that is turned round in mid flight keeps its speed. Pure: the time is the caller's, in ms.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -388,7 +431,8 @@ pub fn detail_rows(d: Detail, audio: Option<&AudioSnapshot>, mic: Option<&AudioS
         // (the programs' rows are the panel's own to count: `mixer_rows`)
         Detail::Mixer => 0,
         Detail::Wifi => match wifi {
-            Some(w) if w.power == Power::On && w.listing == Listing::Denied => 3,
+            // (the sentence about the location permission is two rows tall)
+            Some(w) if w.power == Power::On && w.listing == Listing::Denied => 4,
             Some(w) if w.power == Power::On && !w.networks.is_empty() => w.networks.len() + 1,
             _ => 2,
         },
@@ -558,7 +602,7 @@ pub enum Quick {
     Cast,
 }
 
-/// What the three switching buttons are at now.
+/// What the quick buttons reflect now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct QuickState {
     pub dark: bool,
@@ -568,6 +612,9 @@ pub struct QuickState {
     /// Windows' energy saver (battery saver before it) is on. It holds the power mode at best power efficiency: a mode asked for
     /// then is taken and at once undone, and Windows' own Settings do not let the mode be changed while it is on.
     pub saver: bool,
+    pub night_light: bool,
+    pub focus: bool,
+    pub airplane: bool,
 }
 
 impl Quick {
@@ -646,6 +693,9 @@ impl Quick {
             Quick::Dark => s.dark,
             Quick::Awake => s.awake,
             Quick::Power => s.saver || s.power.is_some_and(|m| m != PowerMode::Balanced),
+            Quick::NightLight => s.night_light,
+            Quick::Focus => s.focus,
+            Quick::Airplane => s.airplane,
             _ => false,
         }
     }
@@ -943,6 +993,17 @@ pub fn sound_device_text(s: &AudioSnapshot, w: Words) -> String {
     if s.device.trim().is_empty() { (w.tr)("Ses aygıtı").to_string() } else { s.device.clone() }
 }
 
+/// How long the media card stays when its session goes away. Chrome ends its session at every change of track on some sites and
+/// starts the next one a moment later (one to four seconds in a video on Discord, 2026-12-26): the card went and came back, and the
+/// whole panel shrank and grew with it.
+pub const MEDIA_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the media card is left as it is for [`MEDIA_WAIT`] now that `new` came in: only when it showed a session (`had`) and there
+/// is none left. A machine with no media service has nothing to wait for.
+pub fn waits_for_media(had: bool, new: &rf_win::sysstatus::media::MediaSnapshot) -> bool {
+    had && new.available && new.session.is_none()
+}
+
 /// The three lines of the media card: the program, the title, the artist. A session without a title shows the program's name
 /// there and nothing under it.
 pub fn media_lines(s: &MediaSession, w: Words) -> (String, String, String) {
@@ -981,12 +1042,16 @@ pub fn signal_icon(bars: u8) -> L {
     network_icon(NetworkGlyph::WiFi(wifi_steps(bars)))
 }
 
-/// The Wi-Fi tile's symbol: off, on, or the strength of the network it is on.
-pub fn wifi_icon(s: &WifiSnapshot) -> L {
+/// The tile and connected row use the Dock's reading for the same network. A scan can be older or see a stronger access point.
+pub fn wifi_icon(s: &WifiSnapshot, net: Option<&NetworkSnapshot>) -> L {
     if s.power != Power::On {
         return L::WifiOff;
     }
-    s.connected().map_or(L::Wifi, |n| signal_icon(n.bars))
+    let connected = s.connected();
+    match net.map(|n| &n.link) {
+        Some(Link::WiFi { name, bars }) if connected.is_none_or(|n| &n.ssid == name) => signal_icon(*bars),
+        _ => connected.map_or(L::Wifi, |n| signal_icon(n.bars)),
+    }
 }
 
 pub fn volume_icon(g: VolumeGlyph) -> L {
@@ -1010,6 +1075,11 @@ pub fn bluetooth_icon(s: &BluetoothSnapshot) -> L {
 pub fn battery_icon(s: &BatterySnapshot) -> L {
     if s.charging {
         return L::BatteryCharging;
+    }
+    // plugged in, and Windows says it is not filling: full, or held at a charge limit (issue 6490: the same picture as on battery, so
+    // nothing changed when the charger went in)
+    if s.on_ac {
+        return L::BatteryPlugged;
     }
     match s.percent {
         None => L::Battery,
@@ -1038,7 +1108,7 @@ pub struct BatteryBlock {
     pub fill: f32,
     /// The number in it ("85"), without the percent sign as on the phone; empty when Windows does not know the level.
     pub number: String,
-    /// A bolt while it charges, an exclamation mark (`L::TriangleAlert`, drawn as a bare "!") when it is all but empty, a leaf with
+    /// A bolt while it charges, a plug while it is plugged in and not filling, an exclamation mark (`L::TriangleAlert`, drawn as a bare "!") when it is all but empty, a leaf with
     /// battery saver.
     pub glyph: Option<L>,
     /// The fill's colour: the text's, green while it charges, orange and red as it runs low.
@@ -1055,6 +1125,8 @@ pub fn battery_block(s: &BatterySnapshot) -> BatteryBlock {
         // Windows turns on by itself at 20 % and so would always be there by then.)
         glyph: if s.charging {
             Some(L::Zap)
+        } else if s.on_ac {
+            Some(L::Plug)
         } else if tone == BatteryTone::Critical {
             Some(L::TriangleAlert)
         } else {
@@ -1171,6 +1243,61 @@ pub fn volume_chime_delay(since_last_ms: Option<u64>) -> Option<u64> {
 mod tests {
     use super::*;
     use rf_win::sysstatus::network::Reach;
+
+    /// Bluetooth's list after Wi-Fi's, with a row less: the panel is as high as its glass in every frame, so that the tiles stand
+    /// at the glass's top and do not jump by the row.
+    #[test]
+    fn a_shorter_list_takes_the_height_with_the_glass() {
+        let shown = |rows| Shown { tiles: 3, detail: Some((Detail::Wifi, rows)), ..Shown::default() };
+        let (tall, low) = (height_at(&shown(5), 1.0), height_at(&shown(4), 1.0));
+        assert_eq!(tall - low, DETAIL_ROW_H);
+        for glass in [tall, low + 12.0, low, low - 2.0] {
+            let mut area = layout(&shown(4)).area.unwrap();
+            let at_rest = area.height;
+            area.go_with_the_glass(low - glass);
+            assert_eq!(low - at_rest + area.place(1.0), glass);
+            assert_eq!(area.card(1.0), area.height);
+        }
+    }
+
+    /// The displays answer when the panel already stands: their card grows with the glass, and what is above it never jumps.
+    #[test]
+    fn a_card_that_comes_late_grows_with_the_glass() {
+        let rest = [Section::Tiles(2), Section::Media, Section::Sound];
+        let now = [Section::Tiles(2), Section::Media, Section::Sound, Section::Brightness(1)];
+        let full = BRIGHTNESS_H + GAP;
+        // the room of everything that is drawn, gaps included
+        let room = |p: &[Part]| -> f32 {
+            p.iter().map(|p| match p { Part::Section { section, hidden, .. } => section_height(section) + GAP - hidden, Part::Gone(h) => *h }).sum()
+        };
+        let whole = |s: &[Section]| s.iter().map(|s| section_height(s) + GAP).sum::<f32>();
+        for short in [full, 60.0, 5.0, 0.0] {
+            let p = parts(&rest, &now, short);
+            assert_eq!(p[3], Part::Section { section: Section::Brightness(1), hidden: short, of: full });
+            assert!(matches!(p[..3], [Part::Section { hidden: 0.0, .. }, Part::Section { hidden: 0.0, .. }, Part::Section { hidden: 0.0, .. }]));
+            assert_eq!(room(&p), whole(&now) - short);
+        }
+        // the glass swings a little past its end: nothing is hidden, and nothing is made up for it
+        assert!(parts(&rest, &now, -3.0).iter().all(|p| matches!(p, Part::Section { hidden: 0.0, .. })));
+        // two at once share what is missing, and a second row of tiles comes the same way, without a fade
+        let p = parts(&[Section::Tiles(1), Section::Sound], &now, 100.0);
+        assert_eq!(room(&p), whole(&now) - 100.0);
+        assert!(matches!(p[0], Part::Section { of: 0.0, .. }));
+    }
+
+    #[test]
+    fn a_card_that_goes_leaves_its_room_with_the_glass() {
+        let rest = [Section::Tiles(2), Section::Media, Section::Sound];
+        let now = [Section::Tiles(2), Section::Sound];
+        let p = parts(&rest, &now, -40.0);
+        assert_eq!(p[1], Part::Gone(40.0));
+        assert_eq!(p.len(), 3);
+        assert_eq!(parts(&rest, &now, 0.0).len(), 2);
+        // the last one above the bottom row
+        assert_eq!(parts(&rest, &rest[..2], -40.0)[2], Part::Gone(40.0));
+        // a panel that has just opened has no rest to come from
+        assert!(parts(&[], &now, 50.0).iter().all(|p| matches!(p, Part::Section { hidden: 0.0, .. })));
+    }
 
     fn tr_tr(s: &'static str) -> &'static str {
         s
@@ -1479,12 +1606,12 @@ mod tests {
         let dev = |id: &str| rf_win::sysstatus::audio::Device { id: id.into(), name: id.into(), default: false };
         let audio = AudioSnapshot { available: true, devices: vec![dev("a"), dev("b"), dev("c")], ..Default::default() };
         assert_eq!(detail_rows(Detail::Outputs, Some(&audio), None, None, None, None), 4, "the devices and the link");
-        // Wi-Fi: a line and the link while there is no list; the networks and the link; the location text, its link and the link
+        // Wi-Fi: a line and the link while there is no list; the networks and the link; the location text (two rows), its link and the link
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&wifi(Power::Off, &[])), None, None), 2);
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&wifi(Power::On, &[])), None, None), 2);
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&wifi(Power::On, &[("a", 1, false), ("b", 2, false), ("c", 3, true)])), None, None), 4);
         let denied = WifiSnapshot { listing: Listing::Denied, ..wifi(Power::On, &[]) };
-        assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&denied), None, None), 3);
+        assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&denied), None, None), 4);
         assert_eq!(detail_rows(Detail::Wifi, None, None, None, None, None), 2);
         // Bluetooth: the same shape
         assert_eq!(detail_rows(Detail::Bluetooth, None, None, None, Some(&bt(Power::Off, &[])), None), 2);
@@ -1625,7 +1752,7 @@ mod tests {
     #[test]
     fn the_quick_buttons_are_the_ones_not_hidden_and_say_what_they_are_at() {
         let none = |_: &str| false;
-        let state = QuickState { dark: true, awake: false, power: Some(PowerMode::Balanced), saver: false };
+        let state = QuickState { dark: true, awake: false, power: Some(PowerMode::Balanced), saver: false, ..Default::default() };
         assert_eq!(quick_buttons(&none, &state), Quick::ALL);
         // no power mode told by Windows: no such button
         let no_power = QuickState { power: None, ..state };
@@ -1637,7 +1764,10 @@ mod tests {
         assert!(quick_buttons(&|k| k == "quick", &state).is_empty());
         // lit, symbol and words
         assert!(Quick::Dark.lit(&state) && !Quick::Awake.lit(&state) && !Quick::Power.lit(&state) && !Quick::Cast.lit(&state));
-        let fast = QuickState { power: Some(PowerMode::Performance), awake: true, dark: false, saver: false };
+        assert!(!Quick::NightLight.lit(&state) && !Quick::Focus.lit(&state) && !Quick::Airplane.lit(&state));
+        let sys_on = QuickState { night_light: true, focus: true, airplane: true, ..state };
+        assert!(Quick::NightLight.lit(&sys_on) && Quick::Focus.lit(&sys_on) && Quick::Airplane.lit(&sys_on));
+        let fast = QuickState { power: Some(PowerMode::Performance), awake: true, dark: false, saver: false, ..Default::default() };
         assert!(Quick::Power.lit(&fast) && Quick::Awake.lit(&fast) && !Quick::Dark.lit(&fast));
         assert_eq!([Quick::Power.icon(&state), Quick::Power.icon(&fast), Quick::Power.icon(&QuickState { power: Some(PowerMode::Efficiency), ..state })], [L::Gauge, L::Zap, L::Leaf]);
         assert_eq!(Quick::Power.tip(&state, TR), "Güç modu: dengeli");
@@ -1740,10 +1870,13 @@ mod tests {
         assert_eq!(wifi_text(&wifi(Power::On, &[]), Some(&on_wifi), TR).subtitle, "Ev");
         assert_eq!(wifi_text(&wifi(Power::On, &[]), Some(&net(Link::Ethernet, Reach::Internet)), TR).subtitle, "Bağlı değil");
         // the symbol: off, on, the strength of the network it is on
-        assert_eq!(wifi_icon(&wifi(Power::Off, &[])), L::WifiOff);
-        assert_eq!(wifi_icon(&wifi(Power::On, &[("Komşu", 5, false)])), L::Wifi);
-        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 2, true)])), L::WifiLow);
-        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 5, true)])), L::Wifi);
+        assert_eq!(wifi_icon(&wifi(Power::Off, &[]), Some(&on_wifi)), L::WifiOff);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Komşu", 5, false)]), None), L::Wifi);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 2, true)]), None), L::WifiLow);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 5, true)]), None), L::Wifi);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[]), Some(&on_wifi)), L::WifiHigh);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 5, true)]), Some(&on_wifi)), L::WifiHigh);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Yeni", 2, true)]), Some(&on_wifi)), L::WifiLow);
         assert_eq!([0u8, 1, 3, 5].map(signal_icon), [L::WifiZero, L::WifiLow, L::WifiHigh, L::Wifi]);
     }
 
@@ -1823,7 +1956,7 @@ mod tests {
     #[test]
     fn the_battery_block_fills_to_the_level_and_says_the_state_before_the_number() {
         let full = battery_block(&bat(Some(80), false, true, false));
-        assert_eq!(full, BatteryBlock { fill: 0.8, number: "80".into(), glyph: None, tone: BatteryTone::Plain });
+        assert_eq!(full, BatteryBlock { fill: 0.8, number: "80".into(), glyph: Some(L::Plug), tone: BatteryTone::Plain });
         let charging = battery_block(&bat(Some(45), true, true, false));
         assert_eq!((charging.glyph, charging.tone), (Some(L::Zap), BatteryTone::Charging));
         let low = battery_block(&bat(Some(12), false, false, false));
@@ -1851,6 +1984,17 @@ mod tests {
         assert_eq!(battery_text(&bat(Some(18), false, false, true), EN).subtitle, "18% · Battery saver");
         assert_eq!(battery_text(&bat(None, false, true, false), TR).subtitle, "Prize takılı");
         assert_eq!(battery_text(&bat(None, false, false, false), TR).subtitle, "");
+    }
+
+    #[test]
+    fn the_media_card_waits_for_the_next_track() {
+        use rf_win::sysstatus::media::MediaSnapshot;
+        let none = MediaSnapshot { available: true, ..Default::default() };
+        let some = MediaSnapshot { available: true, session: Some(MediaSession { app: "Chrome".into(), title: "Song".into(), artist: "Artist".into(), playing: true, can_previous: true, can_next: true, can_toggle: true, can_seek: true, artwork: None }), ..Default::default() };
+        assert!(waits_for_media(true, &none), "the session ended: the next track's comes in a moment");
+        assert!(!waits_for_media(true, &some), "the next track is there: shown at once");
+        assert!(!waits_for_media(false, &none), "nothing was shown: nothing to keep");
+        assert!(!waits_for_media(true, &MediaSnapshot::default()), "no media service");
     }
 
     #[test]
@@ -1888,6 +2032,9 @@ mod tests {
         assert_eq!(battery_icon(&bat(Some(50), false, false, false)), L::BatteryMedium);
         assert_eq!(battery_icon(&bat(Some(95), false, false, false)), L::BatteryFull);
         assert_eq!(battery_icon(&bat(Some(5), true, true, false)), L::BatteryCharging, "charging wins over low");
+        for percent in [5, 80, 100] {
+            assert_eq!(battery_icon(&bat(Some(percent), false, true, false)), L::BatteryPlugged, "in, and not filling: its own picture (issue 6490)");
+        }
         assert_eq!(battery_icon(&bat(None, false, false, false)), L::Battery);
     }
 

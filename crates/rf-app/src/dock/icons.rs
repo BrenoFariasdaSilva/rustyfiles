@@ -191,6 +191,11 @@ impl IconCache {
         evicted
     }
 
+    /// Removes entries that gave up after exhausting retries so they are asked for again next time the panel opens.
+    pub fn forget_missing(&mut self) {
+        self.map.retain(|_, state| !matches!(state, State::Missing { .. }));
+    }
+
     /// Number of entries currently tracked in the cache (ready, stale, loading, or missing).
     pub fn len(&self) -> usize {
         self.map.len()
@@ -229,8 +234,10 @@ pub type SharedLoad = OnceLock<Option<Vec<rf_win::thumbs::Bgra>>>;
 /// the same window event a few milliseconds later, and its shell call would otherwise be made again.
 pub const SHARE_LINGER: Duration = Duration::from_millis(400);
 
-/// The loads in progress or lingering: the icon's key and the sizes asked for, and the load. A load nobody holds any more is gone.
-static LOADS: Mutex<Vec<((String, Vec<u32>), Weak<SharedLoad>)>> = Mutex::new(Vec::new());
+/// The loads in progress or lingering: the icon's key, the sizes asked for and what the icon can come from (`middle::icon_shape`: two
+/// docks can hold different windows of one app, and a lone window brings its own icon), and the load. A load nobody holds any more
+/// is gone.
+static LOADS: Mutex<Vec<((String, (Vec<u32>, (Option<IconSource>, usize, isize))), Weak<SharedLoad>)>> = Mutex::new(Vec::new());
 
 /// [`load_levels`] for a dock that is not alone: the docks of monitors with the same dock unit ask for the same icon at the same sizes,
 /// and the second to ask waits for the first one's load and takes its pictures (a copy) instead of asking the shell and resampling
@@ -242,13 +249,15 @@ pub fn load_levels_shared(key: &str, srcs: &[IconSource], sizes: &[u32], shared:
         return (load_levels(srcs, sizes), None);
     }
     let load = {
+        let (first, windows, lone) = super::middle::icon_shape(srcs);
+        let shape = (first.cloned(), windows, lone);
         let mut loads = LOADS.lock().unwrap_or_else(|p| p.into_inner());
         loads.retain(|(_, w)| w.strong_count() > 0);
-        match loads.iter().find(|((k, s), _)| k == key && s == sizes).and_then(|(_, w)| w.upgrade()) {
+        match loads.iter().find(|((k, (s, from)), _)| k == key && s == sizes && *from == shape).and_then(|(_, w)| w.upgrade()) {
             Some(load) => load,
             None => {
                 let load = Arc::new(SharedLoad::new());
-                loads.push(((key.to_string(), sizes.to_vec()), Arc::downgrade(&load)));
+                loads.push(((key.to_string(), (sizes.to_vec(), shape)), Arc::downgrade(&load)));
                 load
             }
         }
@@ -262,6 +271,11 @@ pub fn load_levels_shared(key: &str, srcs: &[IconSource], sizes: &[u32], shared:
 /// that asks now must get a new picture, not the one made a moment ago.
 pub fn forget_shared(key: &str) {
     LOADS.lock().unwrap_or_else(|p| p.into_inner()).retain(|((k, _), w)| k != key && w.strong_count() > 0);
+}
+
+/// [`forget_shared`] for every icon: Windows' theme changed.
+pub fn forget_all_shared() {
+    LOADS.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
 /// The set of pictures a [`load_levels`] gave, ready to draw. UI thread.
@@ -334,6 +348,17 @@ mod tests {
         assert!(!c.start_loading("app:x", t), "the tries are used up");
         assert!(c.mark_stale_key("app:x"), "the source changed");
         assert!(c.start_loading("app:x", t), "the new source is asked for with fresh tries");
+    }
+
+    #[test]
+    fn docks_share_a_load_only_for_the_same_windows_of_an_app() {
+        // (made-up window handles: every load fails at once, what counts is which load a dock is handed)
+        let w = IconSource::Window;
+        let held = |srcs: &[IconSource]| load_levels_shared("test-shape-1", srcs, &[44], true).1.expect("held");
+        let (lone, group) = (held(&[w(1)]), held(&[w(1), w(2), w(3)]));
+        assert!(!Arc::ptr_eq(&lone, &held(&[w(2)])), "another dock holds another window of the app: its own icon, not this one's");
+        assert!(!Arc::ptr_eq(&lone, &group), "a lone window brings its own icon, a group does not");
+        assert!(Arc::ptr_eq(&group, &held(&[w(1), w(3), w(2)])), "the same group in another order is still one load");
     }
 
     #[test]
@@ -518,5 +543,25 @@ mod tests {
         for i in 0..20 {
             assert!(c.get(&format!("old:{i}@22")).is_none());
         }
+    }
+
+    #[test]
+    fn forgetting_missing_entries_retries_failed_icons_without_touching_loaded_ones() {
+        let mut c = IconCache::default();
+        let mut t = Instant::now();
+        let ready = picture();
+        c.start_loading("ready", t);
+        c.finish("ready", Some(ready.clone()), t);
+        for _ in 0..MAX_TRIES {
+            assert!(c.start_loading("gone", t));
+            c.finish("gone", None, t);
+            t += RETRY_AFTER;
+        }
+        assert!(!c.start_loading("gone", t), "exhausted retries stay missing until forgotten");
+        c.start_loading("inflight", t);
+        c.forget_missing();
+        assert!(Arc::ptr_eq(&c.get("ready").unwrap(), &ready), "loaded icons stay");
+        assert!(!c.start_loading("inflight", t), "in-flight loads stay");
+        assert!(c.start_loading("gone", t), "missing icons are retried");
     }
 }

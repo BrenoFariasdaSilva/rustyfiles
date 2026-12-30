@@ -49,7 +49,7 @@ use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplay
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed};
 use windows::core::{HSTRING, IInspectable, Interface, PCWSTR};
 use windows_collections::IIterable;
 
@@ -579,6 +579,10 @@ pub(super) struct SessionMonitor {
     /// When the exclusion list was last sent while no frame made with it has been copied yet: the mirror may still hold our own windows,
     /// so nothing is drawn from it (`ready`).
     pending: Option<Instant>,
+    /// When the first exclusion list was sent that no frame has followed. Unlike `pending` a later list does not start it again.
+    unanswered: Option<Instant>,
+    /// Glass windows and whether they were maximized when they were last measured (`Monitor::watch_zoom`).
+    pub(super) zoomed: Vec<(isize, bool)>,
     /// How long the last `SetWindowExclusionList` took, for the manual check.
     pub last_set_time: Duration,
 }
@@ -679,12 +683,16 @@ impl SessionMonitor {
 
     /// Makes the session for a monitor and starts it. Never asks the user for anything: the caller has checked the permission
     /// (`access`), the border and the cursor are switched off before the start. `Err` is the reason it cannot be had.
-    pub(super) unsafe fn open(g: &Gpu, hmon: isize, power: Power) -> Result<SessionMonitor, String> {
-        SessionMonitor::open_with(g, hmon, power, POOL_BUFFERS)
+    ///
+    /// The windows to leave out (`ex`) are told to the session BEFORE it starts, so its very first frame is made with them and may be
+    /// drawn from. Told afterwards, the glass had to wait for one more frame, and a screen that stands still makes none: a window
+    /// opened over a quiet desktop then waited for its glass until something moved.
+    pub(super) unsafe fn open(g: &Gpu, hmon: isize, power: Power, ex: &Exclusion) -> Result<SessionMonitor, String> {
+        SessionMonitor::open_with(g, hmon, power, POOL_BUFFERS, Some(ex))
     }
 
     /// `open` with a number of pool buffers of its own (the measurements compare them).
-    pub(super) unsafe fn open_with(g: &Gpu, hmon: isize, power: Power, buffers: i32) -> Result<SessionMonitor, String> {
+    pub(super) unsafe fn open_with(g: &Gpu, hmon: isize, power: Power, buffers: i32, ex: Option<&Exclusion>) -> Result<SessionMonitor, String> {
         let (rect, hz) = monitor_info(hmon).ok_or("the monitor is gone")?;
         let step = |what: &str| {
             let what = what.to_string();
@@ -762,8 +770,7 @@ impl SessionMonitor {
                 .map_err(step("the close handler"))?,
         );
         let mirror = Source::new(g, size.Width as u32, size.Height as u32, None).map_err(step("the mirror texture"))?;
-        live.session.StartCapture().map_err(step("starting the capture"))?;
-        Ok(SessionMonitor {
+        let mut m = SessionMonitor {
             rect,
             mirror: Some(mirror),
             has_image: false,
@@ -784,8 +791,18 @@ impl SessionMonitor {
             last_iter: None,
             mismatched: 0,
             pending: None,
+            unanswered: None,
+            zoomed: vec![],
             last_set_time: Duration::ZERO,
-        })
+        };
+        if let Some(ex) = ex {
+            // (refused here it is sent again on the first turn, where a refusal is dealt with)
+            if m.sync_exclusion(ex).is_err() {
+                log::debug!("glass: the exclusion list was not taken before the start of the capture");
+            }
+        }
+        m.live.session.StartCapture().map_err(step("starting the capture"))?;
+        Ok(m)
     }
 
     fn backend(why: impl Into<String>) -> MonError {
@@ -811,6 +828,7 @@ impl SessionMonitor {
         self.last_set = n;
         self.sent = Some(ex.version());
         self.pending = Some(Instant::now());
+        self.unanswered.get_or_insert_with(Instant::now);
         Ok(())
     }
 
@@ -918,12 +936,21 @@ impl SessionMonitor {
             }
             drop_frame(newest.replace(f));
         }
+        if queued > 0 {
+            self.unanswered = None;
+        }
         if queued >= POOL_BUFFERS as usize {
             // Every buffer was full, so the system may have skipped frames. Any window may be touched: the rectangles of this frame
             // are not trusted.
             dirty.merge(Dirty::All);
         }
         let Some(frame) = newest else { return Ok(Taken { frame: false, image: false, dirty: Dirty::none() }) };
+        // One of our windows was maximized or restored since it was measured: this picture may show it on its way, and the next turn
+        // notices the change and waits for its end.
+        if self.zoomed.iter().any(|(h, was)| IsZoomed(HWND(*h as *mut _)).as_bool() != *was) {
+            let _ = frame.Close();
+            return Ok(Taken { frame: true, image: false, dirty: Dirty::none() });
+        }
         let was = self.has_image;
         let image = self.copy_frame(g, &frame);
         let _ = frame.Close();
@@ -1005,6 +1032,11 @@ impl SessionMonitor {
     pub(super) fn resume(&mut self) {
         self.sent = None;
         self.pending = Some(Instant::now());
+        self.unanswered = None; // nobody looked for an answer during the pause
+    }
+
+    pub(super) fn unanswered_since(&self) -> Option<Instant> {
+        self.unanswered
     }
 
     /// How many times the frame handler has run since the session was made.

@@ -79,6 +79,7 @@ impl<O: WindowOps> Driver<O> {
         let now = self.ops.now(self.state.remembered());
         let action = self.state.toggle_show_desktop(&z, &now);
         self.run(action);
+        self.settled();
     }
 
     /// Win+M.
@@ -86,6 +87,13 @@ impl<O: WindowOps> Driver<O> {
         let z = self.ops.z_order();
         let action = self.state.minimize_all(&z);
         self.run(action);
+        self.settled();
+    }
+
+    /// Tells the rules which windows did not go (nothing is remembered after a restore: then this asks for nothing).
+    fn settled(&mut self) {
+        let now = self.ops.now(self.state.remembered());
+        self.state.settled(&now);
     }
 
     /// Shift+Win+M.
@@ -96,11 +104,14 @@ impl<O: WindowOps> Driver<O> {
     }
 }
 
-/// Whether Explorer's taskbar window is there (Explorer runs as the shell, its taskbar maybe hidden by the dock).
+/// Whether Explorer runs as the shell (its taskbar maybe hidden by the dock).
+///
+/// WHY not "is there a `Shell_TrayWnd`": in shell mode that window is OURS (the tray host makes one, so that programs find a taskbar
+/// for their icons). It was taken for Explorer's, and Alt+F4 on the desktop asked for Windows' box, which only Explorer can show:
+/// nothing came up. An explorer.exe that only shows folders does not count either: it is not the shell.
 pub fn explorer_running() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
-    use windows::core::w;
-    unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.is_ok_and(|h| !h.0.is_null())
+    use crate::shellhost::mode;
+    mode::detect() == mode::ShellMode::Beside
 }
 
 /// Explorer's own Show Desktop (what Win+D does there): every program goes, including those with no minimize box, whose window the
@@ -113,6 +124,12 @@ pub fn explorer_toggle_desktop() -> windows::core::Result<()> {
         let shell: IShellDispatch4 = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)?;
         shell.ToggleDesktop()
     }
+}
+
+/// Whether a window stays out of Show Desktop and Minimize All as our own shell or dock window.
+/// Main file manager windows still minimize even when they share the worker's process.
+fn is_own_non_file_manager(same_process: bool, is_cover: bool, is_file_manager: bool) -> bool {
+    (same_process && !is_file_manager) || is_cover
 }
 
 /// The real system. COMPILED, NEVER RUN: it would minimize and restore the user's windows.
@@ -148,7 +165,9 @@ impl WindowOps for SystemOps {
                     tool_window: !app && (ex & WS_EX_TOOLWINDOW.0 != 0 || owned),
                     minimizable: style & WS_MINIMIZEBOX.0 != 0,
                     minimized: unsafe { IsIconic(w) }.as_bool(),
-                    ours: pid == own_pid || super::cover::is_cover(h),
+                    // Main file manager windows can share the Show Desktop worker's process (Role::Main),
+                    // so only desktop covers and other windows of this process stay excluded (#7753).
+                    ours: is_own_non_file_manager(pid == own_pid, super::cover::is_cover(h), crate::window::is_file_manager(h)),
                     shell: crate::dock::fullscreen::is_shell_class(&class),
                     // (the same measure as the Dock's running apps and Alt+Tab use, see `switcher::rules::is_speck`)
                     speck: crate::window::rect(h).is_some_and(|(r, _)| crate::switcher::rules::is_speck(r[2] - r[0], r[3] - r[1])),
@@ -157,14 +176,17 @@ impl WindowOps for SystemOps {
             .collect()
     }
 
+    /// WHY A HIDDEN WINDOW COUNTS AS GONE (issue 7448): a program that goes to the tray when it is minimized hides its window. That one is
+    /// neither minimized nor on the screen, and was taken for a window the user had brought back by hand: the next press then began
+    /// anew, and all the other windows stayed away. It is not brought back either: it is in the tray, where its program put it.
     fn now(&self, windows: &[Hwnd]) -> Vec<Now> {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
         windows
             .iter()
             .map(|&h| {
                 let w = HWND(h as *mut _);
-                let exists = unsafe { IsWindow(Some(w)) }.as_bool();
+                let exists = unsafe { IsWindow(Some(w)).as_bool() && IsWindowVisible(w).as_bool() };
                 Now { hwnd: h, exists, minimized: exists && unsafe { IsIconic(w) }.as_bool() }
             })
             .collect()
@@ -172,12 +194,12 @@ impl WindowOps for SystemOps {
 
     fn wait_for(&self, windows: &[Hwnd], minimized: bool) {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
         loop {
             let settled = windows.iter().all(|&h| {
                 let w = HWND(h as *mut _);
-                !unsafe { IsWindow(Some(w)) }.as_bool() || unsafe { IsIconic(w) }.as_bool() == minimized
+                !unsafe { IsWindow(Some(w)).as_bool() && IsWindowVisible(w).as_bool() } || unsafe { IsIconic(w) }.as_bool() == minimized
             });
             if settled || std::time::Instant::now() >= deadline {
                 if !settled {
@@ -214,22 +236,35 @@ impl WindowOps for SystemOps {
     }
 }
 
-/// Puts `top_to_bottom` in that order, each right under the one before it, and activates the first. Windows that are gone or hung
-/// are passed over (`SWP_ASYNCWINDOWPOS`: a window that does not answer holds nothing up).
+/// Puts `top_to_bottom` in that order and activates the first. Windows that are gone or hung are passed over
+/// (`SWP_ASYNCWINDOWPOS`: a window that does not answer holds nothing up).
 pub fn order_now(top_to_bottom: &[Hwnd]) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        HWND_TOP, IsWindow, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
     let hwnds: Vec<HWND> = top_to_bottom.iter().map(|&h| HWND(h as *mut _)).filter(|&h| unsafe { IsWindow(Some(h)) }.as_bool()).collect();
     let Some(&top) = hwnds.first() else { return };
+    stack(&hwnds);
+    let _ = unsafe { SetForegroundWindow(top) };
+}
+
+/// Puts the windows under one another, the always-on-top ones and the others each among themselves.
+///
+/// WHY APART (issue 8032): Windows changes a window that is placed next to one of the other kind. A normal window right under an
+/// always-on-top one, with another such window (the Dock) further down, becomes always-on-top itself and stays so until its program
+/// is started again; an always-on-top one placed under a normal one stops being it. `HWND_TOP` keeps each in its own kind.
+fn stack(top_to_bottom: &[windows::Win32::Foundation::HWND]) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+    };
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-    unsafe {
-        let _ = SetWindowPos(top, Some(HWND_TOP), 0, 0, 0, 0, flags);
-        for pair in hwnds.windows(2) {
-            let _ = SetWindowPos(pair[1], Some(pair[0]), 0, 0, 0, 0, flags);
+    let (above, normal): (Vec<_>, Vec<_>) =
+        top_to_bottom.iter().partition(|&&h| unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0);
+    for kind in [above, normal] {
+        let mut under = HWND_TOP;
+        for h in kind {
+            let _ = unsafe { SetWindowPos(h, Some(under), 0, 0, 0, 0, flags) };
+            under = h;
         }
-        let _ = SetForegroundWindow(top);
     }
 }
 
@@ -238,17 +273,65 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    /// To be run where rustyfiles is the shell: its own taskbar window is there, and it is not Explorer's.
+    #[test]
+    #[ignore = "needs a session with rustyfiles as the shell"]
+    fn our_own_taskbar_window_is_not_explorer() {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        let tray = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) };
+        assert!(tray.is_ok_and(|h| !h.0.is_null()), "the tray host's window is there");
+        assert!(!explorer_running());
+    }
+
+    /// A window its program hid (gone to the tray when it was minimized) is not one the user brought back (issue 7448).
+    #[test]
+    fn a_window_hidden_by_its_program_counts_as_gone() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW};
+        // (never shown: made without WS_VISIBLE)
+        let made = unsafe { CreateWindowExW(Default::default(), windows::core::w!("STATIC"), None, WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None) };
+        let hwnd = made.expect("a window");
+        let h = hwnd.0 as Hwnd;
+        assert_eq!(SystemOps.now(&[h]), [Now { hwnd: h, exists: false, minimized: false }]);
+        let started = std::time::Instant::now();
+        SystemOps.wait_for(&[h], true);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500), "nobody waits for it to be minimized");
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// Issue 8032: a game window beside an always-on-top one came back always-on-top itself.
+    #[test]
+    fn a_window_keeps_its_kind_when_the_order_is_set() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW, WINDOW_EX_STYLE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+        };
+        // (never shown: made without WS_VISIBLE)
+        let made = |ex: WINDOW_EX_STYLE| {
+            unsafe { CreateWindowExW(ex, windows::core::w!("STATIC"), None, WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None) }.expect("a window")
+        };
+        let is_topmost = |h| unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+        // the Dock's stand-in: an always-on-top window that is not in the list and stands below `above`
+        let dock = made(WS_EX_TOPMOST);
+        let (above, normal, below, last) = (made(WS_EX_TOPMOST), made(WINDOW_EX_STYLE(0)), made(WS_EX_TOPMOST), made(WINDOW_EX_STYLE(0)));
+        stack(&[above, normal, below, last]);
+        assert_eq!([above, normal, below, last].map(is_topmost), [true, false, true, false]);
+        for h in [dock, above, normal, below, last] {
+            let _ = unsafe { DestroyWindow(h) };
+        }
+    }
+
     /// A fake desktop: windows with a state, and a log of what was done to them.
     struct Fake {
         z: RefCell<Vec<Win>>,
         log: RefCell<Vec<String>>,
         settles: RefCell<Vec<(Vec<Hwnd>, bool)>>,
+        /// Does not let itself be minimized.
+        stubborn: Option<Hwnd>,
     }
 
     impl Fake {
         fn new(handles: &[Hwnd]) -> Fake {
             let z = handles.iter().map(|&h| Win { hwnd: h, visible: true, cloaked: false, tool_window: false, minimizable: true, minimized: false, ours: false, shell: false, speck: false }).collect();
-            Fake { z: RefCell::new(z), log: RefCell::new(Vec::new()), settles: RefCell::new(Vec::new()) }
+            Fake { z: RefCell::new(z), log: RefCell::new(Vec::new()), settles: RefCell::new(Vec::new()), stubborn: None }
         }
         fn set(&self, h: Hwnd, f: impl FnOnce(&mut Win)) {
             if let Some(w) = self.z.borrow_mut().iter_mut().find(|w| w.hwnd == h) {
@@ -273,7 +356,7 @@ mod tests {
         }
         fn minimize(&self, hwnd: Hwnd) {
             self.log.borrow_mut().push(format!("min {hwnd}"));
-            self.set(hwnd, |w| w.minimized = true);
+            self.set(hwnd, |w| w.minimized = Some(hwnd) != self.stubborn);
         }
         fn restore(&self, hwnd: Hwnd) {
             self.log.borrow_mut().push(format!("restore {hwnd}"));
@@ -293,6 +376,27 @@ mod tests {
         d.toggle_show_desktop();
         d.toggle_show_desktop();
         assert_eq!(*d.ops.settles.borrow(), [(vec![10, 20], true), (vec![20, 10], false)]);
+    }
+
+    /// Issue 7448: one window that stays must not make the next press forget the others.
+    #[test]
+    fn a_window_that_does_not_go_leaves_the_way_back_for_the_others() {
+        let mut d = Driver::new(Fake { stubborn: Some(20), ..Fake::new(&[10, 20, 30]) });
+        d.toggle_show_desktop();
+        d.toggle_show_desktop();
+        assert_eq!(d.ops.log()[4..], ["desktop down", "restore 30", "restore 10", "order [10, 30]"]);
+        assert!(!d.showing());
+        // a window the user brings back by hand still begins a new round
+        d.toggle_show_desktop();
+        d.ops.set(10, |w| w.minimized = false);
+        let before = d.ops.log().len();
+        d.toggle_show_desktop();
+        assert_eq!(d.ops.log()[before..], ["min 10", "min 20", "desktop up"]);
+        // alone on the screen: the desktop goes up and comes down again
+        let mut d = Driver::new(Fake { stubborn: Some(5), ..Fake::new(&[5]) });
+        d.toggle_show_desktop();
+        d.toggle_show_desktop();
+        assert_eq!(d.ops.log(), ["min 5", "desktop up", "desktop down"]);
     }
 
     #[test]
@@ -335,6 +439,16 @@ mod tests {
         let mut d = Driver::new(f);
         d.minimize_all();
         assert_eq!(d.ops.log(), ["min 1"]);
+    }
+
+    #[test]
+    fn main_file_manager_window_is_not_excluded_from_show_desktop() {
+        assert!(!is_own_non_file_manager(true, false, true), "a main file manager window in the same process should minimize");
+        assert!(is_own_non_file_manager(true, true, true), "a desktop cover should stay excluded");
+        assert!(is_own_non_file_manager(true, false, false), "other windows in the same process should stay excluded");
+        assert!(is_own_non_file_manager(false, true, false), "desktop covers in another process should stay excluded");
+        assert!(!is_own_non_file_manager(false, false, false), "another app's window should minimize");
+        assert!(!is_own_non_file_manager(false, false, true), "a main file manager window in another process should minimize");
     }
 
     #[test]

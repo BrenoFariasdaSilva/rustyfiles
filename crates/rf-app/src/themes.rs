@@ -74,18 +74,24 @@ pub fn dir() -> Option<PathBuf> {
 
 /// The theme folders there, by name.
 pub fn list() -> Vec<String> {
-    let Some(d) = dir() else { return Vec::new() };
-    let mut v: Vec<String> = std::fs::read_dir(d)
+    dir().and_then(|d| read_list(&d).ok()).unwrap_or_default()
+}
+
+/// [`list`] for the themes folder `d`, with the reason when it cannot be read: a backup without its themes must not look whole.
+pub fn read_list(d: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(d) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        r => r?.collect::<Result<Vec<_>, _>>()?,
+    };
+    let mut v: Vec<String> = entries
         .into_iter()
-        .flatten()
-        .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         // (a store install unpacks into `.<id>.<pid>.install` first: one left by a crash is not a theme)
         .filter(|n| !n.starts_with('.'))
         .collect();
     v.sort_by_key(|s| s.to_lowercase());
-    v
+    Ok(v)
 }
 
 /// The theme in use (`""`: none). Called when the settings change.
@@ -323,6 +329,17 @@ fn apply_colours(p: &mut Palette, t: &Theme) {
     put(p, set);
 }
 
+/// Whether the theme in use brings an accent colour of its own (for its dark or light set): the accent of Settings is not seen then.
+pub fn has_accent(dark: bool) -> bool {
+    current().is_some_and(|t| t.has_accent(dark))
+}
+
+impl Theme {
+    fn has_accent(&self, dark: bool) -> bool {
+        (if dark { &self.dark } else { &self.light }).iter().any(|(k, _)| k == "accent")
+    }
+}
+
 fn put(p: &mut Palette, set: &[(String, Hsla)]) {
     for (k, c) in set {
         match k.as_str() {
@@ -484,6 +501,12 @@ accent = \"#4CC3FF\"
         let neutral = p.popup_fill(Popup::Glass, None);
         apply_colours(&mut p, &parse("[dark]\ntext = '#C0FFFF'").unwrap());
         assert_eq!(p.popup_fill(Popup::Glass, None), neutral);
+    }
+
+    #[test]
+    fn a_theme_with_its_own_accent_is_told_from_one_without() {
+        let t = parse("[dark]\naccent = \"#88C0D0\"\n[light]\ntext = \"#111111\"\n").unwrap();
+        assert!(t.has_accent(true) && !t.has_accent(false));
     }
 
     #[test]

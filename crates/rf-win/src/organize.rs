@@ -187,7 +187,7 @@ impl Recycler for ShellRecycler {
     }
 }
 
-pub(crate) fn on_fixed_drive(path: &Path) -> bool {
+pub fn on_fixed_drive(path: &Path) -> bool {
     let s = path.to_string_lossy();
     let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
     let b = s.as_bytes();
@@ -210,8 +210,18 @@ pub struct BinSettings {
     pub drive_bytes: u64,
 }
 
-/// Would the bin take a file of this size? When the drive has no custom maximum the shell's
-/// default is about a tenth of the drive; a bigger file is not recycled either, to be safe.
+/// The size Windows gives the bin of a drive nobody has set a size for: a tenth of the first 40 GB and a twentieth of the rest
+/// (https://devblogs.microsoft.com/oldnewthing/20140701-00/?p=603; the sizes Windows had written for eleven drives of 0.4 to 4 TB
+/// were this to the megabyte). Rounded down: too small a guess only asks once more, too large a one takes a file Windows would
+/// have asked about.
+fn default_bin_bytes(drive_bytes: u64) -> u64 {
+    const MB: u64 = 1024 * 1024;
+    const FIRST: u64 = 40 * 1024;
+    let mb = drive_bytes / MB;
+    (mb.min(FIRST) / 10 + mb.saturating_sub(FIRST) / 20) * MB
+}
+
+/// Would the bin take a file of this size? A drive without a size of its own has Windows' default ([`default_bin_bytes`]).
 pub fn bin_accepts(s: BinSettings, size: u64) -> bool {
     if s.disabled {
         return false;
@@ -219,7 +229,7 @@ pub fn bin_accepts(s: BinSettings, size: u64) -> bool {
     match (s.max_bytes, s.drive_bytes) {
         (Some(max), _) => size <= max,
         (None, 0) => true,
-        (None, drive) => size <= drive / 10,
+        (None, drive) => size <= default_bin_bytes(drive),
     }
 }
 
@@ -287,6 +297,27 @@ pub fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 
 static COPY_TOKENS: AtomicU64 = AtomicU64::new(1);
 
+/// A previous run of the organizer (#12) may have left a partial copy and Windows can reuse
+/// its process ID. Only a successful copy gives us a file we may rename or clean up.
+fn copy_to_part(from: &Path, dir: &Path, tokens: &AtomicU64) -> std::io::Result<PathBuf> {
+    use windows::Win32::Storage::FileSystem::{COPY_FILE_FAIL_IF_EXISTS, CopyFileExW};
+    let src = long_path(from);
+    for _ in 0..60 {
+        let tmp = dir.join(format!(".rf-moving-{}-{}.part", std::process::id(), tokens.fetch_add(1, Ordering::Relaxed)));
+        let dst = long_path(&tmp);
+        match unsafe { CopyFileExW(PCWSTR(src.as_ptr()), PCWSTR(dst.as_ptr()), None, None, None, COPY_FILE_FAIL_IF_EXISTS) } {
+            Ok(()) => return Ok(tmp),
+            Err(e) => {
+                let err = std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF);
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Err(std::io::Error::other(tx("Hedefte aynı ad bulundu")))
+}
+
 /// A move to another drive. The shell's own copy-and-delete writes straight to the final name, so
 /// a crash leaves a half file there and a failed delete of the source leaves a second copy. This
 /// copies to a name nobody else uses (a `.part` file, which every organizer pass ignores), renames it
@@ -297,16 +328,14 @@ pub(crate) fn copy_then_remove(from: &Path, to: &Path) -> std::io::Result<()> {
         return Err(std::io::ErrorKind::AlreadyExists.into());
     }
     let dir = to.parent().unwrap_or(Path::new(""));
-    let tmp = dir.join(format!(".rf-moving-{}-{}.part", std::process::id(), COPY_TOKENS.fetch_add(1, Ordering::Relaxed)));
-    if let Err(e) = std::fs::copy(verbatim(from), verbatim(&tmp)) {
-        remove_own_file(&tmp);
-        return Err(e);
-    }
+    let tmp = copy_to_part(from, dir, &COPY_TOKENS)?;
     // (the same drive now: a plain rename that fails if the name is taken)
     if let Err(e) = move_no_replace(&tmp, to) {
         remove_own_file(&tmp);
         return Err(e);
     }
+    // (a date that cannot be set holds nothing up)
+    let _ = crate::fastcopy::keep_created_date(from, to);
     if let Err(e) = remove_source(from) {
         remove_own_file(to);
         return Err(e);
@@ -570,6 +599,8 @@ fn move_into(src: &Path, dest: &Path, created: &mut Vec<PathBuf>) -> Result<Path
 pub struct UndoReport {
     pub restored: usize,
     pub failed: Vec<Failure>,
+    /// What the next Undo or Redo may take back. A failed move can have someone else's file in its place.
+    pub done: Record,
 }
 
 /// Puts the moved files back (newest first) and removes the folders the run made, when they are
@@ -577,6 +608,7 @@ pub struct UndoReport {
 /// The Recycle Bin part of the record is for the caller (the shell restores it).
 pub fn undo_moves(rec: &Record) -> UndoReport {
     let mut out = UndoReport::default();
+    out.done.token = rec.token;
     for (from, to) in rec.moves.iter().rev() {
         let fail = |out: &mut UndoReport, m: &'static str| out.failed.push(Failure { path: to.clone(), message: m.to_string() });
         if std::fs::symlink_metadata(verbatim(to)).is_err() {
@@ -591,10 +623,12 @@ pub fn undo_moves(rec: &Record) -> UndoReport {
             let _ = std::fs::create_dir_all(verbatim(dir));
         }
         match move_no_replace(to, from) {
-            Ok(()) => out.restored += 1,
+            Ok(()) => out.done.moves.push((from.clone(), to.clone())),
             Err(e) => out.failed.push(Failure { path: to.clone(), message: e.to_string() }),
         }
     }
+    out.done.moves.reverse();
+    out.restored = out.done.moves.len();
     for d in rec.created_dirs.iter().rev() {
         // (fails while anything is inside: that is wanted)
         remove_empty_dir(d);
@@ -605,21 +639,22 @@ pub fn undo_moves(rec: &Record) -> UndoReport {
 /// Does the moves of the record again (after an undo).
 pub fn redo_moves(rec: &Record) -> UndoReport {
     let mut out = UndoReport::default();
-    let mut created = Vec::new();
+    out.done.token = rec.token;
     for (from, to) in &rec.moves {
         if std::fs::symlink_metadata(verbatim(from)).is_err() || std::fs::symlink_metadata(verbatim(to)).is_ok() {
             out.failed.push(Failure { path: from.clone(), message: tx("Dosya taşınamadı").to_string() });
             continue;
         }
         let r = match to.parent() {
-            Some(dir) => ensure_dir(dir, &mut created).and_then(|_| move_no_replace(from, to)),
+            Some(dir) => ensure_dir(dir, &mut out.done.created_dirs).and_then(|_| move_no_replace(from, to)),
             None => move_no_replace(from, to),
         };
         match r {
-            Ok(()) => out.restored += 1,
+            Ok(()) => out.done.moves.push((from.clone(), to.clone())),
             Err(e) => out.failed.push(Failure { path: from.clone(), message: e.to_string() }),
         }
     }
+    out.restored = out.done.moves.len();
     out
 }
 
@@ -1122,6 +1157,27 @@ mod tests {
     }
 
     #[test]
+    fn undo_and_redo_skip_files_the_organizer_could_not_move_last_time() {
+        let d = Dir::new("partial-undo");
+        let moved = |name: &str| (d.p(name), d.write(&format!(r"sorted\{name}"), name));
+        let (a, b, c) = (moved("a"), moved("b"), moved("c"));
+        let rec = Record { token: 7, moves: vec![a.clone(), b.clone(), c.clone()], created_dirs: vec![d.p("sorted")], ..Default::default() };
+        d.write("b", "other");
+        let undo = undo_moves(&rec);
+        assert_eq!(undo.done.moves, vec![a.clone(), c.clone()]);
+        std::fs::rename(&b.1, d.p("aside")).unwrap();
+        d.write(r"sorted\c", "another");
+        let redo = redo_moves(&undo.done);
+        assert_eq!(redo.done.token, rec.token);
+        assert_eq!(redo.done.moves, vec![a]);
+        assert!(redo.done.created_dirs.is_empty());
+        assert_eq!(std::fs::read_to_string(&b.0).unwrap(), "other");
+        std::fs::rename(&c.0, d.p("also-aside")).unwrap();
+        assert_eq!(undo_moves(&redo.done).restored, 1);
+        assert_eq!(std::fs::read_to_string(&c.1).unwrap(), "another");
+    }
+
+    #[test]
     fn undo_leaves_what_it_cannot_put_back_and_says_so() {
         let d = Dir::new("undo-conflict");
         d.write("a.txt", "A");
@@ -1286,9 +1342,22 @@ mod tests {
         assert!(bin_accepts(on, 100 << 20));
         assert!(!bin_accepts(on, (100 << 20) + 1), "bigger than the bin");
         assert!(!bin_accepts(BinSettings { disabled: true, ..on }, 1), "the bin is off for this drive");
-        // no custom size: a tenth of the drive is the most that is trusted
-        let dflt = BinSettings { disabled: false, max_bytes: None, drive_bytes: 1000 };
-        assert!(bin_accepts(dflt, 100) && !bin_accepts(dflt, 101));
+        // no size of its own: Windows' default, a tenth of the first 40 GB and a twentieth of the rest. (drive in bytes, bin in MB;
+        // the last four are drives and the size Windows wrote for them. A tenth of the whole drive was up to twice that)
+        let of_default_size: [(u64, u64); 7] = [
+            (1000 << 20, 100),
+            (40 << 30, 4096),
+            (100 << 30, 4096 + 3072),
+            (433_791_692_800, 22_732),
+            (858_993_455_104, 43_007),
+            (1_999_562_076_160, 97_394),
+            (4_194_303_995_904, 202_047),
+        ];
+        for (drive_bytes, mb) in of_default_size {
+            let dflt = BinSettings { disabled: false, max_bytes: None, drive_bytes };
+            assert!(bin_accepts(dflt, mb << 20), "{drive_bytes}");
+            assert!(!bin_accepts(dflt, (mb << 20) + 1), "{drive_bytes}");
+        }
         assert!(bin_accepts(BinSettings::default(), u64::MAX), "nothing is known: the drive check decides alone");
         // a file the recycler says no to is skipped with its own reason and not handed to the shell
         struct Refuses;
@@ -1316,14 +1385,28 @@ mod tests {
     }
 
     #[test]
+    fn a_move_to_another_drive_leaves_an_existing_part_alone() {
+        let d = Dir::new("xcopy-part");
+        let old = d.write(&format!(".rf-moving-{}-1.part", std::process::id()), "old");
+        let src = d.write("a.txt", "new");
+        let tmp = copy_to_part(&src, &d.0, &AtomicU64::new(1)).unwrap();
+        assert_ne!(tmp, old);
+        assert_eq!(std::fs::read_to_string(tmp).unwrap(), "new");
+        assert!(copy_to_part(&d.p("missing"), &d.0, &AtomicU64::new(1)).is_err());
+        assert_eq!(std::fs::read_to_string(old).unwrap(), "old");
+    }
+
+    #[test]
     fn a_move_to_another_drive_never_leaves_a_half_or_a_second_copy() {
         // (the copy path is the same whatever the drives: it is called directly here, on one drive)
         let d = Dir::new("xcopy");
-        let a = d.write("a.txt", "icerik");
+        let a = d.old("a.txt", "icerik");
+        let created = std::fs::metadata(&a).unwrap().created().unwrap();
         let target = d.p(r"hedef\a.txt");
         std::fs::create_dir_all(d.p("hedef")).unwrap();
         copy_then_remove(&a, &target).unwrap();
         assert!(!a.exists());
+        assert_eq!(std::fs::metadata(&target).unwrap().created().unwrap(), created, "the created date is the original's");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "icerik");
         assert_eq!(names(&d.p("hedef")), ["a.txt"], "no temporary file is left");
         // a name that is taken: nothing is overwritten, nothing is left over

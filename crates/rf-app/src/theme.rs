@@ -58,7 +58,6 @@ fn hex(c: u32) -> Hsla {
 }
 
 /// `c` moved `t` (0..=1) of the way to `to`, channel by channel (0xRRGGBB).
-#[cfg(target_os = "linux")]
 fn mix_rgb(c: u32, to: u32, t: f32) -> u32 {
     let ch = |s: u32| {
         let (a, b) = (((c >> s) & 255) as f32, ((to >> s) & 255) as f32);
@@ -83,6 +82,30 @@ fn system_accent() -> Option<rf_win::accent::AccentPalette> {
         Some(c) => Some(rf_win::accent::from_color(c)),
         None => *WINDOWS_ACCENT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(rf_win::accent::system_palette),
     }
+}
+
+/// How far apart two colours are to the eye, 1 to 21 (WCAG 2's contrast ratio).
+fn contrast(a: u32, b: u32) -> f32 {
+    let luminance = |c: u32| {
+        let linear = |shift: u32| {
+            let v = ((c >> shift) & 0xFF) as f32 / 255.;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `accent` as it is, or, when texts and icons in it could not be read on the theme's surfaces, moved towards white (dark theme) or
+/// black (light theme) just far enough.
+///
+/// WHY (a report on Discord, 2026-12-28: a very dark accent on the dark theme, "every text/icon that uses my windows accent color is
+/// hard to read"): Windows' lighter shade of a nearly black colour is still nearly black. The light theme asks for less (3 to 1,
+/// WCAG's floor for parts of an interface), so that the usual orange and yellow accents stay the colour the user picked.
+fn readable_accent(accent: u32, dark: bool) -> u32 {
+    let (surface, towards, enough) = if dark { (0x2C2C2C, 0xFFFFFF, 4.5) } else { (0xFFFFFF, 0x000000, 3.0) };
+    (0..=20).map(|step| mix_rgb(accent, towards, step as f32 / 20.)).find(|&c| contrast(c, surface) >= enough).unwrap_or(towards)
 }
 
 /// Reads Windows' accent palette again; true when it is not the one the app wore.
@@ -151,7 +174,7 @@ impl Palette {
     // selection is a quiet neutral fill plus an accent pill (see `selection_pill`), and the
     // accent is the user's own Windows accent color.
     pub fn light() -> Self {
-        let accent = system_accent().map(|a| a.dark1()).unwrap_or(0x005FB8);
+        let accent = system_accent().map(|a| readable_accent(a.dark1(), false)).unwrap_or(0x005FB8);
         Self {
             dark: false,
             window_bg: hexa(0xF3F3F3, 0.30),
@@ -218,7 +241,7 @@ impl Palette {
     }
 
     pub fn dark() -> Self {
-        let accent = system_accent().map(|a| a.light2()).unwrap_or(0x60CDFF);
+        let accent = system_accent().map(|a| readable_accent(a.light2(), true)).unwrap_or(0x60CDFF);
         Self {
             dark: true,
             // a neutral wash over Mica: keeps its depth but tames a strongly colored wallpaper
@@ -378,6 +401,14 @@ impl Palette {
         self
     }
 
+    /// The palette of a window other than the main one, which asked Windows for `material`: where that comes out opaque, its ground is
+    /// opaque too. Windows 10 has Acrylic and HyperGlass in the main window only, so with one of them chosen the palette's thin wash was
+    /// painted over nothing: DirectLook was a light grey with white text on it (issue 6397). A colour of the user's theme stays.
+    pub fn on_material(self, material: WindowBackgroundAppearance, window: &Window) -> Self {
+        let glass = crate::glass::shown(crate::look::window::hwnd_of(window));
+        if needs_own_ground(material, glass, self.window_bg.a) { self.matte() } else { self }
+    }
+
     /// Address bar background: `address_bar_bg` from `theme.toml` when set, else `content_bg` (issue 4162).
     pub fn address_bar_fill(&self) -> Hsla {
         self.address_bar_bg.unwrap_or(self.content_bg)
@@ -392,6 +423,11 @@ impl Palette {
     pub fn menu_hover_ink(&self) -> Hsla {
         self.menu_hover_text.unwrap_or(self.text)
     }
+}
+
+/// Whether a window has to paint its whole ground itself: nothing of Windows' or ours is behind a wash that is not opaque.
+fn needs_own_ground(material: WindowBackgroundAppearance, glass: bool, wash: f32) -> bool {
+    material == WindowBackgroundAppearance::Opaque && !glass && wash < 1.0
 }
 
 /// The plain window ground of the "Solid" material: Windows 11's own colour, or pure black on the Black theme.
@@ -500,10 +536,18 @@ pub fn popup(cx: &App, owner_glass: bool, explorer: bool) -> Popup {
     let choice = cx.global::<rf_ui::Theme>().material;
     let surface = choice.resolve(owner_glass, explorer, crate::settings::materials_available(),
         cfg!(windows) && crate::settings::glass_available());
-    match surface {
+    let surface = match surface {
         Popup::Mica | Popup::MicaAlt | Popup::Acrylic if black_popups() => Popup::Plain,
         _ => surface,
-    }
+    };
+    framed_before_windows_11(surface, cfg!(windows), rf_win::osver::build())
+}
+
+/// The plain popup leaves its edge to Windows. Windows 11 draws one and rounds it; Windows 10 draws neither an edge nor a shadow
+/// around a popup, and a white menu over a white list could not be told from it, nor a black one over black (issue 7307). There the
+/// popup is the card, which draws its own edge.
+fn framed_before_windows_11(surface: Popup, windows: bool, build: u32) -> Popup {
+    if windows && build < 22000 && surface == Popup::Plain { Popup::Card } else { surface }
 }
 
 fn caption_labels() -> Labels {
@@ -685,7 +729,8 @@ fn selected_item_at(p: &Palette, percent: u8) -> Hsla {
 }
 
 /// The selection marker shared by every list (sidebar, details, columns, menus): a short
-/// rounded accent bar on the left edge of a selected row. The row must be `relative()`.
+/// rounded accent bar on the leading edge of a selected row: the left one, or the right one, beside the icon, when the layout is
+/// right to left (issue 7499: a `left` of its own is not mirrored with the rest). The row must be `relative()`.
 pub fn selection_pill(p: &Palette) -> Div {
     selection_pill_joined(p, false, false)
 }
@@ -698,7 +743,7 @@ pub fn selection_pill_joined(p: &Palette, above: bool, below: bool) -> Div {
     let r = px(1.5);
     div()
         .absolute()
-        .left(px(0.))
+        .map(|d| if gpui::layout_rtl() { d.right(px(0.)) } else { d.left(px(0.)) })
         .top(px(top))
         .bottom(px(bottom))
         .w(px(3.))
@@ -775,7 +820,16 @@ pub fn command_bar_h(explorer: bool) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Palette, apply_explorer_light, glass_bar_wash, glass_washes, hex, properties_acrylic_for, selected_item_at, solid_window_bg, window_glass_for};
+    use super::{Palette, apply_explorer_light, contrast, framed_before_windows_11, glass_bar_wash, glass_washes, hex, needs_own_ground, properties_acrylic_for, readable_accent, selected_item_at, solid_window_bg, window_glass_for};
+
+    #[test]
+    fn a_plain_menu_has_an_edge_of_its_own_on_windows_10() {
+        use rf_ui::look::Popup;
+        assert_eq!(framed_before_windows_11(Popup::Plain, true, 19045), Popup::Card);
+        assert_eq!(framed_before_windows_11(Popup::Plain, true, 22631), Popup::Plain);
+        assert_eq!(framed_before_windows_11(Popup::Plain, false, 0), Popup::Plain, "elsewhere than Windows nothing changes");
+        assert_eq!(framed_before_windows_11(Popup::Glass, true, 19045), Popup::Glass);
+    }
 
     #[test]
     fn caption_names_follow_language_changes_in_an_open_window() {
@@ -902,6 +956,24 @@ mod tests {
         }
     }
 
+    /// Discord, 2026-12-28: a nearly black accent gave nearly black texts on the dark theme.
+    #[test]
+    fn an_accent_too_close_to_the_background_is_moved_until_it_can_be_read() {
+        for c in [0x000000, 0x101020, 0x3A0000, 0x00188F] {
+            assert!(contrast(readable_accent(c, true), 0x2C2C2C) >= 4.5, "{c:06X}");
+        }
+        for c in [0xFFFFFF, 0xFFF59D] {
+            assert!(contrast(readable_accent(c, false), 0xFFFFFF) >= 3.0, "{c:06X}");
+        }
+        // Windows' own blue and other colours that can be read stay exactly as they are
+        for c in [0x60CDFF, 0xDB9EE5, 0xFFFFFF] {
+            assert_eq!(readable_accent(c, true), c);
+        }
+        for c in [0x005FB8, 0x8E3AA7, 0x000000] {
+            assert_eq!(readable_accent(c, false), c);
+        }
+    }
+
     #[test]
     fn colored_dialog_buttons_show_hover_and_keep_text_contrast() {
         use gpui::Rgba;
@@ -958,6 +1030,17 @@ mod tests {
         assert_ne!(solid_active.titlebar_bg, solid_inactive.titlebar_bg);
         assert_ne!(solid_active.tab_active, solid_inactive.tab_active);
         assert_eq!(solid_active.address_bg.a, 1.0);
+    }
+
+    #[test]
+    fn a_window_without_a_material_paints_its_whole_ground() {
+        use gpui::WindowBackgroundAppearance::{Blurred, MicaBackdrop, Opaque};
+        let wash = Palette::dark().window_bg.a;
+        assert!(wash < 1.0 && Palette::dark().matte().window_bg.a == 1.0);
+        assert!(needs_own_ground(Opaque, false, wash), "DirectLook on Windows 10 beside an Acrylic main window (issue 6397)");
+        assert!(!needs_own_ground(MicaBackdrop, false, wash) && !needs_own_ground(Blurred, false, wash));
+        assert!(!needs_own_ground(Opaque, true, wash), "HyperGlass is the ground");
+        assert!(!needs_own_ground(Opaque, false, 1.0), "Solid, or a colour of the user's theme");
     }
 
     #[test]

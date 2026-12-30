@@ -60,7 +60,16 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             .when(on, |d| d.bg(p.accent).text_color(p.accent_text))
             .when(!on, |d| d.bg(p.hover).hover(|s| s.bg(p.pressed)))
             .child(Icon::new(icon).size(icon::XL))
-            .child(label.to_string())
+            // (one line whatever the language: a long word broke in two and pushed the icon out of its place, issue 7699)
+            .child(
+                div()
+                    .w_full()
+                    .px(px(2.))
+                    .text_center()
+                    .truncate()
+                    .when(label.chars().count() > 9, |d| d.text_size(rems(0.65)))
+                    .child(label.to_string()),
+            )
             .on_click(move |_, window, cx| {
                 let _ = w.update(cx, |v, cx| v.set_layout(m, st, cx));
                 window.refresh();
@@ -86,7 +95,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
     let frac = cur as f32 / max_stop as f32;
     let track_color = if enabled { p.accent } else { p.text_tertiary };
     let mut stop_row = h_flex().absolute().inset_0();
-    for i in 0..stops_count {
+    for i in (0..stops_count).map(|i| crate::rtl::place_from_the_left(i, stops_count, gpui::layout_rtl())) {
         let w = weak.clone();
         stop_row = stop_row.child(
             div()
@@ -114,7 +123,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 .h(px(4.))
                 .rounded_full()
                 .bg(p.pressed)
-                .child(div().h_full().rounded_full().bg(track_color).w(relative(frac))),
+                .child(crate::rtl::from_the_left(div()).h_full().rounded_full().bg(track_color).w(relative(frac))),
         )
         .child(
             div()

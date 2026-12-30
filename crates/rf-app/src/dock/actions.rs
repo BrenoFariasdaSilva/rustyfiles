@@ -18,6 +18,11 @@ pub fn place_args(place: Place) -> Vec<String> {
 }
 
 pub(crate) fn run_rustyfiles(args: Vec<String>) {
+    run_rustyfiles_here(args, None);
+}
+
+/// `here`: the screen its new window is to open on (`open_here::wish_place`).
+fn run_rustyfiles_here(args: Vec<String>, here: Option<super::open_here::Wish>) {
     std::thread::spawn(move || {
         let exe = match std::env::current_exe() {
             Ok(e) => e,
@@ -26,8 +31,13 @@ pub(crate) fn run_rustyfiles(args: Vec<String>) {
                 return;
             }
         };
+        let follow = here.map(super::open_here::Wish::begin);
         if let Err(e) = std::process::Command::new(exe).args(&args).spawn() {
             log::warn!("dock: cannot start rustyfiles {args:?}: {e}");
+            return;
+        }
+        if let Some(follow) = follow {
+            follow.run();
         }
     });
 }
@@ -57,10 +67,10 @@ pub fn show_in_folder_args(path: &std::path::Path) -> Vec<String> {
     vec![format!("/select,{}", path.display())]
 }
 
-pub fn open_place(place: Place) {
+pub fn open_place(place: Place, here: Option<super::open_here::Wish>) {
     match place {
         Place::TaskManager => open_task_manager(),
-        _ => run_rustyfiles(place_args(place)),
+        _ => run_rustyfiles_here(place_args(place), here),
     }
 }
 
@@ -164,39 +174,93 @@ fn start_other(launch: &Launch, front: isize) -> anyhow::Result<()> {
 /// HyperTask's id in `addons.json` (issue 1096).
 const HYPERTASK_ADDON: &str = "hypertask";
 
+/// The file name of the program the Dock's Task Manager place starts ([`open_task_manager`]).
+pub fn task_manager_file_name() -> String {
+    match crate::settings::task_manager_program() {
+        Some(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        None if crate::settings::dock_hypertask() => format!("{HYPERTASK_ADDON}.exe"),
+        None => rf_win::dock::taskmgr::PROGRAM.into(),
+    }
+}
+
+/// The program whose icon the Task Manager place shows before Windows' own: the chosen one, or HyperTask's when that is what the
+/// place opens. It kept Windows' icon until HyperTask was running (Discord, 2026-12-29).
+pub fn task_manager_icon() -> Option<std::path::PathBuf> {
+    crate::settings::task_manager_program().or_else(|| crate::settings::dock_hypertask().then(|| crate::addons::program(HYPERTASK_ADDON)).flatten())
+}
+
 /// How HyperTask is started: its program, with the language rustyfiles shows and its light/dark/black choice, so the
 /// add-on's window matches from its first frame. Both are plain codes ("ru-RU", "dark"), never with a space or a quote.
 fn addon_launch(path: std::path::PathBuf, lang: &str, theme: crate::settings::ThemePref) -> Launch {
     Launch::Exe { path, args: format!("--lang {lang} --theme {}", theme.code()) }
 }
 
-/// A click on an app: start, bring forward or minimise, as `rf_win::dock::model::click_action` decides.
-pub fn click_app(app: &DockApp, foreground: isize) {
-    let action = rf_win::dock::model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground));
+/// Whether a dock pin/app represents Windows File Explorer (its AUMID, its taskbar shortcut, or bare `explorer.exe`).
+fn is_file_explorer_pin(key: &str, launch: Option<&Launch>) -> bool {
+    if key.eq_ignore_ascii_case("microsoft.windows.explorer") {
+        return true;
+    }
+    match launch {
+        Some(Launch::Packaged(id)) => id.eq_ignore_ascii_case("microsoft.windows.explorer"),
+        Some(Launch::Link(p)) => p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("file explorer.lnk")),
+        Some(Launch::Exe { path, args }) => {
+            args.trim().is_empty() && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"))
+        }
+        None => false,
+    }
+}
+
+/// When `catch_explorer_windows` is enabled and the user launches the File Explorer dock pin, open rustyfiles at Home directly
+/// instead of spawning `explorer.exe` only to veil and close it (zero flash).
+fn effective_launch(action: ClickAction, key: &str, launch: Option<Launch>, catch_explorer_windows: bool, own_exe: Option<std::path::PathBuf>) -> Option<Launch> {
+    if matches!(action, ClickAction::Start) && catch_explorer_windows && is_file_explorer_pin(key, launch.as_ref()) {
+        if let Some(path) = own_exe {
+            return Some(Launch::Exe { path, args: rf_core::history::HOME_SHELL_PARSING.to_string() });
+        }
+    }
+    launch
+}
+
+fn catch_explorer_on() -> bool {
+    crate::settings::CATCH_EXPLORER_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a click on `app` does now, as `rf_win::dock::model::click_action` decides.
+pub fn click_action(app: &DockApp, cx: &gpui::App) -> ClickAction {
+    let foreground = rf_win::dock::foreground_among(&app.windows);
+    let next_window = cx.global::<crate::settings::Settings>().dock_click_next_window;
+    rf_win::dock::model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground), next_window)
+}
+
+/// A click on an app: `action` is [`click_action`]'s.
+pub fn click_app(app: &DockApp, action: ClickAction) {
     let cursor = rf_win::window::cursor_pos().unwrap_or((0, 0));
     if action == ClickAction::Start {
         rf_win::look::win::allow_any_foreground();
     }
-    perform(action, app.launch.clone(), None, cursor, true, |_| {});
+    let launch = effective_launch(action, &app.key, app.launch.clone(), catch_explorer_on(), std::env::current_exe().ok());
+    perform(action, launch, None, cursor, true, |_| {});
 }
 
 /// [`click_app`] that says how it went: `done` is called from the worker thread when the action is over, with `None` when it worked and
 /// with the sentence for the user (`shellless::start_failure_text`, the one the Start panel shows) when it failed. The dock's icon shakes
 /// on it. `here` is the clicked dock's screen when a started app's window is to open there (`open_here::wish`).
-pub fn click_app_reporting(app: &DockApp, foreground: isize, here: Option<super::open_here::Wish>, done: impl FnOnce(Option<String>) + Send + 'static) {
-    let action = rf_win::dock::model::click_action(&rf_win::switcher::mru::last_used_first(&app.windows), foreground, rf_win::window::is_minimized(foreground));
+pub fn click_app_reporting(app: &DockApp, action: ClickAction, here: Option<super::open_here::Wish>, done: impl FnOnce(Option<String>) + Send + 'static) {
     let cursor = rf_win::window::cursor_pos().unwrap_or((0, 0));
     if action == ClickAction::Start {
         rf_win::look::win::allow_any_foreground();
     }
-    perform(action, app.launch.clone(), here, cursor, true, done);
+    let launch = effective_launch(action, &app.key, app.launch.clone(), catch_explorer_on(), std::env::current_exe().ok());
+    perform(action, launch, here, cursor, true, done);
 }
 
-/// A middle click on an app: another instance. `here` as for [`click_app_reporting`].
+/// A middle click on an app, or Shift and a left click (issue 7126): another instance. `here` as for [`click_app_reporting`].
 pub fn middle_click_app(app: &DockApp, here: Option<super::open_here::Wish>) {
+    let action = rf_win::dock::model::middle_click_action();
     let cursor = rf_win::window::cursor_pos().unwrap_or((0, 0));
     rf_win::look::win::allow_any_foreground();
-    perform(rf_win::dock::model::middle_click_action(), app.launch.clone(), here, cursor, false, |_| {});
+    let launch = effective_launch(action, &app.key, app.launch.clone(), catch_explorer_on(), std::env::current_exe().ok());
+    perform(action, launch, here, cursor, false, |_| {});
 }
 
 /// A middle click on an app with `dock_middle_click_end_task` on: the app's task ends without being asked, as the app menu's "End
@@ -244,18 +308,12 @@ fn perform(action: ClickAction, launch: Option<Launch>, here: Option<super::open
 /// [`rf_win::dock::launch::perform`], with the Dock's own tray engine restoring already-running QQ/Weixin/WeChat instances via their
 /// native tray callback before falling back to hidden-window restoration or a fresh start.
 fn perform_in_app(action: ClickAction, launch: Option<&Launch>, cursor: (i32, i32), allow_tray_restore: bool) -> anyhow::Result<()> {
-    if action == ClickAction::Start && !allow_tray_restore {
-        return match launch {
-            Some(l) => rf_win::dock::launch::start(l),
-            None => Ok(()),
-        };
-    }
-    if action == ClickAction::Start
-        && allow_tray_restore
-        && let Some(l) = launch
-        && let Some(exe) = rf_win::dock::launch::resolve_tray_chat_program(l)
-    {
-        if restore_tray_chat_program(&exe, cursor) {
+    if action == ClickAction::Start {
+        let Some(l) = launch else { return Ok(()) };
+        if allow_tray_restore
+            && let Some(exe) = rf_win::dock::launch::resolve_tray_chat_program(l)
+            && restore_tray_chat_program(&exe, cursor)
+        {
             return Ok(());
         }
         return rf_win::dock::launch::start(l);
@@ -383,5 +441,21 @@ mod tests {
         assert!(!downloads[0].is_empty());
         let tm = place_args(Place::TaskManager);
         assert_eq!(tm, vec!["taskmgr".to_string()]);
+    }
+
+    #[test]
+    fn file_explorer_pin_launches_rustyfiles_home_directly_when_catch_is_on() {
+        let own = Some(std::path::PathBuf::from(r"C:\Apps\rustyfiles.exe"));
+        let lnk = Some(Launch::Link(std::path::PathBuf::from(r"C:\Pins\File Explorer.lnk")));
+        let expected = Some(Launch::Exe {
+            path: std::path::PathBuf::from(r"C:\Apps\rustyfiles.exe"),
+            args: rf_core::history::HOME_SHELL_PARSING.to_string(),
+        });
+        assert_eq!(effective_launch(ClickAction::Start, "microsoft.windows.explorer", lnk.clone(), true, own.clone()), expected);
+        assert_eq!(effective_launch(ClickAction::Start, "other", lnk.clone(), true, own.clone()), expected);
+        assert_eq!(effective_launch(ClickAction::Start, "microsoft.windows.explorer", lnk.clone(), false, own.clone()), lnk);
+        assert_eq!(effective_launch(ClickAction::Raise(123), "microsoft.windows.explorer", lnk.clone(), true, own.clone()), lnk);
+        let notepad = Some(Launch::Exe { path: std::path::PathBuf::from(r"C:\Windows\notepad.exe"), args: String::new() });
+        assert_eq!(effective_launch(ClickAction::Start, "notepad", notepad.clone(), true, own), notepad);
     }
 }

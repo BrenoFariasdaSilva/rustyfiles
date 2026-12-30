@@ -566,11 +566,23 @@ pub fn optional_excluded_names() -> &'static [&'static str] {
 }
 
 pub fn skipped(dir: &Path) -> bool {
-    // a cache folder says so (Cargo's target/, many tools' caches): https://bford.info/cachedir/
-    skipped_by_rule(dir) || dir.join("CACHEDIR.TAG").exists()
+    skipped_by_rule(dir) || dir.join(CACHE_TAG).exists()
 }
 
-/// [`skipped`] without looking into the folder (the MFT build knows the folder's contents already).
+/// A cache folder says so with this file (Cargo's target/, many tools' caches): https://bford.info/cachedir/
+const CACHE_TAG: &str = "CACHEDIR.TAG";
+
+/// Whether a folder's own listing (its names in one pool, and their lengths) holds [`CACHE_TAG`].
+fn lists_cache_tag(names: &[u8], lens: &[u16]) -> bool {
+    let mut off = 0usize;
+    lens.iter().any(|&len| {
+        let name = &names[off..off + len as usize];
+        off += len as usize;
+        name.eq_ignore_ascii_case(CACHE_TAG.as_bytes())
+    })
+}
+
+/// [`skipped`] without looking into the folder (the MFT build knows the folder's contents already, and a walk lists it next).
 fn skipped_by_rule(dir: &Path) -> bool {
     let Some(raw) = dir.file_name().map(|n| n.to_string_lossy()) else { return false };
     let lowered;
@@ -616,7 +628,9 @@ fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
         return;
     }
     let Listing { names, lens, flags, ids: file_ids } = list(&dir);
-    if lens.is_empty() {
+    // (a cache folder is told by its listing, which is read anyway: asking the disk for the tag in every folder before took a third
+    // of a build's time. Not the folder the build was asked for, entry 0: its caller has looked at it.)
+    if lens.is_empty() || (id != 0 && lists_cache_tag(&names, &lens)) {
         return;
     }
     let frns: Vec<(u32, u64)> = flags.iter().zip(&file_ids).enumerate().filter(|(_, (f, id))| **f & DIR != 0 && **id != 0).map(|(k, (_, id))| (k as u32, *id)).collect();
@@ -642,7 +656,7 @@ fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
             let sub = dir.join(String::from_utf8_lossy(name).as_ref());
             let child = base + i as u32;
             // the folder itself is listed (it can be found by name), its contents aren't
-            if !skipped(&sub) {
+            if !skipped_by_rule(&sub) {
                 sc.spawn(move |sc| walk(sc, b, sub, child));
             }
         }
@@ -703,6 +717,23 @@ impl Index {
     fn name(&self, i: u32) -> &str {
         // names are written from Strings, always valid UTF-8
         std::str::from_utf8(self.names.get(self.name_id[i as usize])).unwrap_or("")
+    }
+
+    /// Room for `entries` more, with `name_bytes` of names, and little more than that.
+    ///
+    /// WHY NOT LET THE ARRAYS GROW BY THEMSELVES: a full `Vec` doubles. A loaded index is exactly full, so the first new file on the
+    /// drive doubled every array: with 2 million entries about 30 MB were taken and never used.
+    fn make_room(&mut self, entries: usize, name_bytes: usize) {
+        fn room<T>(v: &mut Vec<T>, more: usize) {
+            if v.capacity() - v.len() < more {
+                v.reserve_exact(more + v.len() / 32 + 256);
+            }
+        }
+        room(&mut self.parent, entries);
+        room(&mut self.name_id, entries);
+        room(&mut self.flags, entries);
+        room(&mut self.names.off, entries);
+        room(&mut self.names.pool, name_bytes);
     }
 
     /// Gives back what the arrays reserved for growing (after a build or a compaction).
@@ -817,7 +848,7 @@ impl Index {
                 if e.dir() && f & REPARSE == 0 && !std::mem::replace(&mut seen_dirs[l.record as usize], true) {
                     ix.frn.insert(t.file_id(l.record), child);
                     let path = ix.path(child);
-                    let cache = kids(l.record).iter().any(|&j| t.name(&t.links[j as usize]).eq_ignore_ascii_case("CACHEDIR.TAG"));
+                    let cache = kids(l.record).iter().any(|&j| t.name(&t.links[j as usize]).eq_ignore_ascii_case(CACHE_TAG));
                     // the folder itself is listed (it can be found by name), its contents aren't
                     if !cache && !skipped_by_rule(&path) {
                         queue.push_back((l.record, child));
@@ -1043,6 +1074,26 @@ impl Index {
         if !any {
             return Some(Vec::new());
         }
+        Some(self.best_of(&matched, under, include_hidden, dirs_only, max, rank))
+    }
+
+    /// Like [`Self::search_ranked`] with no pattern before it: `rank` is asked about every different name, so it has to be quick
+    /// to say no (HyperSearch's names that are nearly what was typed, `rf_core::loose`).
+    pub fn search_every_name(&self, under: Option<&Path>, include_hidden: bool, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Option<Vec<(i32, PathBuf)>> {
+        let under = match under {
+            Some(p) => Some(self.node_of(p)?),
+            None => None,
+        };
+        let names = self.names.len();
+        let mut all = vec![u64::MAX; names.div_ceil(64)];
+        if let (Some(last), rest @ 1..) = (all.last_mut(), names % 64) {
+            *last = (1 << rest) - 1;
+        }
+        Some(self.best_of(&all, under, include_hidden, false, max, rank).into_iter().map(|(sc, p, _)| (sc, p)).collect())
+    }
+
+    /// The entries of the best names among `matched` (a bit per name), best first.
+    fn best_of(&self, matched: &[u64], under: Option<u32>, include_hidden: bool, dirs_only: bool, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Vec<(i32, PathBuf, bool)> {
         // score the matching names, keep the best few hundred (a common fragment matches tens
         // of thousands; the best are what is shown)
         const KEEP_NAMES: usize = 600;
@@ -1071,7 +1122,7 @@ impl Index {
         });
         let mut scored = parts.concat();
         if scored.is_empty() {
-            return Some(Vec::new());
+            return Vec::new();
         }
         scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         scored.truncate(KEEP_NAMES);
@@ -1114,7 +1165,7 @@ impl Index {
         });
         let mut hits = found.into_inner().unwrap();
         keep_best_hits(&mut hits, max);
-        Some(hits.into_iter().map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect())
+        hits.into_iter().map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect()
     }
 
     fn depth(&self, mut i: u32) -> u32 {
@@ -1200,6 +1251,10 @@ impl Index {
         if r.generation != self.generation {
             return false;
         }
+        let added = || r.dirs.iter().flat_map(|d| &d.added);
+        let entries = added().map(|a| 1 + a.sub.as_ref().map_or(0, |s| s.len())).sum();
+        let name_bytes = added().map(|a| a.name.len() + a.sub.as_ref().map_or(0, |s| s.names.pool.len())).sum();
+        self.make_room(entries, name_bytes);
         for d in r.dirs {
             for k in d.removed {
                 self.mark_removed(d.node, k);
@@ -1869,6 +1924,36 @@ mod tests {
         }
     }
 
+    /// Every different name is asked about, the last one of the set of bits too, and removed and hidden entries stay out.
+    #[test]
+    fn a_name_that_is_nearly_what_was_typed_is_found_among_all_names() {
+        let root = tree("near");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        for i in 0..70 {
+            std::fs::write(root.join(format!("docs/filler {i}.txt")), b"x").unwrap();
+        }
+        std::fs::write(root.join("docs/project-report.md"), b"x").unwrap();
+        std::fs::write(root.join("docs/handbook.pdf"), b"x").unwrap();
+        let mut ix = Index::build(&root, &AtomicBool::new(false));
+        let find = |ix: &Index, q: &str| {
+            let near = rf_core::loose::Loose::new(q).unwrap();
+            ix.search_every_name(None, false, 7, &|n| near.rank(n)).unwrap().into_iter().map(|(_, p)| p).collect::<Vec<_>>()
+        };
+        assert_eq!(find(&ix, "projrep"), [root.join("docs/project-report.md")]);
+        assert_eq!(find(&ix, "hanbook"), [root.join("docs/handbook.pdf")]);
+        assert!(find(&ix, "qwertyu").is_empty());
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        ix.search_every_name(None, false, 7, &|_| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        assert_eq!(asked.into_inner(), ix.distinct_names());
+        std::fs::remove_file(root.join("docs/handbook.pdf")).unwrap();
+        ix.refresh_dirs(&[root.join("docs")], &AtomicBool::new(false));
+        assert!(find(&ix, "hanbook").is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// The ranked search as it ran with its names scored on one thread.
     fn ranked_on_one_thread(ix: &Index, pattern: &str, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Vec<(i32, PathBuf, bool)> {
         let (matched, _) = ix.name_matches(pattern);
@@ -1956,6 +2041,9 @@ mod tests {
         // a search started inside one is left to the disk walk
         assert!(ix.search("rapor", Some(&root.join("web/node_modules")), false, 10).is_none());
         assert!(ix.search("rapor", Some(&root.join("build")), false, 10).is_none());
+        // the folder a build is asked for is indexed, tag or not
+        let build = Index::build(&root.join("build"), &AtomicBool::new(false));
+        assert_eq!(names(&build.search("rapor", None, false, 10).unwrap()), ["rapor.o"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

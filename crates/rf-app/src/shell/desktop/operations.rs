@@ -58,6 +58,11 @@ impl DesktopView {
         paths.iter().any(|p| policy::is_under(p, &public))
     }
 
+    /// Ctrl, Shift and Alt for the drop being carried out: what its menu chose (a drop with the right button), else the keys held.
+    fn drop_keys(&self) -> (bool, bool, bool) {
+        self.asked_keys.unwrap_or_else(crate::ops::drop_keys)
+    }
+
     /// Where `sources` would go when dropped on the folder item `target`, and what the rules say about it: read-only, the Public
     /// Desktop, copy or move (`policy::into_folder`). One answer for the pointer while dragging and for the drop itself.
     pub(super) fn drop_target_folder(&self, target: &ItemId, sources: &[PathBuf], ctrl: bool, shift: bool) -> Option<(PathBuf, Result<Transfer, Refusal>)> {
@@ -81,6 +86,12 @@ impl DesktopView {
             Refusal::RealBin => t!("Deneme masaüstünde gerçek Geri Dönüşüm Kutusu boşaltılmaz"),
         };
         self.say(text, cx);
+    }
+
+    /// Tells the user that a new item, a pasted file or a shortcut could not be made, with Windows' reason.
+    pub(super) fn say_not_made(&mut self, e: &anyhow::Error, cx: &mut Context<Self>) {
+        let text = format!("{}: {}", t!("Yeni öğe oluşturulamadı"), crate::shellless::op_failure_text(e));
+        self.say(&text, cx);
     }
 
     /// Whether the desktop's files may be changed now; says why not, when not. `ids`: the items the change is for.
@@ -293,7 +304,10 @@ impl DesktopView {
                             cx.notify();
                         });
                     }
-                    Err(e) => log::warn!("desktop paste as a file: {e:#}"),
+                    Err(e) => {
+                        log::warn!("desktop paste as a file: {e:#}");
+                        let _ = this.update(cx, |v, cx| v.say_not_made(&e, cx));
+                    }
                 }
                 return;
             }
@@ -320,7 +334,7 @@ impl DesktopView {
             return self.refuse(why, cx);
         }
         let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) else { return };
-        let (ctrl, shift, alt) = crate::ops::drop_keys();
+        let (ctrl, shift, alt) = self.drop_keys();
         // Alt or Ctrl+Shift, as in Explorer and the file list (issue 862): a shortcut to each item, made here, not the items themselves
         if !paths.is_empty() && crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed()) {
             return self.make_links(paths, dir, Style::Pasted, Some(at), cx);
@@ -330,14 +344,14 @@ impl DesktopView {
         }
         let kind = crate::ops::drop_transfer(&paths, &dir, ctrl, shift);
         let this = cx.entity().downgrade();
-        crate::status_center::transfer_then(cx, kind, paths, dir, move |arrived, cx| select_arrived(&this, arrived, Some(at), cx));
+        crate::workspace::transfer_dropped(cx, kind, paths, dir, move |arrived, cx| select_arrived(&this, arrived, Some(at), cx));
     }
 
     /// The desktop's own items let go on the desktop with Alt or Ctrl+Shift held: a shortcut to each, made in the Desktop folder and
     /// standing at `at` (canvas pixels), as Explorer does, instead of a move of the icons (issue 862). False when those keys are not
     /// held, and the icons move as before.
     pub(super) fn links_on_desktop(&mut self, paths: Vec<PathBuf>, at: (i32, i32), cx: &mut Context<Self>) -> bool {
-        let (ctrl, shift, alt) = crate::ops::drop_keys();
+        let (ctrl, shift, alt) = self.drop_keys();
         if paths.is_empty() || !crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed()) {
             return false;
         }
@@ -532,8 +546,7 @@ impl DesktopView {
                 }
                 Err(e) => {
                     log::warn!("desktop new item: {e:#}");
-                    let text = format!("{}: {}", t!("Yeni öğe oluşturulamadı"), crate::shellless::op_failure_text(&e));
-                    let _ = this.update(cx, |v, cx| v.say(&text, cx));
+                    let _ = this.update(cx, |v, cx| v.say_not_made(&e, cx));
                 }
             }
         })
@@ -596,9 +609,7 @@ impl DesktopView {
         self.rename_sub = None;
         window.focus(&self.focus, cx);
         let typed = r.input.read(cx).value().to_string();
-        let siblings: Vec<String> = self.items.iter().filter(|i| i.origin == Origin::User && i.id != r.id).map(|i| i.name.clone()).collect();
-        let refs: Vec<&str> = siblings.iter().map(String::as_str).collect();
-        match rename_check::check(&r.old, &typed, r.hidden_ext.as_deref(), &refs) {
+        match rename_check::check(&r.old, &typed, r.hidden_ext.as_deref()) {
             Check::Unchanged => {}
             Check::Refuse(problem) => {
                 let why = match problem {
@@ -606,7 +617,6 @@ impl DesktopView {
                     Problem::Characters => t!("Dosya adı şu karakterleri içeremez: \\ / : * ? \" < > | ve nokta ile bitemez."),
                     Problem::Reserved => t!("Bu ad Windows tarafından ayrılmıştır; başka bir ad deneyin."),
                     Problem::TooLong => t!("Ad çok uzun (en çok 255 karakter)."),
-                    Problem::Taken => t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."),
                 };
                 crate::prompt::notice(t!("Yeniden adlandır"), format!("{}\n\n{why}", typed.trim()), window, cx);
             }
@@ -625,14 +635,18 @@ impl DesktopView {
         } else {
             None
         };
-        let (from, to) = (dir.join(&r.old), dir.join(&new_name));
-        let (old_id, new_id) = (ItemId::user(&r.old), ItemId::user(&new_name));
+        let from = dir.join(&r.old);
+        let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             if let Some(rx) = confirm
                 && !rx.await.unwrap_or(false)
             {
                 return;
             }
+            // another item already has that name: a free one is offered, as in the file list
+            let Some(new_name) = crate::ops::settle_taken_name(&from, new_name, r.is_dir, handle, cx).await else { return };
+            let to = dir.join(&new_name);
+            let (old_id, new_id) = (ItemId::user(&r.old), ItemId::user(&new_name));
             // the shell's rename engine on a thread of its own, as the file list does it (not on a pool thread that other work shares)
             let (f2, n2) = (from.clone(), new_name.clone());
             let (tx, rx) = oneshot::channel::<anyhow::Result<bool>>();
@@ -645,7 +659,10 @@ impl DesktopView {
             match rx.await.unwrap_or(Ok(false)) {
                 Ok(true) => {
                     crate::undo::push(crate::undo::UndoOp::Renamed { from: from.clone(), to: to.clone() });
-                    cx.update(|cx| crate::tags::update(cx, |t| t.moved(&from, &to)));
+                    cx.update(|cx| {
+                        crate::tags::update(cx, |t| t.moved(&from, &to));
+                        crate::places::pins_follow(cx, &from, Some(&to));
+                    });
                     // the cell goes with the item; the folder watcher shows the new name a moment later
                     let _ = this.update(cx, |v, cx| {
                         v.store.edit().rename(&old_id, &new_id);
@@ -712,7 +729,7 @@ impl DesktopView {
         }
         match accepts {
             Accepts::Folder => {
-                let (ctrl, shift, alt) = crate::ops::drop_keys();
+                let (ctrl, shift, alt) = self.drop_keys();
                 let Some((dest, verdict)) = self.drop_target_folder(target, &sources, ctrl, shift) else { return };
                 // Alt or Ctrl+Shift (issue 862): a shortcut to each item, made in the folder, where a copy would be allowed (never in
                 // the read-only preview or the Public Desktop); a shortcut beside its own item is made, one in the folder it points at
@@ -724,7 +741,12 @@ impl DesktopView {
                     let dest_public = self.public_dir().is_some_and(|p| policy::is_under(&dest, &p));
                     match policy::links_into_folder(self.read_only(), dest_public) {
                         Ok(()) => {
-                            cx.background_spawn(async move { crate::ops::make_shortcuts(&sources, &dest) }).detach();
+                            cx.spawn(async move |this, cx| {
+                                if let Err(e) = cx.background_spawn(async move { crate::ops::make_shortcuts(&sources, &dest) }).await {
+                                    let _ = this.update(cx, |v, cx| v.say_not_made(&e, cx));
+                                }
+                            })
+                            .detach();
                         }
                         Err(why) => self.refuse(why, cx),
                     }
@@ -735,7 +757,7 @@ impl DesktopView {
                 }
                 // read-only: no; into the Public Desktop: no; the Public Desktop's own files are copied, never moved out
                 match verdict {
-                    Ok(kind) => crate::status_center::transfer(cx, kind, sources, dest),
+                    Ok(kind) => crate::workspace::transfer_dropped(cx, kind, sources, dest, |_, _| {}),
                     Err(why) => self.refuse(why, cx),
                 }
             }
@@ -757,7 +779,7 @@ impl DesktopView {
                 if let Some(program) = self.path_of(target) {
                     // a shortcut that turns out to point at a folder is such a folder: it follows the same rules as one (the keys and the
                     // source's allowed effects are read now, at the drop)
-                    let (ctrl, shift, alt) = crate::ops::drop_keys();
+                    let (ctrl, shift, alt) = self.drop_keys();
                     let links = crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed());
                     let rules = FolderRules { read_only: self.read_only(), public_dir: self.public_dir(), sources_public: self.under_public(&sources), ctrl, shift, links };
                     give_to_program(program, sources, rules, cx);
@@ -798,7 +820,7 @@ impl DesktopView {
         self.refresh_peers(cx);
     }
 
-    /// "Sort by": the icons are laid out once in that order from the top-left and stay where they are put from then on.
+    /// "Sort by": the icons of each monitor are laid out there once in that order from the top-left and stay where they are put from then on.
     pub(super) fn sort_by(&mut self, key: SortName, descending: bool, cx: &mut Context<Self>) {
         let Some(b) = self.backend.clone() else { return };
         self.touch_layout();
@@ -814,9 +836,7 @@ impl DesktopView {
         rf_core::desktop::items::sort_items(&mut items, key.key(), pref.dir());
         let shown: Vec<ItemId> = items.iter().map(|i| i.id.clone()).collect();
         let model = b.items.listing();
-        self.store.edit().set_auto_arrange(true);
-        let resolved = self.store.edit().resolve(&b.specs, rf_core::desktop::layout::Listing { shown: &shown, kept: &model.kept, complete: model.complete }, chrono::Utc::now().timestamp_millis());
-        self.store.edit().freeze(&b.specs, &resolved);
+        self.store.edit().sort_in_place(&b.specs, rf_core::desktop::layout::Listing { shown: &shown, kept: &model.kept, complete: model.complete }, chrono::Utc::now().timestamp_millis());
         self.recompute(cx);
         self.refresh_peers(cx);
     }
@@ -853,8 +873,8 @@ struct FolderRules {
 }
 
 /// A program (or a shortcut to one) is started with the files as its arguments. A shortcut to a folder takes them like a folder, by
-/// the same rules (`rules`): never in the read-only preview, never into the Public Desktop, copied out of the Public Desktop. Never
-/// elevated: a program that asks for administrator rights is not started from here.
+/// the same rules (`rules`): never in the read-only preview, never into the Public Desktop, copied out of the Public Desktop. A
+/// program that runs only as administrator is started with Windows' question, as File Explorer does (issue 7234).
 fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx: &mut Context<DesktopView>) {
     enum Outcome {
         Started,
@@ -887,16 +907,25 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
         }
         let mut cmd = std::process::Command::new(&exe);
         if !extra.trim().is_empty() {
-            cmd.raw_arg(extra);
+            cmd.raw_arg(&extra);
         }
         cmd.args(&files);
         // (a console program's window stayed empty: issue 5824)
         rf_win::stdhandles::drop_null_std_handles();
         if cwd.is_dir() {
-            cmd.current_dir(cwd);
+            cmd.current_dir(&cwd);
         }
         match cmd.spawn() {
             Ok(_) => Outcome::Started,
+            // a program that runs only as administrator: Windows asks, as for a double click (issue 7234)
+            Err(e) if rf_win::shell::needs_elevation(&e) && exe.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) => {
+                let names: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+                let line = format!("{extra} {}", rf_win::shell::command_line(&names));
+                match rf_win::shell::run_elevated_line(&exe, line.trim(), &cwd) {
+                    Ok(()) => Outcome::Started,
+                    Err(e) => Outcome::Failed(format!("{e:#}")),
+                }
+            }
             Err(e) => Outcome::Failed(e.to_string()),
         }
     };
@@ -918,7 +947,9 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
                 }
                 match policy::links_into_folder(rules.read_only, dest_public) {
                     Ok(()) => {
-                        cx.background_spawn(async move { crate::ops::make_shortcuts(&files_for_folder, &dest) }).await;
+                        if let Err(e) = cx.background_spawn(async move { crate::ops::make_shortcuts(&files_for_folder, &dest) }).await {
+                            let _ = this.update(cx, |v, cx| v.say_not_made(&e, cx));
+                        }
                     }
                     Err(why) => {
                         let _ = this.update(cx, |v, cx| v.refuse(why, cx));

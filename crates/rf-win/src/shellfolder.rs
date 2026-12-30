@@ -84,6 +84,7 @@ fn filetime_ms(ft: FILETIME) -> i64 {
 /// An item that was listed before is found by the ID list kept for it (see [`ID_LISTS`]) before any walk.
 pub(crate) fn bind(parsing: &str) -> anyhow::Result<IShellItem> {
     ensure_com();
+    crate::fileops::refuse_look_alike(std::path::Path::new(parsing))?;
     let target = parsing.trim();
     match by_name(target) {
         Ok(item) => Ok(item),
@@ -146,6 +147,15 @@ fn remember(item: &IShellItem, parsing: &str) {
 fn by_id_list(parsing: &str) -> Option<IShellItem> {
     let id = ID_LISTS.lock().as_ref()?.get(parsing)?.to_vec();
     unsafe { SHCreateItemFromIDList(id.as_ptr() as *const ITEMIDLIST) }.ok()
+}
+
+/// A portable device's item as it was listed; `None` for any other name, or one that was not listed yet.
+///
+/// WHY NOT BY NAME FIRST, as [`bind`] does: the device's folder can only look a name up among everything it holds, and the phone answers
+/// one request at a time. Opened first, a DCIM folder of an Android phone got no picture at all within the limit, and then the whole
+/// phone was left alone (issue 4916). The listing that put the item on the screen has kept its ID list already.
+pub(crate) fn listed_on_device(parsing: &str) -> Option<IShellItem> {
+    device_of(parsing).and_then(|_| by_id_list(parsing))
 }
 
 fn by_name(parsing: &str) -> windows::core::Result<IShellItem> {
@@ -417,16 +427,24 @@ pub fn is_applet(parsing: &str) -> bool {
 /// open. Folders on the file system come back with their `fs_path` (the caller opens those as
 /// ordinary folders). `None` = leave it to Explorer.
 pub fn browsable(s: &str) -> Option<Place> {
-    let item = bind(s).ok()?;
-    if !attrs(&item, SFGAO_FOLDER).contains(SFGAO_FOLDER) {
+    if is_applet(s) {
         return None;
     }
-    let place = place_of(&item)?;
-    if is_applet(&place.parsing) || is_applet(s) {
+    browsable_item(&bind(s).ok()?)
+}
+
+/// Same check for a shell item already available from a shortcut's ID list.
+pub(crate) fn browsable_item(item: &IShellItem) -> Option<Place> {
+    if !attrs(item, SFGAO_FOLDER).contains(SFGAO_FOLDER) {
+        return None;
+    }
+    let place = place_of(item)?;
+    if is_applet(&place.parsing) {
         return None;
     }
     // the enumerator has to open (a namespace extension that cannot is no folder to us)
     unsafe { item.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems).ok()? };
+    remember(item, &place.parsing);
     Some(place)
 }
 
@@ -468,11 +486,35 @@ pub(crate) fn is_namespace_name(s: &str) -> bool {
     s.trim_start().starts_with("::")
 }
 
+/// Whether none of the items (names in the shell's namespace) is in its folder any more. Each folder is listed anew; one that cannot
+/// be listed says nothing about its items, so the answer is no.
+pub(crate) fn all_gone(items: &[PathBuf]) -> bool {
+    let mut by_folder: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for p in items {
+        let Some((folder, _)) = folder_and_name(&p.to_string_lossy()).map(|(f, n)| (f.to_string(), n.to_string())) else { return false };
+        by_folder.entry(folder).or_default().push(p.to_string_lossy().to_lowercase());
+    }
+    !by_folder.is_empty()
+        && by_folder.iter().all(|(folder, gone)| {
+            let mut left = false;
+            let listed = list(folder, &|| false, &mut |batch| left |= batch.iter().any(|c| gone.contains(&c.parsing.to_lowercase())));
+            listed.is_ok() && !left
+        })
+}
+
+/// The folder part and the last part of an item's name in the shell's namespace; `None` for a device or anything above it.
+fn folder_and_name(parsing: &str) -> Option<(&str, &str)> {
+    let device = device_of(parsing)?;
+    let (folder, name) = parsing.rsplit_once('\\')?;
+    (folder.len() >= device.len() && !name.is_empty()).then_some((folder, name))
+}
+
 /// The absolute id list of the shell item `parsing` names: by the name, and for a name in the shell's namespace that the shell does
 /// not take back, through [`bind`]'s walk (issue 221: a phone's photos could not be copied or given their menu, "The parameter is
 /// incorrect (0x80070057)": the copy and the menu asked the shell by the name only, which issue 49 found the portable-device folder
 /// refuses). The caller frees it with `CoTaskMemFree`.
 pub(crate) fn id_list(parsing: &str) -> anyhow::Result<*mut ITEMIDLIST> {
+    crate::fileops::refuse_look_alike(std::path::Path::new(parsing))?;
     ensure_com();
     let w = crate::wide::shell_name(parsing.trim());
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
@@ -701,6 +743,12 @@ mod walk_tests {
         assert_eq!(super::device_of(&photo), Some(phone));
         assert_eq!(super::device_of(phone), Some(phone), "the device itself");
         assert_eq!(super::device_of(&photo.to_lowercase()), Some(phone.to_lowercase().as_str()), "letters' case does not matter");
+        // (the folder an item is in: the device is as far up as it goes)
+        assert_eq!(super::folder_and_name(&photo), photo.rsplit_once('\\'));
+        let storage = format!(r"{phone}\SID-{{10001,,1}}");
+        assert_eq!(super::folder_and_name(&storage).map(|(f, _)| f), Some(phone));
+        assert_eq!(super::folder_and_name(phone), None);
+        assert_eq!(super::folder_and_name(r"C:\DCIM\a.jpg"), None);
         let net = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\uuid:7d5896dc-d2be-4a2a-919d-0355b639a99d";
         assert_eq!(super::device_of(&format!(r"{net}\Music")), Some(net));
         for other in [super::THIS_PC, r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\", r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\", r"::{645FF040-5081-101B-9F08-00AA002F954E}", r"C:\DCIM\a.jpg", "shell:AppsFolder\\x", "::", ""] {

@@ -87,6 +87,9 @@ impl crate::folder_view::FolderView {
         let mut sel: Vec<u32> = self.selected.iter().copied().collect();
         sel.sort_unstable();
         let items: Vec<PathBuf> = if background { Vec::new() } else { sel.iter().filter_map(|&i| self.shell_items.get(i as usize)).map(|c| PathBuf::from(&c.parsing)).collect() };
+        let hidden = crate::ctx_menu::native_hidden_filter(
+            &cx.global::<crate::settings::Settings>().menu, &items, std::path::Path::new(&parsing),
+        );
         let (tx, rx) = futures::channel::oneshot::channel();
         rf_win::sta::run(move |owner| {
             let mut pt = windows::Win32::Foundation::POINT::default();
@@ -94,9 +97,9 @@ impl crate::folder_view::FolderView {
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
             }
             let r = match items.as_slice() {
-                [] => rf_win::ctxmenu::show_for_background(owner, std::path::Path::new(&parsing), (pt.x, pt.y), false, &[]),
-                [one] => rf_win::ctxmenu::show_for_one(owner, one, (pt.x, pt.y), false, &[]),
-                many => rf_win::ctxmenu::show_for_items(owner, many, (pt.x, pt.y), false, &[]),
+                [] => rf_win::ctxmenu::show_for_background(owner, std::path::Path::new(&parsing), (pt.x, pt.y), false, &[], hidden.as_deref()),
+                [one] => rf_win::ctxmenu::show_for_one(owner, one, (pt.x, pt.y), false, &[], hidden.as_deref()),
+                many => rf_win::ctxmenu::show_for_items(owner, many, (pt.x, pt.y), false, &[], hidden.as_deref()),
             };
             let _ = tx.send(r.map_err(|e| format!("{e:#}")));
         });
@@ -187,6 +190,8 @@ pub fn copy_ftp(cx: &mut gpui::App, items: Vec<(String, bool)>, cut: bool) {
         if real.is_empty() {
             return Err(left.unwrap_or_else(|| anyhow::anyhow!("clipboard")));
         }
+        // (a program they are pasted into may open them where they are, and save there)
+        crate::archive_view::note_as_made(&dest);
         if rf_win::clipboard::sequence() != seq {
             return Ok(true);
         }
@@ -337,6 +342,7 @@ fn copy_to_temp(items: &[ShellChild]) -> anyhow::Result<Vec<PathBuf>> {
     for e in std::fs::read_dir(&dest)? {
         out.push(e?.path());
     }
+    crate::archive_view::note_as_made(&dest);
     Ok(out)
 }
 

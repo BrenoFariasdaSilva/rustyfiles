@@ -59,6 +59,14 @@ pub fn note_user_change() {
     LAST_DOCK.store(clock_ms() + 1, Ordering::Relaxed);
 }
 
+/// When the Dock last turned the displays' brightness (+1 so that 0 means never).
+static LAST_DOCK_BRIGHTNESS: AtomicU64 = AtomicU64::new(0);
+
+/// The brightness was turned from the Dock, which shows the level itself: the change that follows is not shown here again.
+pub fn note_dock_brightness() {
+    LAST_DOCK_BRIGHTNESS.store(clock_ms() + 1, Ordering::Relaxed);
+}
+
 fn note_key() {
     LAST_KEY.store(clock_ms() + 1, Ordering::Relaxed);
 }
@@ -85,11 +93,12 @@ fn last_change(now_ms: u64) -> Option<UserChange> {
     }
 }
 
-/// Whether HyperIsland should show this volume change. Pure.
-pub fn volume_alert(change: Option<UserChange>, shell: Shell) -> bool {
+/// Whether HyperIsland should show this volume change; `keys_ours`: rustyfiles takes the volume keys, so the shell shows nothing for
+/// them (`dock_hide_volume_popup`). Pure.
+pub fn volume_alert(change: Option<UserChange>, shell: Shell, keys_ours: bool) -> bool {
     match change {
         Some(UserChange::Dock) => true,
-        Some(UserChange::Key) => shell == Shell::Nobody,
+        Some(UserChange::Key) => keys_ours || shell == Shell::Nobody,
         None => false,
     }
 }
@@ -159,30 +168,32 @@ pub fn player_of(s: &MediaSession, snap: &MediaSnapshot) -> Player {
     }
 }
 
-/// The playing program's icon (its AppUserModelID, the picture once the shell has given it).
-static APP_ICON: std::sync::Mutex<Option<(String, Option<std::sync::Arc<Artwork>>)>> = std::sync::Mutex::new(None);
+/// The playing program's icon: its AppUserModelID, whether Windows was in its dark theme (a Store app can have another icon for the
+/// light one), the picture once the shell has given it.
+static APP_ICON: std::sync::Mutex<Option<(String, bool, Option<std::sync::Arc<Artwork>>)>> = std::sync::Mutex::new(None);
 const APP_ICON_PX: u32 = 32;
 
 /// The icon of the program `aumid`, when it is the one playing and it has been read.
 pub fn app_icon(aumid: &str) -> Option<std::sync::Arc<Artwork>> {
-    APP_ICON.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(id, _)| id == aumid).and_then(|(_, a)| a.clone())
+    APP_ICON.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(id, ..)| id == aumid).and_then(|(.., a)| a.clone())
 }
 
-/// Another program plays: its icon is read on a thread of its own (the shell may be slow) and the island drawn again.
+/// Another program plays, or the theme changed: its icon is read on a thread of its own (the shell may be slow) and the island drawn again.
 fn keep_app_icon(aumid: &str, tx: &UnboundedSender<Event>) {
+    let dark = rf_win::accent::system_is_dark();
     let mut kept = APP_ICON.lock().unwrap_or_else(|e| e.into_inner());
-    if kept.as_ref().is_some_and(|(id, _)| id == aumid) {
+    if kept.as_ref().is_some_and(|(id, was_dark, _)| id == aumid && *was_dark == dark) {
         return;
     }
-    *kept = Some((aumid.to_string(), None));
+    *kept = Some((aumid.to_string(), dark, None));
     drop(kept);
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let (aumid, tx) = (aumid.to_string(), tx.clone());
     let spawned = std::thread::Builder::new().name("rf-hypericon".into()).spawn(move || {
         let Ok(icon) = icon_bgra_chain(&[IconSource::Packaged(aumid.clone())], APP_ICON_PX) else { return };
         let art = std::sync::Arc::new(Artwork { size: APP_ICON_PX, bgra: icon.data, id: NEXT.fetch_add(1, Ordering::Relaxed) });
-        if let Some(kept) = APP_ICON.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|(id, _)| *id == aumid) {
-            kept.1 = Some(art);
+        if let Some(kept) = APP_ICON.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|(id, was_dark, _)| *id == aumid && *was_dark == dark) {
+            kept.2 = Some(art);
             let _ = tx.unbounded_send(Event::Cover);
         }
     });
@@ -271,10 +282,10 @@ pub fn power_alert(before: Option<BatterySnapshot>, now: BatterySnapshot) -> Opt
         return None;
     }
     if b.on_ac != now.on_ac {
-        return Some(Activity::Power { plugged: now.on_ac, percent: now.percent, low: false });
+        return Some(Activity::Power { plugged: now.on_ac, charging: now.charging, percent: now.percent, low: false });
     }
     let (Some(was), Some(is)) = (b.percent, now.percent) else { return None };
-    (!now.on_ac && LOW_AT.iter().any(|&at| was > at && is <= at)).then_some(Activity::Power { plugged: false, percent: Some(is), low: true })
+    (!now.on_ac && LOW_AT.iter().any(|&at| was > at && is <= at)).then_some(Activity::Power { plugged: false, charging: false, percent: Some(is), low: true })
 }
 
 /// The cover of the track playing now, with the track's title: the island shows it in place of the music symbol when a music
@@ -416,7 +427,7 @@ pub fn start(cx: &mut App) -> Sources {
         let changed = prev.is_some_and(|p| p != now);
         *prev = Some(now);
         let change = last_change(clock_ms());
-        if changed && change.is_some_and(|c| volume_alert(Some(c), shell_now())) {
+        if changed && change.is_some_and(|c| volume_alert(Some(c), shell_now(), crate::shell::keylayer::volume_keys_ours())) {
             let _ = audio_tx.unbounded_send(Event::Push(Activity::Volume { level: snap.volume, muted: snap.muted }));
         }
     });
@@ -478,7 +489,7 @@ pub fn start(cx: &mut App) -> Sources {
         }
         hyperwatch::Signal::PanelBrightness(v) => {
             let mut prev = last_brightness.lock().unwrap_or_else(|e| e.into_inner());
-            if brightness_changed(*prev, v) && brightness_alert(shell_now()) {
+            if brightness_changed(*prev, v) && brightness_alert(shell_now()) && !user_caused(stored_time(LAST_DOCK_BRIGHTNESS.load(Ordering::Relaxed)), clock_ms()) {
                 let _ = watch_tx.unbounded_send(Event::Push(Activity::Brightness { level: v as f32 / 100.0 }));
             }
             *prev = Some(v);
@@ -610,11 +621,13 @@ mod tests {
         // (ac_line 1 = plugged; battery_flag 0 = on battery, 8 = charging)
         let on_battery = |p: u8| from_status(0, 0, p, 0, 3600);
         let plugged = |p: u8| from_status(1, 8, p, 0, u32::MAX);
-        assert_eq!(power_alert(Some(on_battery(40)), plugged(40)), Some(Activity::Power { plugged: true, percent: Some(40), low: false }));
-        assert_eq!(power_alert(Some(plugged(40)), on_battery(40)), Some(Activity::Power { plugged: false, percent: Some(40), low: false }));
-        assert_eq!(power_alert(Some(on_battery(21)), on_battery(20)), Some(Activity::Power { plugged: false, percent: Some(20), low: true }));
+        assert_eq!(power_alert(Some(on_battery(40)), plugged(40)), Some(Activity::Power { plugged: true, charging: true, percent: Some(40), low: false }));
+        assert_eq!(power_alert(Some(plugged(40)), on_battery(40)), Some(Activity::Power { plugged: false, charging: false, percent: Some(40), low: false }));
+        let held = from_status(1, 0, 91, 0, u32::MAX);
+        assert_eq!(power_alert(Some(on_battery(91)), held), Some(Activity::Power { plugged: true, charging: false, percent: Some(91), low: false }), "not filling");
+        assert_eq!(power_alert(Some(on_battery(21)), on_battery(20)), Some(Activity::Power { plugged: false, charging: false, percent: Some(20), low: true }));
         assert_eq!(power_alert(Some(on_battery(20)), on_battery(19)), None);
-        assert_eq!(power_alert(Some(on_battery(11)), on_battery(10)), Some(Activity::Power { plugged: false, percent: Some(10), low: true }));
+        assert_eq!(power_alert(Some(on_battery(11)), on_battery(10)), Some(Activity::Power { plugged: false, charging: false, percent: Some(10), low: true }));
     }
 
     #[test]
@@ -625,11 +638,12 @@ mod tests {
 
     #[test]
     fn a_volume_key_beside_another_shell_shows_only_that_shell_bar() {
-        assert!(!volume_alert(Some(UserChange::Key), Shell::Explorer));
-        assert!(!volume_alert(Some(UserChange::Key), Shell::Foreign));
-        assert!(volume_alert(Some(UserChange::Key), Shell::Nobody));
-        assert!(volume_alert(Some(UserChange::Dock), Shell::Explorer));
-        assert!(!volume_alert(None, Shell::Nobody));
+        assert!(!volume_alert(Some(UserChange::Key), Shell::Explorer, false));
+        assert!(volume_alert(Some(UserChange::Key), Shell::Explorer, true), "Windows' pop-up is put away: ours shows it");
+        assert!(!volume_alert(Some(UserChange::Key), Shell::Foreign, false));
+        assert!(volume_alert(Some(UserChange::Key), Shell::Nobody, false));
+        assert!(volume_alert(Some(UserChange::Dock), Shell::Explorer, false));
+        assert!(!volume_alert(None, Shell::Nobody, false));
     }
 
     #[test]

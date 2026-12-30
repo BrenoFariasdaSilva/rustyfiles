@@ -72,6 +72,8 @@ pub struct Foreground {
     /// A `WS_POPUP` window without a sizing frame (`WS_THICKFRAME`): games in borderless full-screen mode (such as SDL / Source 2)
     /// may keep `WS_CAPTION` bits in `GWL_STYLE` while covering the monitor as a borderless popup.
     pub borderless_popup: bool,
+    /// Has the style bits of a title bar but no room for one ([`is_frameless`]).
+    pub frameless: bool,
     /// An `ApplicationFrameWindow`: the frame every UWP app lives in.
     pub uwp_frame: bool,
     /// A screen-capture program's overlay ([`is_capture_overlay`]).
@@ -207,8 +209,9 @@ pub fn is_fullscreen(fg: Option<&Foreground>, monitor: Rect) -> bool {
         return false;
     }
     // a title bar means an ordinary window that happens to reach the edges - except a UWP app's frame fitting the monitor exactly,
-    // or a borderless WS_POPUP without a sizing frame (e.g. SDL / Source 2 games keeping WS_CAPTION in borderless full-screen mode)
-    !fg.caption || (fg.uwp_frame && fg.rect == monitor) || fg.borderless_popup
+    // or a borderless WS_POPUP without a sizing frame (e.g. SDL / Source 2 games keeping WS_CAPTION in borderless full-screen mode),
+    // or a window whose title bar bits take no room, over exactly the monitor (issue 6290)
+    !fg.caption || (fg.uwp_frame && fg.rect == monitor) || fg.borderless_popup || (fg.frameless && fg.rect == monitor)
 }
 
 /// `WS_CAPTION` is `WS_BORDER | WS_DLGFRAME`: both bits make a title bar.
@@ -241,6 +244,23 @@ pub fn is_ordinary_maximized(style: u32, owned: bool) -> bool {
 /// A `WS_POPUP` window without a sizing frame (`WS_THICKFRAME`) (see [`Foreground::borderless_popup`]).
 pub fn is_borderless_popup(style: u32) -> bool {
     (style & WS_POPUP) != 0 && (style & WS_THICKFRAME) == 0
+}
+
+/// A window that can be neither sized nor is maximised, and whose client area is the whole window: nothing is left for a title bar,
+/// whatever its style says. Longshot keeps `WS_CAPTION` without `WS_POPUP` on its full-screen window, on purpose, against a fault of a
+/// graphics driver (issue 6290). A program that paints its own title bar this way keeps the sizing frame.
+pub fn is_frameless(style: u32, window: Rect, client: Rect) -> bool {
+    style & (WS_THICKFRAME | WS_MAXIMIZE) == 0 && client == window
+}
+
+/// The client area on the screen. `None` when it cannot be read.
+fn client_on_screen(h: windows::Win32::Foundation::HWND) -> Option<Rect> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    let (mut r, mut p) = (RECT::default(), POINT::default());
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetClientRect(h, &mut r).ok()?;
+        windows::Win32::Graphics::Gdi::ClientToScreen(h, &mut p).as_bool().then(|| Rect::new(p.x, p.y, p.x + r.right, p.y + r.bottom))
+    }
 }
 
 /// Whether a non-fullscreen window looks like an auxiliary dialog/popup/panel (settings, subtitle picker, context menu)
@@ -337,8 +357,9 @@ pub(crate) fn window_info(h: windows::Win32::Foundation::HWND) -> Option<Foregro
         let n = GetClassNameW(h, &mut class);
         let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
         let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        let rect = Rect::new(r.left, r.top, r.right, r.bottom);
         Some(Foreground {
-            rect: Rect::new(r.left, r.top, r.right, r.bottom),
+            rect,
             ignored: pid != GetCurrentProcessId() && is_ignored_process(pid),
             // (our own desktop's cover windows are the desktop: never a full-screen application, whichever process asks - the first
             // test knows this process's covers, the second reads the mark every cover of a build with this change carries, so that the
@@ -349,6 +370,7 @@ pub(crate) fn window_info(h: windows::Win32::Foundation::HWND) -> Option<Foregro
             caption: has_caption(style),
             maximized_frame: is_ordinary_maximized(style, GetWindow(h, GW_OWNER).is_ok_and(|o| !o.0.is_null())),
             borderless_popup: is_borderless_popup(style),
+            frameless: client_on_screen(h).is_some_and(|c| is_frameless(style, rect, c)),
             uwp_frame: class.eq_ignore_ascii_case(UWP_FRAME_CLASS),
             capture: is_capture_overlay(h.0 as isize),
         })
@@ -614,7 +636,27 @@ fn topmost_on_monitor(monitor: Rect) -> bool {
 /// without breaking it (HyperIsland stays away then; over a borderless full-screen window it may show).
 pub fn exclusive_d3d() -> bool {
     use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
-    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+    // Windows' answer comes from Explorer, which reads the registry for every question; the key layer asks once per heartbeat, all day
+    // (issue 7115). A program in exclusive full screen covers its monitor, so with any other window in front there is nothing to ask.
+    foreground_covers_its_monitor() && unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// Whether the window in front reaches over its whole monitor, whatever kind of window it is. Three plain reads, no other process asked.
+/// What cannot be read counts as covering, so that a caller asks further instead of missing a game.
+fn foreground_covers_its_monitor() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+    // SAFETY: plain reads of the window in front and its monitor; a window that went meanwhile fails.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let (mut window, mut mi) = (RECT::default(), MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() });
+        if hwnd.is_invalid() || GetWindowRect(hwnd, &mut window).is_err() || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return true;
+        }
+        let m = mi.rcMonitor;
+        window.left <= m.left && window.top <= m.top && window.right >= m.right && window.bottom >= m.bottom
+    }
 }
 
 /// Whether a program in front holds the screen in exclusive full screen, read two ways: Windows says so ([`exclusive_d3d`]), or the
@@ -661,11 +703,79 @@ fn foreground_monitor_mode_changed() -> bool {
     }
 }
 
+/// Windows Z-order band (`GetWindowBand`) for ordinary desktop windows.
+pub const ZBID_DESKTOP: u32 = 1;
+/// Z-order band for an inactive full-screen Store (UWP) app.
+pub const ZBID_IMMERSIVE_INACTIVEMOBODY: u32 = 8;
+/// Z-order band for an active full-screen Store (UWP) app.
+pub const ZBID_IMMERSIVE_ACTIVEMOBODY: u32 = 10;
+
+/// Whether a Z-order band belongs to a full-screen Microsoft Store (UWP) app.
+/// Windows moves full-screen Store apps out of `ZBID_DESKTOP` into these bands, where `EnumWindows`
+/// from a desktop process omits them and a desktop-band `HWND_TOPMOST` window cannot paint over them.
+pub const fn is_immersive_app_band(band: u32) -> bool {
+    matches!(band, ZBID_IMMERSIVE_INACTIVEMOBODY | ZBID_IMMERSIVE_ACTIVEMOBODY)
+}
+
+type GetWindowBandFn = unsafe extern "system" fn(windows::Win32::Foundation::HWND, *mut u32) -> windows::core::BOOL;
+
+/// `GetWindowBand` of user32, found by name once: exported since Windows 8, not in the import library.
+fn get_window_band_fn() -> Option<GetWindowBandFn> {
+    static CALL: std::sync::OnceLock<Option<GetWindowBandFn>> = std::sync::OnceLock::new();
+    *CALL.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::core::{s, w};
+        // SAFETY: user32 is loaded in every process with a window; GetWindowBand takes (HWND, *mut u32) -> BOOL.
+        unsafe {
+            let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+            let p = GetProcAddress(user32, s!("GetWindowBand"))?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, GetWindowBandFn>(p))
+        }
+    })
+}
+
+/// The window's Z-order band (`ZBID_*`), or `None` when `GetWindowBand` is unavailable or fails.
+pub fn window_band(h: windows::Win32::Foundation::HWND) -> Option<u32> {
+    let f = get_window_band_fn()?;
+    let mut band = 0u32;
+    // SAFETY: `h` is queried read-only and `band` is a valid out-pointer.
+    unsafe { f(h, &mut band) }.as_bool().then_some(band)
+}
+
+/// Whether the foreground window is a full-screen Store (UWP) app in an immersive Z-order band.
+/// A `ZBID_DESKTOP` overlay (even `HWND_TOPMOST`) cannot render above it, so the Alt+Tab hook stands
+/// down and lets Windows' own `ZBID_SYSTEM_TOOLS` switcher take over.
+pub fn foreground_is_immersive_fullscreen() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return false;
+    }
+    window_band(fg).is_some_and(is_immersive_app_band)
+}
+
 /// Whether a full-screen application is in front on the primary monitor right now. Cheap (a few window calls): fine to call every
 /// half second or on every foreground change.
 pub fn on_primary() -> bool {
     let Some(m) = super::system::primary_monitor() else { return false };
     on_monitor(m.rect)
+}
+
+/// One line for the log each time the window in front, its place or the answer of [`on_primary`] changes, only with the log filter
+/// `rf_win::dock=info`. WHY: a Dock that hides seconds after a borderless game came back wrote only when it hid, so nobody could tell
+/// whether the game's window was late or our answer. The window's title stays out: people post this log.
+pub(super) fn log_front(fullscreen: bool) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(Option<Foreground>, bool)>> = Mutex::new(None);
+    if !log::log_enabled!(log::Level::Info) {
+        return;
+    }
+    let now = (foreground(), fullscreen);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if last.as_ref() != Some(&now) {
+        log::info!("dock: full screen on the primary monitor: {fullscreen}; in front: {:?}", now.0);
+        *last = Some(now);
+    }
 }
 
 /// Whether the window in front is a full screen application on its own monitor (issue 4248). The HyperSearch
@@ -700,6 +810,7 @@ mod tests {
             caption: false,
             maximized_frame: false,
             borderless_popup: false,
+            frameless: false,
             uwp_frame: false,
             capture: false,
         }
@@ -743,6 +854,24 @@ mod tests {
         f.caption = false;
         f.shell = is_shell_class("Shell_LightDismissOverlay");
         assert!(!is_fullscreen(Some(&f), Rect::new(0, 0, 2560, 1440)));
+    }
+
+    #[test]
+    fn a_game_with_title_bar_bits_and_no_title_bar_is_full_screen() {
+        // Longshot's window (issue 6290): WS_CAPTION, WS_SYSMENU and WS_MINIMIZEBOX, no WS_POPUP
+        let style = 0x14CA_0000;
+        assert!(has_caption(style) && !is_borderless_popup(style));
+        assert!(is_frameless(style, MON, MON));
+        // a real title bar takes its room from the client area
+        assert!(!is_frameless(style, MON, Rect::new(0, 31, 1920, 1080)));
+        // a program that paints its own title bar can be sized, or is maximised
+        assert!(!is_frameless(style | WS_THICKFRAME, MON, MON));
+        assert!(!is_frameless(style | WS_MAXIMIZE, MON, MON));
+        let game = Foreground { caption: true, frameless: true, ..fg(MON) };
+        assert!(is_fullscreen(Some(&game), MON));
+        assert!(!is_fullscreen(Some(&Foreground { frameless: false, ..game.clone() }), MON));
+        // reaching past the monitor's edges it is a window somebody made large
+        assert!(!is_fullscreen(Some(&Foreground { rect: Rect::new(-8, -8, 1928, 1088), ..game }), MON));
     }
 
     #[test]
@@ -856,6 +985,15 @@ mod tests {
         assert!(!is_fullscreen(Some(&fg(Rect::new(1920, 0, 3840, 1080))), MON));
         // a degenerate monitor never makes everything full screen
         assert!(!is_fullscreen(Some(&fg(MON)), Rect::new(0, 0, 0, 0)));
+    }
+
+    #[test]
+    fn immersive_app_bands_are_recognized() {
+        assert!(is_immersive_app_band(ZBID_IMMERSIVE_INACTIVEMOBODY));
+        assert!(is_immersive_app_band(ZBID_IMMERSIVE_ACTIVEMOBODY));
+        assert!(!is_immersive_app_band(ZBID_DESKTOP));
+        assert!(!is_immersive_app_band(3));
+        assert!(!is_immersive_app_band(16));
     }
 
     #[test]

@@ -1,8 +1,9 @@
-//! A bookmarks bar as browsers have one, under the address bar (Settings › Appearance › "Bookmarks bar", issue 694). A bookmark is a folder or a file of this PC, or a web address; bookmarks can be grouped in folders, which open
+//! A bookmarks bar as browsers have one, under the address bar (Settings › Appearance › "Bookmarks bar", issue 694). A bookmark is a folder or a file of this PC, a tag, or a web address; bookmarks can be grouped in folders, which open
 //! as menus. The bar is kept in `bookmarks.json` beside `settings.toml`, and it is imported from and exported to the Netscape bookmark
 //! file that browsers write (Chrome, Edge, Firefox) and that Clover, the tabs-for-Explorer extension, wrote too.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::*;
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Bookmark {
-    /// A folder or a file (a path), or a web address.
+    /// A folder or a file (a path), a tag ([`tag_id`]), or a web address.
     Link { name: String, target: String },
     /// A group of bookmarks: a menu on the bar.
     Folder { name: String, children: Vec<Bookmark> },
@@ -28,24 +29,37 @@ impl Bookmark {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned());
         Bookmark::Link { name, target: path.to_string_lossy().into_owned() }
     }
+
+    /// The bookmark of a tag (issue 2549), under the name the tag is kept by (`crate::i18n::td` shows it in the interface's language).
+    pub fn for_tag(tag: &rf_core::tags::TagDef) -> Self {
+        Bookmark::Link { name: tag.name.clone(), target: format!("tag:{}", tag.id) }
+    }
 }
 
-/// Where a link leads: a path of this PC, or (`None`) a web address for the browser.
+/// The tag a link leads to, by its number, which a renamed tag keeps: `tag:3`.
+///
+/// WHY a link and not a kind of its own: an older version takes a file with a kind it does not know for a damaged one, sets it aside
+/// and starts with an empty bar.
+pub fn tag_id(target: &str) -> Option<u32> {
+    target.trim().strip_prefix("tag:")?.parse().ok()
+}
+
+/// Where a link leads: a path of this PC, or (`None`) a tag ([`tag_id`]) or a web address for the browser.
 pub fn local_path(target: &str) -> Option<PathBuf> {
     let t = target.trim();
     let b = t.as_bytes();
-    let is_path = (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()) || t.starts_with("\\\\");
+    let is_path = (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()) || t.starts_with("\\\\")
+        // (Linux and macOS: every path from the root)
+        || (cfg!(not(windows)) && t.starts_with('/'));
     is_path.then(|| PathBuf::from(t))
 }
 
 /// The bar's bookmarks, read from the file once and kept here while the app runs.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bookmarks {
-    pub items: Vec<Bookmark>,
+    pub items: Arc<Vec<Bookmark>>,
     /// Set when `load` could not read an existing file (such as a lock or permission error)
     /// so a later `save` does not overwrite the user's bookmarks with an empty list.
-    #[serde(skip)]
     unreadable: bool,
 }
 
@@ -90,11 +104,15 @@ fn ensure_loaded(cx: &mut App) {
 
 /// Applies edits queued before the initial disk read finished and reports whether the result needs saving.
 fn apply_loaded(mut loaded: Bookmarks, pending: Vec<PendingEdit>) -> (Bookmarks, bool) {
-    let had_pending = !pending.is_empty();
-    for edit in pending {
-        edit(&mut loaded.items);
+    let before = Arc::clone(&loaded.items);
+    if !pending.is_empty() {
+        let items = Arc::make_mut(&mut loaded.items);
+        for edit in pending {
+            edit(items);
+        }
     }
-    (loaded, had_pending)
+    let changed = loaded.items != before;
+    (loaded, changed)
 }
 
 /// Installs the bookmarks read off the UI thread, replays any queued edits, and redraws open windows.
@@ -118,9 +136,9 @@ pub fn is_loading(cx: &App) -> bool {
 }
 
 /// The bar's bookmarks (starts an asynchronous read from the file the first time).
-pub fn items(cx: &mut App) -> Vec<Bookmark> {
+pub fn items(cx: &mut App) -> Arc<Vec<Bookmark>> {
     ensure_loaded(cx);
-    cx.global::<Bookmarks>().items.clone()
+    Arc::clone(&cx.global::<Bookmarks>().items)
 }
 
 /// Reads the bookmarks file. A damaged file is moved aside, the way the settings file is, so the
@@ -140,13 +158,13 @@ fn load(path: &Path) -> Bookmarks {
         Err(e) => {
             log::warn!("bookmarks: {e}");
             return Bookmarks {
-                items: Vec::new(),
+                items: Arc::new(Vec::new()),
                 unreadable: true,
             };
         }
     };
-    match serde_json::from_str::<Bookmarks>(text.trim_start_matches('\u{feff}')) {
-        Ok(store) => store,
+    match serde_json::from_str::<Vec<Bookmark>>(text.trim_start_matches('\u{feff}')) {
+        Ok(items) => Bookmarks { items: Arc::new(items), unreadable: false },
         Err(e) => {
             log::warn!("bookmarks: {e}");
             rf_core::backup_corrupt(path);
@@ -164,7 +182,7 @@ fn save(path: &Path, store: &Bookmarks) -> std::io::Result<()> {
             "bookmarks file could not be read; refusing to overwrite",
         ));
     }
-    let text = serde_json::to_string_pretty(store).map_err(|e| std::io::Error::other(e))?;
+    let text = serde_json::to_string_pretty(&*store.items).map_err(|e| std::io::Error::other(e))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -207,10 +225,76 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Vec<Bookmark>) + 'static) {
         return;
     }
     let mut store = cx.global::<Bookmarks>().clone();
-    f(&mut store.items);
+    f(Arc::make_mut(&mut store.items));
     cx.set_global(store.clone());
     spawn_save(store);
     cx.refresh_windows();
+}
+
+/// The bookmarks of folders and files follow a rename or a move made in rustyfiles, as the pins do (`places::pins_follow`): the
+/// (old, new) paths of one batch.
+pub fn follow(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
+    ensure_loaded(cx);
+    if is_loading(cx) || followed(&mut cx.global::<Bookmarks>().items.to_vec(), pairs) {
+        let pairs = pairs.to_vec();
+        update(cx, move |items| {
+            followed(items, &pairs);
+        });
+    }
+}
+
+/// [`follow`] on the list itself. Whether any did. Every target is looked up once, so two folders may take each other's names. A
+/// bookmark that has the name of its folder or file gets the new one; a name of the user's own stays.
+fn followed(items: &mut [Bookmark], pairs: &[(PathBuf, PathBuf)]) -> bool {
+    let mut changed = false;
+    for item in items {
+        match item {
+            Bookmark::Folder { children, .. } => changed |= followed(children, pairs),
+            Bookmark::Link { name, target } => {
+                let Some(old) = local_path(target) else { continue };
+                let goes = |(from, to): &(PathBuf, PathBuf)| crate::places::pins_after(std::slice::from_ref(&old), from, Some(to))?.pop();
+                // (the nearest one, when a folder and something in it were both renamed)
+                let nearest = pairs.iter().filter_map(|p| Some((p.0.as_os_str().len(), goes(p)?))).max_by_key(|(len, _)| *len);
+                let Some((_, new)) = nearest else { continue };
+                if *name == Bookmark::for_path(&old).name() {
+                    *name = Bookmark::for_path(&new).name().to_string();
+                }
+                *target = new.to_string_lossy().into_owned();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// The bookmarks of tag `id` follow it: renamed from `old` to `new`, or deleted (`None`), which takes them off the bar.
+pub fn follow_tag(cx: &mut App, id: u32, old: &str, new: Option<&str>) {
+    ensure_loaded(cx);
+    if is_loading(cx) || tag_followed(&mut cx.global::<Bookmarks>().items.to_vec(), id, old, new) {
+        let (old, new) = (old.to_string(), new.map(str::to_string));
+        update(cx, move |items| {
+            tag_followed(items, id, &old, new.as_deref());
+        });
+    }
+}
+
+/// [`follow_tag`] on the list itself. Whether any did. A name of the user's own stays, as in [`followed`].
+fn tag_followed(items: &mut Vec<Bookmark>, id: u32, old: &str, new: Option<&str>) -> bool {
+    let of_tag = |target: &str| tag_id(target) == Some(id);
+    let before = items.len();
+    items.retain(|b| new.is_some() || !matches!(b, Bookmark::Link { target, .. } if of_tag(target)));
+    let mut changed = items.len() != before;
+    for item in items {
+        match (item, new) {
+            (Bookmark::Folder { children, .. }, _) => changed |= tag_followed(children, id, old, new),
+            (Bookmark::Link { name, target }, Some(new)) if of_tag(target) && *name == old && old != new => {
+                *name = new.to_string();
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
 }
 
 // ---- The Netscape bookmark file ("bookmarks.html")
@@ -231,7 +315,7 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     Some(tag[at..end].to_string())
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -269,7 +353,11 @@ fn percent_encode_path(s: &str) -> String {
 fn target_of(href: &str) -> String {
     let h = href.trim();
     match h.strip_prefix("file:///").or_else(|| h.strip_prefix("FILE:///")) {
-        Some(rest) => percent_decode(rest).replace('/', "\\"),
+        Some(rest) => {
+            let path = percent_decode(rest);
+            // ("file:///home/me" on Linux has no drive after the third slash)
+            if cfg!(not(windows)) && path.as_bytes().get(1) != Some(&b':') { format!("/{path}") } else { path.replace('/', "\\") }
+        }
         None => match h.strip_prefix("file://") {
             // a share: file://server/share
             Some(rest) => format!("\\\\{}", percent_decode(rest).replace('/', "\\")),
@@ -281,7 +369,11 @@ fn target_of(href: &str) -> String {
 fn href_of(target: &str) -> String {
     match local_path(target) {
         Some(p) => {
-            let s = p.to_string_lossy().replace('\\', "/");
+            let s = p.to_string_lossy();
+            if s.starts_with('/') {
+                return format!("file://{}", percent_encode_path(&s));
+            }
+            let s = s.replace('\\', "/");
             match s.strip_prefix("//") {
                 Some(share) => format!("file://{}", percent_encode_path(share)),
                 None => format!("file:///{}", percent_encode_path(&s)),
@@ -390,6 +482,8 @@ pub fn to_html(items: &[Bookmark]) -> String {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: GPUI's own `test` attribute would come with it and stand for the standard one)
+    use std::sync::Arc;
+
     use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, load, parse_html, save, to_html};
 
     const SAMPLE: &str = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
@@ -460,9 +554,9 @@ mod tests {
 
         // saving after that writes a fresh file and leaves the kept copy alone
         let list = vec![Bookmark::Link { name: "Tools".into(), target: r"C:\Tools".into() }];
-        let store = Bookmarks { items: list.clone(), unreadable: false };
+        let store = Bookmarks { items: Arc::new(list.clone()), unreadable: false };
         save(&path, &store).unwrap();
-        assert_eq!(load(&path).items, list);
+        assert_eq!(*load(&path).items, list);
         assert!(kept[0].exists());
         // and no temporary file is left behind
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
@@ -478,6 +572,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn a_folder_of_linux_is_a_place_and_not_a_web_address() {
+        use super::{href_of, local_path, target_of};
+        let folder = Bookmark::for_path(std::path::Path::new("/home/me/My Work"));
+        let Bookmark::Link { target, .. } = &folder else { panic!() };
+        assert_eq!(local_path(target).as_deref(), Some(std::path::Path::new("/home/me/My Work")));
+        assert_eq!(local_path("https://example.com/a"), None);
+        // and it comes back from an exported file as it was
+        assert_eq!(href_of("/home/me/My Work"), "file:///home/me/My%20Work");
+        assert_eq!(target_of("file:///home/me/My%20Work"), "/home/me/My Work");
+        assert_eq!(parse_html(&to_html(std::slice::from_ref(&folder))), [folder]);
+    }
+
+    #[test]
     #[cfg(windows)]
     fn an_unreadable_bookmarks_file_is_not_overwritten_on_save() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -488,10 +596,10 @@ mod tests {
         let path = dir.join("bookmarks.json");
 
         let original = Bookmarks {
-            items: vec![Bookmark::Link {
+            items: Arc::new(vec![Bookmark::Link {
                 name: "Projects".into(),
                 target: r"D:\Projects".into(),
-            }],
+            }]),
             unreadable: false,
         };
         save(&path, &original).unwrap();
@@ -509,7 +617,7 @@ mod tests {
         assert!(path.exists());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
-        loaded.items.push(Bookmark::Link {
+        Arc::make_mut(&mut loaded.items).push(Bookmark::Link {
             name: "New".into(),
             target: r"C:\New".into(),
         });
@@ -524,9 +632,56 @@ mod tests {
     }
 
     #[test]
+    fn bookmarks_follow_a_rename_and_keep_a_name_of_the_users_own() {
+        let top = if cfg!(windows) { r"C:\top" } else { "/top" };
+        let at = |path: &str| path.split('/').fold(std::path::PathBuf::from(top), |dir, part| dir.join(part));
+        let link = |name: &str, target: std::path::PathBuf| Bookmark::Link { name: name.into(), target: target.to_string_lossy().into_owned() };
+        let web = Bookmark::Link { name: "a".into(), target: "https://example.com/a".into() };
+        let group = |children| Bookmark::Folder { name: "a".into(), children };
+        let mut items = vec![link("a", at("a")), link("Mine", at("b")), web.clone(), group(vec![link("in", at("a/in"))]), link("ab", at("ab"))];
+        assert!(!super::followed(&mut items, &[(at("x"), at("y"))]), "nothing of it is a bookmark");
+        assert!(super::followed(&mut items, &[(at("a"), at("b")), (at("b"), at("a"))]));
+        assert_eq!(items, [link("b", at("b")), link("Mine", at("a")), web, group(vec![link("in", at("b/in"))]), link("ab", at("ab"))]);
+    }
+
+    #[test]
+    fn the_bookmark_of_a_tag_follows_it_and_keeps_a_name_of_the_users_own() {
+        let tag = |name: &str, id| Bookmark::for_tag(&rf_core::tags::TagDef { id, name: name.into(), color: 0 });
+        let own = Bookmark::Link { name: "Mine".into(), target: "tag:3".into() };
+        let path = Bookmark::Link { name: "Work".into(), target: r"C:\Work".into() };
+        let group = |children| Bookmark::Folder { name: "Work".into(), children };
+        let mut items = vec![tag("Work", 3), own.clone(), path.clone(), tag("Work", 30), group(vec![tag("Work", 3)])];
+        assert!(!super::tag_followed(&mut items, 4, "Work", Some("Job")), "no bookmark of that tag");
+        assert!(super::tag_followed(&mut items, 3, "Work", Some("Job")));
+        assert_eq!(items, [tag("Job", 3), own, path.clone(), tag("Work", 30), group(vec![tag("Job", 3)])]);
+        // deleted: its bookmarks go, whatever they are called
+        assert!(super::tag_followed(&mut items, 3, "Job", None));
+        assert_eq!(items, [path, tag("Work", 30), group(vec![])]);
+    }
+
+    #[test]
+    fn the_bookmark_of_a_tag_is_a_link_that_older_versions_can_read() {
+        let tag = Bookmark::for_tag(&rf_core::tags::TagDef { id: 3, name: "R&D".into(), color: 0 });
+        assert_eq!(serde_json::to_string(&tag).unwrap(), r#"{"kind":"link","name":"R&D","target":"tag:3"}"#);
+        assert_eq!(super::tag_id("tag:3"), Some(3));
+        for other in ["tag:", "tag:red", "https://example.com/tag:3", r"C:\tag"] {
+            assert_eq!(super::tag_id(other), None, "{other}");
+        }
+        assert_eq!(super::local_path("tag:3"), None);
+        // and it comes back from an exported file as it was
+        assert_eq!(parse_html(&to_html(std::slice::from_ref(&tag))), [tag]);
+    }
+
+    #[test]
+    fn queued_edits_that_change_nothing_do_not_write_the_file() {
+        let (_, should_save) = apply_loaded(Bookmarks::default(), vec![Box::new(|_| {})]);
+        assert!(!should_save);
+    }
+
+    #[test]
     fn queued_edits_apply_to_loaded_bookmarks_in_order() {
         let loaded = Bookmarks {
-            items: vec![Bookmark::Link { name: "Docs".into(), target: r"C:\Docs".into() }],
+            items: Arc::new(vec![Bookmark::Link { name: "Docs".into(), target: r"C:\Docs".into() }]),
             unreadable: false,
         };
         let pending: Vec<PendingEdit> = vec![
@@ -540,7 +695,7 @@ mod tests {
         let (store, should_save) = apply_loaded(loaded, pending);
         assert!(should_save);
         assert_eq!(
-            store.items,
+            *store.items,
             vec![
                 Bookmark::Link { name: "Documents".into(), target: r"C:\Docs".into() },
                 Bookmark::Link { name: "Tools".into(), target: r"C:\Tools".into() },
@@ -551,17 +706,19 @@ mod tests {
     #[test]
     fn apply_loaded_without_pending_edits_does_not_request_save() {
         let loaded = Bookmarks {
-            items: vec![Bookmark::Link { name: "Docs".into(), target: r"C:\Docs".into() }],
+            items: Arc::new(vec![Bookmark::Link { name: "Docs".into(), target: r"C:\Docs".into() }]),
             unreadable: false,
         };
+        let ptr_before = Arc::clone(&loaded.items);
         let (store, should_save) = apply_loaded(loaded.clone(), Vec::new());
         assert!(!should_save);
         assert_eq!(store, loaded);
+        assert!(Arc::ptr_eq(&store.items, &ptr_before));
     }
 
     #[test]
     fn queued_edits_preserve_unreadable_flag_and_existing_bookmarks() {
-        let unreadable = Bookmarks { items: Vec::new(), unreadable: true };
+        let unreadable = Bookmarks { items: Arc::new(Vec::new()), unreadable: true };
         let pending: Vec<PendingEdit> = vec![Box::new(|b| {
             b.push(Bookmark::Link { name: "New".into(), target: r"C:\New".into() });
         })];
@@ -574,7 +731,7 @@ mod tests {
 
         // An import queued while disk bookmarks are still loading appends as a folder rather than replacing them.
         let disk = Bookmarks {
-            items: vec![Bookmark::Link { name: "Existing".into(), target: r"D:\Existing".into() }],
+            items: Arc::new(vec![Bookmark::Link { name: "Existing".into(), target: r"D:\Existing".into() }]),
             unreadable: false,
         };
         let imported = vec![Bookmark::Link { name: "Imported".into(), target: "https://example.com".into() }];
