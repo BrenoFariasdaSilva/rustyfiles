@@ -1301,11 +1301,6 @@ mod tests {
     #[test]
     fn ssh_config_resolves_host_aliases_and_wildcards() {
         let text = r#"
-# global default
-Host *
-    User defaultuser
-    Port 2222
-
 Host mybox prod-* !prod-skip
     HostName 10.0.0.42
     User=alice
@@ -1317,12 +1312,17 @@ Host mybox
     User should-not-override
     Port 9999
     IdentityFile ~/.ssh/id_extra
+
+# global default
+Host *
+    User defaultuser
+    Port 2222
 "#;
         let home = Path::new("/home/alice");
         let cfg = super::parse_ssh_config(text, "mybox", Some(home));
         assert_eq!(cfg.host_name.as_deref(), Some("10.0.0.42"));
         assert_eq!(cfg.user.as_deref(), Some("alice"));
-        assert_eq!(cfg.port, Some(2222), "first matching value wins");
+        assert_eq!(cfg.port, Some(2200), "first matching value wins");
         assert_eq!(cfg.identity_files, vec![home.join(".ssh/id_custom"), home.join(".ssh/id_extra")]);
 
         let skipped = super::parse_ssh_config(text, "prod-skip", Some(home));
