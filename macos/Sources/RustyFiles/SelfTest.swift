@@ -63,6 +63,16 @@ enum SelfTest {
         check(reversed?.review(Set(folders.indices), replace: false, preserve: false).folders == folders, "sort by path")
         let partial = PinSelection(old: old, source: source + [URL(string: "https://invalid.example")!], identify: identify)
         check(partial?.review(v.eligible, replace: true, preserve: true).enabled == false, "incomplete source blocks replace")
+        let full = (1..<PinSelection.limit).map { URL(fileURLWithPath: "/\($0)", isDirectory: true) }
+        let extra = [full[0], folders[3], folders[4]]
+        if let v = PinSelection(old: full, source: extra, identify: { url in
+            PinSelection.Identity(device: 1, inode: ino_t(url.lastPathComponent) ?? (url == folders[3] ? 3000 : 3001))
+        }) {
+            check(!v.review(v.eligible, replace: false, preserve: true).enabled, "append rejects 2,049 pins")
+            check(v.review(v.eligible, replace: true, preserve: true).enabled, "replace can shorten the list")
+            let exact = v.review([0, 1], replace: false, preserve: true)
+            check(exact.enabled && exact.folders.count == PinSelection.limit, "append allows 2,048 distinct pins")
+        } else { check(false, "preview near the pin limit") }
         check(PinSelection(old: [], source: Array(repeating: source[0], count: 2049), identify: identify) == nil, "oversized selection")
         check(PinSelection(old: [], source: Array(repeating: source[0], count: 2048), identify: identify)?.eligible == [0], "large repeated selection")
     }
