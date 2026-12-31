@@ -1758,6 +1758,8 @@ pub struct Settings {
     pub ctrl_9_last_tab: bool,
     /// Settings and the Recycle Bin open in a tab of their own instead of the tab in front, so its folder is not left (issue 386). Off.
     pub pages_in_new_tab: bool,
+    /// Which sections of Settings' own list stand open when Settings is opened (discussion 8375).
+    pub settings_sections: SettingsSections,
     /// The details shown when the pointer rests on an item (size, dates, a picture's size). Issue 264: some find them in the way.
     pub item_hover_details: bool,
     /// A folder opened from outside (Win+E, the desktop, another program) gets a window of its own instead of a tab in the newest
@@ -3074,6 +3076,18 @@ impl SameNameNumber {
     }
 }
 
+/// Settings -> Opening: the sections of Settings' own list each time Settings is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SettingsSections {
+    /// As they were left, until rustyfiles closes.
+    #[default]
+    Remember,
+    /// Only the section of the page shown.
+    Collapsed,
+    Expanded,
+}
+
 /// Settings -> General: closing the window's only tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -3334,6 +3348,7 @@ impl Default for Settings {
             ctrl_number_tabs: true,
             ctrl_9_last_tab: true,
             pages_in_new_tab: false,
+            settings_sections: SettingsSections::Remember,
             item_hover_details: true,
             launch_in_new_window: false,
             reuse_window_on_launch: false,
