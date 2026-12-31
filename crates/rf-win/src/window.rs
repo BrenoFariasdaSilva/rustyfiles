@@ -12,6 +12,8 @@ pub fn set_topmost(hwnd: isize, on: bool) -> windows::core::Result<()> {
     unsafe { SetWindowPos(HWND(hwnd as *mut _), Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }
 }
 
+pub fn set_title(hwnd: isize, title: &str) { use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW; let wide: Vec<u16> = title.encode_utf16().chain([0]).collect(); unsafe { let _ = SetWindowTextW(HWND(hwnd as *mut _), windows::core::PCWSTR(wide.as_ptr())); } }
+
 pub fn is_topmost(hwnd: isize) -> bool {
     let ex = unsafe { GetWindowLongPtrW(HWND(hwnd as *mut _), GWL_EXSTYLE) };
     ex as u32 & WS_EX_TOPMOST.0 != 0

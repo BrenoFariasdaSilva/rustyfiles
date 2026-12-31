@@ -7310,6 +7310,7 @@ pub mod window {
     pub fn set_app_id(_id: &str) {}
     pub fn set_rounded_no_border(_hwnd: isize) {}
     pub fn set_no_transitions(_hwnd: isize) {}
+    pub fn set_title(_hwnd: isize, _title: &str) {}
     pub fn set_border_color(_hwnd: isize, _colorref: u32) {}
     pub fn set_dark_mode(_hwnd: isize, _dark: bool) {}
     // Linux stub for the Windows-only no-activate click handling; there is no activation to suppress here.

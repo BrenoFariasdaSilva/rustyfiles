@@ -75,6 +75,9 @@ pub enum Item {
         checked: bool,
         run: Run,
         side: Option<Side>,
+        /// The row was a submenu's while the menu was open: the room of its arrow stays empty, so that the hint does not jump to the
+        /// row's end (issue 8518).
+        was_sub: bool,
     },
     Sub {
         /// Shown at the row's end, where an action shows its shortcut ("Shift" on "Show more options" in a short menu).
@@ -112,7 +115,7 @@ impl Half {
 
 impl Item {
     pub fn action(label: impl Into<SharedString>, icon: MenuIcon, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Item::Action { label: label.into(), icon, hint: None, mnemonic: None, enabled: true, checked: false, run: Rc::new(run), side: None }
+        Item::Action { label: label.into(), icon, hint: None, mnemonic: None, enabled: true, checked: false, run: Rc::new(run), side: None, was_sub: false }
     }
     /// The row gets a small button at its leading edge (see [`Side`]); the level makes room for it in every row.
     pub fn side(mut self, icon: L, tip: impl Into<SharedString>, magic: bool, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
@@ -698,7 +701,10 @@ fn rows_may_join(late_shell: bool, more_held: bool, in_submenu: bool) -> bool {
 /// The row of a submenu that stayed empty, as a row that does `run`: the same name, picture and place.
 fn opens_classic(row: &Item, run: Run) -> Item {
     let Item::Sub { hint, mnemonic, label, icon, .. } = row else { return row.clone() };
-    let item = Item::action(label.clone(), icon.clone(), move |w, cx| run(w, cx)).mnemonic(*mnemonic);
+    let mut item = Item::action(label.clone(), icon.clone(), move |w, cx| run(w, cx)).mnemonic(*mnemonic);
+    if let Item::Action { was_sub, .. } = &mut item {
+        *was_sub = true;
+    }
     match hint {
         Some(h) => item.hint(h.clone()),
         None => item,
@@ -1238,6 +1244,7 @@ fn open_level(
         ..Default::default()
     };
     let r = cx.open_window_sync(opts, move |w, cx| {
+        rf_win::window::set_title(crate::look::window::hwnd_of(w), &crate::t!("Menü"));
         if made_with(surface, background) != background {
             w.set_background_appearance(background);
         }
@@ -2090,8 +2097,9 @@ impl MenuView {
                 .items_center()
                 .child(div().h(px(1.)).flex_1().mx(px(m.sep_inset)).bg(p.divider))
                 .into_any_element(),
-            Item::Action { label, icon, hint, enabled, checked, side, .. } => {
+            Item::Action { label, icon, hint, enabled, checked, side, was_sub, .. } => {
                 let enabled = *enabled;
+                let end = if *was_sub { RowEnd::Room } else { RowEnd::Plain };
                 let side = side_col.then(|| side.as_ref().filter(|_| enabled).map(|s| side_button(level, ix, s, p, cx)));
                 let content = if self.surface.glass() {
                     // the tick is in the leading column and the icon keeps its place after it
@@ -2099,7 +2107,7 @@ impl MenuView {
                         label.clone(),
                         icon.clone(),
                         hint.clone(),
-                        false,
+                        end,
                         enabled,
                         liquid::tick_slot(column, *checked),
                         side,
@@ -2113,7 +2121,7 @@ impl MenuView {
                         label.clone(),
                         if *checked { MenuIcon::Lucide(L::Check) } else { icon.clone() },
                         hint.clone(),
-                        false,
+                        end,
                         enabled,
                         liquid::TickSlot::None,
                         side,
@@ -2133,7 +2141,7 @@ impl MenuView {
                             m.hover_row(level, ix, false, cx)
                         }
                     }))
-                    .when(enabled, |d| d.on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx))))
+                    .when(enabled, |d| d.on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx))).on_a11y_action(accesskit::Action::Click, { let e = cx.entity(); move |_, window, cx| e.update(cx, |m, cx| m.activate(level, ix, window, cx)) }))
                     .child(content)
                     .into_any_element()
             }
@@ -2194,11 +2202,14 @@ impl MenuView {
                     }
                 }))
                 .on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx)))
+                .on_a11y_action(accesskit::Action::Click, { let e = cx.entity(); move |_, window, cx| e.update(cx, |m, cx| m.activate(level, ix, window, cx)) })
+                // (Expand only opens the submenu: a click on "Compress" or "Extract" runs the command)
+                .on_a11y_action(accesskit::Action::Expand, { let e = cx.entity(); move |_, window, cx| e.update(cx, |m, cx| m.activate_as(level, ix, true, window, cx)) })
                 .child(row_content(
                     label.clone(),
                     icon.clone(),
                     hint.clone(),
-                    true,
+                    RowEnd::Arrow,
                     true,
                     liquid::tick_slot(column, false),
                     side_col.then_some(None),
@@ -2230,7 +2241,7 @@ fn explorer_icon_color(icon: L, dark: bool) -> Option<Hsla> {
 }
 
 fn placeholder(text: &str) -> Item {
-    Item::Action { label: text.to_string().into(), icon: MenuIcon::None, hint: None, mnemonic: None, enabled: false, checked: false, run: Rc::new(|_, _| {}), side: None }
+    Item::Action { label: text.to_string().into(), icon: MenuIcon::None, hint: None, mnemonic: None, enabled: false, checked: false, run: Rc::new(|_, _| {}), side: None, was_sub: false }
 }
 
 /// Every side button as a row of its own, right under its row (Settings › General › "Variants as buttons beside their command" off), in
@@ -2239,14 +2250,14 @@ fn expand_sides(items: Vec<Item>) -> Vec<Item> {
     let mut out = Vec::with_capacity(items.len() + 2);
     for item in items {
         match item {
-            Item::Action { label, icon, hint, mnemonic, enabled, checked, run, side: Some(s) } => {
-                out.push(Item::Action { label, icon, hint, mnemonic, enabled, checked, run, side: None });
-                out.push(Item::Action { label: s.tip, icon: MenuIcon::Lucide(s.icon), hint: s.keys, mnemonic: None, enabled, checked: false, run: s.run, side: None });
+            Item::Action { label, icon, hint, mnemonic, enabled, checked, run, side: Some(s), was_sub } => {
+                out.push(Item::Action { label, icon, hint, mnemonic, enabled, checked, run, side: None, was_sub });
+                out.push(Item::Action { label: s.tip, icon: MenuIcon::Lucide(s.icon), hint: s.keys, mnemonic: None, enabled, checked: false, run: s.run, side: None, was_sub: false });
             }
             // (a pair row's halves are rows of their own too: the right one first, as they stood before)
             Item::Pair { left, right } => {
-                out.push(Item::Action { label: right.label, icon: MenuIcon::Lucide(right.icon), hint: None, mnemonic: None, enabled: true, checked: false, run: right.run, side: None });
-                out.push(Item::Action { label: left.label, icon: MenuIcon::Lucide(left.icon), hint: None, mnemonic: None, enabled: true, checked: false, run: left.run, side: None });
+                out.push(Item::Action { label: right.label, icon: MenuIcon::Lucide(right.icon), hint: None, mnemonic: None, enabled: true, checked: false, run: right.run, side: None, was_sub: false });
+                out.push(Item::Action { label: left.label, icon: MenuIcon::Lucide(left.icon), hint: None, mnemonic: None, enabled: true, checked: false, run: left.run, side: None, was_sub: false });
             }
             Item::Sub { hint, mnemonic, label, icon, items: Sub::Items(inner), click } => {
                 out.push(Item::Sub { hint, mnemonic, label, icon, items: Sub::Items(Rc::new(expand_sides((*inner).clone()))), click })
@@ -2319,13 +2330,23 @@ fn side_button(level: usize, ix: usize, s: &Side, p: &Palette, cx: &mut Context<
         .into_any_element()
 }
 
+/// What stands at a row's end, after its hint.
+#[derive(Clone, Copy, PartialEq)]
+enum RowEnd {
+    Plain,
+    /// The arrow of a submenu.
+    Arrow,
+    /// The arrow's room, empty.
+    Room,
+}
+
 /// `side`: `None` when the level has no side column, `Some(None)` for a row of such a level without a button of its own.
 #[allow(clippy::too_many_arguments)]
 fn row_content(
     label: SharedString,
     icon: MenuIcon,
     hint: Option<SharedString>,
-    sub: bool,
+    end: RowEnd,
     enabled: bool,
     tick: liquid::TickSlot,
     side: Option<Option<AnyElement>>,
@@ -2375,7 +2396,8 @@ fn row_content(
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
         .children(end_side.map(|b| div().flex_shrink_0().flex().items_center().justify_center().child(b)))
         .children(hint.map(|h| div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(h)))
-        .when(sub, |d| d.child(Icon::new(L::ChevronRight).size(px(sized(12.))).text_color(p.text_secondary)))
+        .when(end == RowEnd::Arrow, |d| d.child(Icon::new(L::ChevronRight).size(px(sized(12.))).text_color(p.text_secondary)))
+        .when(end == RowEnd::Room, |d| d.child(div().w(px(sized(12.))).flex_shrink_0()))
         .into_any_element()
 }
 
@@ -2751,7 +2773,7 @@ mod tests {
         assert!(now.selectable());
         let m = liquid::metrics(false);
         assert_eq!(now.height(&m), row.height(&m), "the rows under it stay where they are");
-        assert!(matches!(now, Item::Action { label, hint: Some(hint), .. } if label == "Show more options" && hint == "Shift"));
+        assert!(matches!(now, Item::Action { label, hint: Some(hint), was_sub: true, .. } if label == "Show more options" && hint == "Shift"));
     }
 
     #[test]
