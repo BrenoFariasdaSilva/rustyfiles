@@ -265,8 +265,63 @@ fn is_drive_root(dir: &Path) -> bool {
     b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
+/// While it lives, this thread is shown Cloud Files placeholders as they are. Windows hides their reparse point and its tag from a
+/// program that does not ask, so a file of a connected OneDrive read as an ordinary one and the sync status column went away.
+/// Keep the mode scoped to inspecting pin metadata on this thread.
+///
+/// The call is asked for by name while the program runs and is not linked into it. It arrived with Windows 10 1709. A linked name
+/// that an older Windows does not have stops the whole program before it opens (issue 7089: Windows 10 LTSB 1607). Such a Windows
+/// has no Cloud Files placeholders either. There is nothing to expose there and the listing goes on as it is.
+pub(crate) struct SeePlaceholders(i8);
+
+type SetPlaceholderMode = unsafe extern "system" fn(i8) -> i8;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> Option<SetPlaceholderMode>;
+}
+
+/// The placeholder mode call of this Windows. Nothing on a Windows too old to have it. Asked once.
+fn set_placeholder_mode() -> Option<SetPlaceholderMode> {
+    static SET: std::sync::OnceLock<Option<SetPlaceholderMode>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let ntdll = crate::wide::wide("ntdll.dll");
+        // SAFETY: ntdll stands in every process and both names end with a NUL. The call found this way takes and returns a mode
+        // by value for the calling thread only.
+        unsafe {
+            let module = GetModuleHandleW(ntdll.as_ptr());
+            if module.is_null() {
+                None
+            } else {
+                GetProcAddress(module, c"RtlSetThreadPlaceholderCompatibilityMode".as_ptr().cast())
+            }
+        }
+    })
+}
+
+impl SeePlaceholders {
+    pub(crate) fn new() -> Self {
+        const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
+        // (nothing found means no earlier mode to go back to, as a negative answer from the call itself does)
+        Self(set_placeholder_mode().map_or(-1, |set| unsafe { set(PHCM_EXPOSE_PLACEHOLDERS) }))
+    }
+}
+
+impl Drop for SeePlaceholders {
+    fn drop(&mut self) {
+        // (a negative answer is an error: there is no earlier mode to go back to)
+        if self.0 >= 0 {
+            if let Some(set) = set_placeholder_mode() {
+                // SAFETY: as above
+                unsafe { set(self.0) };
+            }
+        }
+    }
+}
+
 /// A Cloud Files placeholder's reparse tag (IO_REPARSE_TAG_CLOUD and its sixteen provider subtypes `0x9000_X01A`).
-fn is_cloud_tag(tag: u32) -> bool {
+pub(crate) fn is_cloud_tag(tag: u32) -> bool {
     const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
     const SUBTYPE_BITS: u32 = 0x0000_F000;
     tag & !SUBTYPE_BITS == IO_REPARSE_TAG_CLOUD
