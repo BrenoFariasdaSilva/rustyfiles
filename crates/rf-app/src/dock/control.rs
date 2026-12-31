@@ -255,6 +255,8 @@ pub struct Keys {
     pub start_logo_round: bool,
     /// The clock without its date line: the island's width and the clock's lines follow it.
     pub clock_hide_date: bool,
+    /// Hide the notification bell on the Dock (issue 8332).
+    pub hide_bell: bool,
     /// The battery's percentage and colour: the right island is drawn again.
     pub battery_level: bool,
     pub battery_block: bool,
@@ -467,6 +469,7 @@ impl Keys {
             clock_seconds: s.dock_clock_seconds,
             start_logo_round: s.dock_start_logo_round,
             clock_hide_date: s.dock_clock_hide_date,
+            hide_bell: s.dock_hide_bell,
             battery_level: s.dock_battery_level,
             battery_block: s.dock_battery_block,
             network_speed: s.dock_network_speed,
@@ -969,6 +972,7 @@ mod tests {
             |s| s.dock_panel_radius = 0,
             |s| s.dock_search_radius = 4,
             |s| s.dock_clock_hide_date = true,
+            |s| s.dock_hide_bell = true,
             |s| s.dock_text_color = "#FFFFFF".into(),
             |s| s.dock_active_accent = true,
             |s| s.font = Some("Inter".into()),

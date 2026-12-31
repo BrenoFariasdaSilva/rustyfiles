@@ -4465,6 +4465,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Kısayol tuşu, kayıt klasörü ve hypersnip'in diğer ayarları kendi penceresindedir.", "The shortcut, the save folder and hypersnip's other settings are in its own window."),
     ("Saatin altında tarih", "Date under the clock"),
     ("Kapalıyken Dock'un saati tek satırdır; tarih, saatin üzerine gelince ve takvimde görünür.", "When off, the Dock's clock is one line. The date shows when you hover over the clock, and in the calendar."),
+    ("Bildirim zilini göster", "Show the notification bell"),
+    ("Kapalıyken zil simgesi Dock'ta gizlenir.", "When off, the bell icon is hidden from the Dock."),
     ("Dock'ta arama", "Search on the Dock"),
     ("rustyfiles masaüstü (duvar kâğıdı ve simgeler)", "rustyfiles desktop (wallpaper and icons)"),
     ("Dock çalışırken rustyfiles kendi masaüstünü çizer. Kapalıyken Windows'un masaüstü, simgeleri ve masaüstünü düzenleyen başka programlar olduğu gibi kalır ve bu sayfadaki diğer seçimler bir şey yapmaz.", "While the Dock runs, rustyfiles draws its own desktop. Off, Windows' desktop, its icons and other programs that arrange the desktop stay as they are, and the other choices on this page do nothing."),
