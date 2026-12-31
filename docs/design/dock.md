@@ -1534,6 +1534,9 @@ dock floats over Explorer's).
 * **Adalar arasındaki boşlukta Dock menüsü** / Dock menu in the gap between islands. Off by default (`dock_gap_menu`). On: a right
   click between two islands, or between the dock and the edge it stands at, opens the Dock's menu instead of the desktop's (see "A
   right click between the islands").
+* **Dock'un kendi menüsünde gösterilenler** / Shown in the Dock's own menu. One chip for each row, or group of rows, of the menu that a
+  right click on empty space on the Dock opens; everything is shown by default (`dock_menu_hidden`: `task_manager`, `show_desktop`,
+  `autohide`, `lock`, `labels`, `magnify`, `symbols`, `desktop_strip`, `tray`, `quit`). "Dock settings" always stays: it is the way back.
 * **Pencere büyütüldüğünde dock'u incelt** / Make the dock thin when a window is maximized. On by default (`dock_thin_when_maximized`).
   Off: the dock of before, and nothing of the feature runs. What it does: "The thin dock" above.
 * **Başlat'ta önerilenler** / Recommended in Start. On by default (`dock_start_recommended`). The Start panel's "Önerilenler" section
