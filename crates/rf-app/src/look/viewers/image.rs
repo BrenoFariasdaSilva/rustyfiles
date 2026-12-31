@@ -498,6 +498,12 @@ impl ImageView {
                     _ => {}
                 }
                 crate::look::trace::mark(if preview.is_some() { "raw embedded preview" } else { "tam resim" });
+                // The full picture keeps the framing set on the thumbnail (#8512).
+                if self.thumb.is_some() {
+                    if let (Some(zoom), Some((width, _))) = (self.zoom, self.dims) {
+                        self.zoom = Some(zoom::keep_shown_width(zoom, width, d.width as f32));
+                    }
+                }
                 self.dims = Some((d.width as f32, d.height as f32));
                 self.shown_turned = d.turned;
                 self.exif = d.exif;

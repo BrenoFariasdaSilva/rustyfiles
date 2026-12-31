@@ -1593,6 +1593,41 @@
         "https://raw.githubusercontent.com/Tcpzox/rustylens/v0.1.1/assets/screenshot-live-appearance.png",
         "https://raw.githubusercontent.com/Tcpzox/rustylens/v0.1.1/assets/screenshot-locked.png"
       ]
+    },
+    {
+      "id": "mouse-desktop",
+      "name": "Mouse Desktop",
+      "version": "0.2.0",
+      "license": "MIT",
+      "source": "https://github.com/sh3nw4ld/mouse-desktop",
+      "by": "community",
+      "author": "sh3nw4ld (fork of fpinero/mouse-desktop)",
+      "experimental": true,
+      "uninstall": "--uninstall",
+      "files": {
+        "x64": {
+          "url": "https://github.com/sh3nw4ld/mouse-desktop/releases/download/v0.2.0/mouse-desktop-0.2.0-x64.zip",
+          "sha256": "8823ec8228054b2965101aa2f6e5c50f7ba13d5e8ca89dc80535bdd7bcf65c53",
+          "size": 158928
+        },
+        "arm64": {
+          "url": "https://github.com/sh3nw4ld/mouse-desktop/releases/download/v0.2.0/mouse-desktop-0.2.0-arm64.zip",
+          "sha256": "593169c2cbd02eaebff71c41c787ca2d33c430ec1d72556ce351d989edc74047",
+          "size": 148301
+        }
+      },
+      "icon": "https://github.com/sh3nw4ld/mouse-desktop/releases/download/v0.2.0/mouse-desktop-256.png",
+      "summary": "Switch Windows virtual desktops with a mouse drag, without Administrator privileges.",
+      "description": "Hold the wheel button (or a configured right/side button) and drag horizontally to switch Windows virtual desktops via Ctrl+Win+Left/Right. Ordinary clicks are replayed intact. This is a fork of fpinero/mouse-desktop packaged for rustyfiles with --uninstall, RUSTYFILES_CONFIG_DIR support and update-safe autostart. It uses a WH_MOUSE_LL hook and SendInput locally, makes no network requests, and has no custom window to style with look.json. Enabling Start with Windows adds an HKCU Run entry pointing through rustyfiles' current junction; --uninstall stops any running copy and removes that entry while leaving config.toml intact.",
+      "usage": "Press Open to start Mouse Desktop in the notification area. Hold the wheel button and drag left or right to switch desktops. Right-click the tray icon to pause gestures, edit or reload config.toml, toggle Start with Windows, or exit. Settings are stored in %RUSTYFILES_CONFIG_DIR%\\mouse-desktop\\config.toml (or %APPDATA%\\mouse-desktop\\config.toml when started standalone) and remain after removal. Unknown launch arguments such as --theme and --lang are ignored.",
+      "locales": {
+        "ru-RU": {
+          "summary": "Переключайте виртуальные рабочие столы Windows жестом мыши без прав администратора.",
+          "description": "Зажмите кнопку колеса (или правую/боковую кнопку в настройках) и потяните курсор горизонтально, чтобы переключать виртуальные рабочие столы через Ctrl+Win+Left/Right. Обычные клики возвращаются без потерь. Это форк fpinero/mouse-desktop, упакованный для rustyfiles с поддержкой --uninstall, RUSTYFILES_CONFIG_DIR и устойчивого автозапуска. Утилита локально использует хук WH_MOUSE_LL и SendInput, не обращается к сети и не имеет собственного окна для стилизации через look.json. Включение автозапуска добавляет запись в HKCU Run через junction current; --uninstall останавливает запущенную копию и удаляет эту запись, сохраняя config.toml.",
+          "usage": "Нажмите «Открыть», чтобы запустить Mouse Desktop в области уведомлений. Зажмите кнопку колеса и потяните влево или вправо для переключения рабочих столов. Клик правой кнопкой по значку в трее позволяет отключить жесты, открыть или перезагрузить config.toml, включить автозапуск или выйти. Настройки хранятся в %RUSTYFILES_CONFIG_DIR%\\mouse-desktop\\config.toml (или %APPDATA%\\mouse-desktop\\config.toml при автономном запуске) и остаются после удаления. Дополнительные аргументы запуска вроде --theme и --lang игнорируются."
+        }
+      },
+      "screenshots": []
     }
   ]
 }

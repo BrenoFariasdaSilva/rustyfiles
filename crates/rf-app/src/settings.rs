@@ -1523,7 +1523,7 @@ fn sync_name_index(on: bool, excluded: &[String], let_in: &[String], hard_drives
     let clouds = clouds.to_vec();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(delay));
-        let _turn = TURN.lock();
+        let turn = TURN.lock();
         if NEWEST.load(Ordering::Relaxed) != mine {
             return;
         }
@@ -1540,7 +1540,7 @@ fn sync_name_index(on: bool, excluded: &[String], let_in: &[String], hard_drives
         };
         rf_win::indexer::forget_made_otherwise(&dir, &choices);
         // RUSTYFILES_INDEX_ROOTS="E:\;F:\" picks the roots (testing)
-        let roots = match std::env::var("RUSTYFILES_INDEX_ROOTS") {
+        let roots = || match std::env::var("RUSTYFILES_INDEX_ROOTS") {
             Ok(v) => v.split(';').filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect(),
             // the drives picked one by one (empty: the automatic set — every local fixed
             // NTFS/ReFS drive, plus hard drives per the setting; network drives only when
@@ -1551,8 +1551,55 @@ fn sync_name_index(on: bool, excluded: &[String], let_in: &[String], hard_drives
                 roots
             }
         };
-        rf_win::indexer::start(roots, dir);
+        // (before the drives are listed: one plugged in meanwhile is seen below)
+        let mut present = rf_win::drives::drive_mask();
+        rf_win::indexer::start(roots(), dir.clone());
+        drop(turn);
+        if !cfg!(windows) {
+            return;
+        }
+        // A drive plugged in later is indexed too: the roots were looked up only here, so an external disk that was away at the
+        // start stayed out of the index until the next start.
+        let mut waiting = 0u32;
+        while NEWEST.load(Ordering::Relaxed) == mine {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let now = rf_win::drives::drive_mask();
+            waiting = letters_waited_for(waiting, present, now);
+            present = now;
+            // (the letter comes before the disk can be read, and long before it when the disk is locked by BitLocker)
+            let ready: Vec<char> = rf_win::drives::letters_of_mask(waiting).into_iter().filter(|l| std::path::Path::new(&format!("{l}:\\")).exists()).collect();
+            if ready.is_empty() {
+                continue;
+            }
+            waiting &= !rf_win::drives::mask_of_letters(&ready.iter().map(char::to_string).collect::<Vec<_>>());
+            let _turn = TURN.lock();
+            if NEWEST.load(Ordering::Relaxed) == mine {
+                rf_win::indexer::drives_arrived(&ready, roots(), &dir);
+            }
+        }
     });
+}
+
+/// The drive letters still waited for, as a mask: those of `waiting` and those that came between two looks at the drives, without
+/// the ones that are gone again.
+fn letters_waited_for(waiting: u32, before: u32, now: u32) -> u32 {
+    (waiting | !before) & now
+}
+
+#[cfg(test)]
+mod index_drive_tests {
+    use super::letters_waited_for;
+
+    #[test]
+    fn a_drive_plugged_in_later_is_waited_for_until_it_is_read_or_gone() {
+        const C: u32 = 1 << 2;
+        const E: u32 = 1 << 4;
+        assert_eq!(letters_waited_for(0, C, C), 0, "nothing was plugged in");
+        assert_eq!(letters_waited_for(0, C, C | E), E, "E: was plugged in");
+        assert_eq!(letters_waited_for(E, C | E, C | E), E, "E: cannot be read yet");
+        assert_eq!(letters_waited_for(E, C | E, C), 0, "E: is gone again");
+        assert_eq!(letters_waited_for(0, C | E, C), 0, "a drive that leaves is not waited for");
+    }
 }
 
 #[cfg(test)]
