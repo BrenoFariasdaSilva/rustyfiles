@@ -71,7 +71,9 @@ impl Preview {
             plan.paths.clone_from(&self.current);
         }
         plan.paths.extend(incoming);
-        plan.enabled = (!replace || plan.failed == 0) && !plan.paths.is_empty() && plan.paths != self.current;
+        // Keep the saved list small enough to review again (#4287).
+        plan.enabled = plan.paths.len() <= rf_win::jumplists::quick_access::LIMIT
+            && (!replace || plan.failed == 0) && !plan.paths.is_empty() && plan.paths != self.current;
         plan
     }
 }
@@ -102,6 +104,20 @@ mod tests {
         assert_eq!(v.plan(true,true).paths, paths("B"));
         v.rows[0].selected = false;
         assert!(!v.plan(true,true).enabled);
+    }
+
+    #[test]
+    fn append_stops_at_the_limit_and_replace_still_works() {
+        let limit = rf_win::jumplists::quick_access::LIMIT;
+        let current = (0..limit - 1).map(|n| PathBuf::from(n.to_string())).collect();
+        let source = [0, limit, limit + 1].map(|n| PathBuf::from(n.to_string())).to_vec();
+        let mut v = Preview::inspect(current, source, |p| Some((1, p.to_str()?.parse().ok()?)));
+        assert!(!v.plan(false, true).enabled);
+        assert!(v.plan(true, true).enabled);
+        v.rows[2].selected = false;
+        let exact = v.plan(false, true);
+        assert!(exact.enabled);
+        assert_eq!(exact.paths.len(), limit);
     }
 
     #[test]

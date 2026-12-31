@@ -87,6 +87,9 @@ private struct PinReview: View {
                         Text(String(localized: "Append to existing pins")).tag(false)
                         Text(String(localized: "Replace existing pins")).tag(true)
                     }.pickerStyle(.radioGroup).disabled(working)
+                    if plan.folders.count > PinSelection.limit {
+                        Text(String(localized: "The list can hold up to 2,048 pins. Select fewer folders.")).foregroundStyle(.red)
+                    }
                     if replace {
                         Text(String(localized: "Remove \(count) shortcuts? Only Rusty Files shortcuts change. Folders and Finder Favorites stay intact."))
                             .foregroundStyle(.red).bold()
@@ -148,7 +151,7 @@ private struct PinReview: View {
             let previous = adding ? selection : nil
             let retained = checked
             let urls = (previous?.items.map(\.url) ?? []) + panel.urls
-            guard urls.count <= 2048, Pins.readable else {
+            guard urls.count <= PinSelection.limit, Pins.readable else {
                 error = String(localized: "Could not read the selection. Choose up to 2,048 folders and retry.")
                 return
             }
