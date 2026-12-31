@@ -59,12 +59,12 @@ pub(crate) enum Mode {
 }
 
 /// Pure: what mode HyperIsland should run in for these settings and shell mode.
-pub(crate) fn want_mode(dock_hyperisland: bool, desktop_only: bool, shell_mode: Option<rf_win::shellhost::ShellMode>) -> Mode {
+pub(crate) fn want_mode(dock_hyperisland: bool, shell_volume_indicator: bool, desktop_only: bool, shell_mode: Option<rf_win::shellhost::ShellMode>) -> Mode {
     if desktop_only {
         Mode::Off
     } else if dock_hyperisland {
         Mode::Full
-    } else if shell_mode == Some(rf_win::shellhost::ShellMode::Shell) {
+    } else if shell_volume_indicator && shell_mode == Some(rf_win::shellhost::ShellMode::Shell) {
         Mode::VolumeOnly
     } else {
         Mode::Off
@@ -104,7 +104,7 @@ fn hyper_mut(cx: &mut App) -> Option<&mut Hyper> {
 
 /// The settings were read (at the Dock's start, and whenever the file is read again): HyperIsland starts, switches mode or stops.
 pub(crate) fn on_settings(cx: &mut App) {
-    let want = cx.try_global::<crate::settings::Settings>().map_or(Mode::Off, |s| want_mode(s.dock_hyperisland, s.desktop_only, crate::shell::live::current()));
+    let want = cx.try_global::<crate::settings::Settings>().map_or(Mode::Off, |s| want_mode(s.dock_hyperisland, s.shell_volume_indicator, s.desktop_only, crate::shell::live::current()));
     sources::set_lock_keys(want == Mode::Full && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hyperisland_lock_keys));
     match (want, cx.try_global::<Hyper>().map(|h| h.mode)) {
         (Mode::Off, Some(_)) => stop(cx),
@@ -591,15 +591,19 @@ mod tests {
     }
 
     #[test]
-    fn volume_indicator_runs_in_shell_mode_even_when_hyperisland_is_off() {
+    fn volume_indicator_follows_its_setting_in_shell_mode() {
         use super::{Mode, want_mode};
         use rf_win::shellhost::ShellMode;
-        assert_eq!(want_mode(false, false, Some(ShellMode::Beside)), Mode::Off);
-        assert_eq!(want_mode(false, false, None), Mode::Off);
-        assert_eq!(want_mode(false, false, Some(ShellMode::Shell)), Mode::VolumeOnly);
-        assert_eq!(want_mode(true, false, Some(ShellMode::Beside)), Mode::Full);
-        assert_eq!(want_mode(true, false, Some(ShellMode::Shell)), Mode::Full);
-        assert_eq!(want_mode(true, true, Some(ShellMode::Shell)), Mode::Off);
-        assert_eq!(want_mode(false, true, Some(ShellMode::Shell)), Mode::Off);
+        assert_eq!(want_mode(false, false, false, Some(ShellMode::Beside)), Mode::Off);
+        assert_eq!(want_mode(false, false, false, None), Mode::Off);
+        assert_eq!(want_mode(false, false, false, Some(ShellMode::Shell)), Mode::Off);
+        assert_eq!(want_mode(false, true, false, Some(ShellMode::Beside)), Mode::Off);
+        assert_eq!(want_mode(false, true, false, None), Mode::Off);
+        assert_eq!(want_mode(false, true, false, Some(ShellMode::Shell)), Mode::VolumeOnly);
+        assert_eq!(want_mode(true, false, false, Some(ShellMode::Beside)), Mode::Full);
+        assert_eq!(want_mode(true, false, false, Some(ShellMode::Shell)), Mode::Full);
+        assert_eq!(want_mode(true, true, false, Some(ShellMode::Shell)), Mode::Full);
+        assert_eq!(want_mode(true, true, true, Some(ShellMode::Shell)), Mode::Off);
+        assert_eq!(want_mode(false, true, true, Some(ShellMode::Shell)), Mode::Off);
     }
 }
