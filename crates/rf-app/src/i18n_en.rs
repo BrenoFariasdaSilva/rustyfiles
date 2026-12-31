@@ -91,6 +91,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Klasörler okunuyor…", "Reading folders…"),
     ("Kapalıyken yeni klasörler tam yollarına göre sıralanır.", "When off, sort incoming folders by full path."),
     ("Kaynak sırasını koru", "Preserve source order"),
+    ("En fazla 2.048 klasör sabitlenebilir. Daha az klasör seçin.", "The list can hold up to 2,048 pins. Select fewer folders."),
     ("Hızlı erişim klasörlerini eklemeden önce gözden geçirin.", "Review Quick Access folders before adding them."),
     ("Şimdi içe aktar…", "Import now…"),
     ("Sabitlenen klasörleri içe aktar…", "Import pinned folders…"),

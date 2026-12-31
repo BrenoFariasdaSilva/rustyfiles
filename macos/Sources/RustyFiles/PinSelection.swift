@@ -3,6 +3,8 @@ import Foundation
 /// Finder's open panel gives us a selection, without membership or rank in
 /// Favorites. Keep its returned order separate from the user's sorting choice (discussion #2411).
 struct PinSelection: Equatable, Sendable {
+    static let limit = 2048
+
     struct Identity: Hashable, Sendable {
         let device: dev_t
         let inode: ino_t
@@ -51,7 +53,7 @@ struct PinSelection: Equatable, Sendable {
     }
 
     init?(old: [URL], source: [URL], identify: (URL) -> Identity? = local) {
-        guard old.count <= 2048, source.count <= 2048 else { return nil }
+        guard old.count <= Self.limit, source.count <= Self.limit else { return nil }
         let deadline = ContinuousClock.now + .seconds(10)
         var existing = [Identity: Int]()
         for (i, url) in old.enumerated() {
@@ -94,6 +96,6 @@ struct PinSelection: Equatable, Sendable {
         let folders = replace ? incoming : old + incoming
         return Result(folders: folders, removed: removed, added: added, failed: failed,
                       skipped: items.count - incoming.count - failed,
-                      enabled: (!replace || failed == 0) && !folders.isEmpty && folders != old)
+                      enabled: folders.count <= Self.limit && (!replace || failed == 0) && !folders.isEmpty && folders != old)
     }
 }

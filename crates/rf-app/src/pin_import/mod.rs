@@ -265,6 +265,7 @@ impl Render for Import {
                     .on_click(move |_,_,cx| settings::update(cx, |s| s.preserve_pin_order = !order)));
             }
         }
+        let over_limit = plan.paths.len() > quick_access::LIMIT;
         if !self.preview.rows.is_empty() && !self.busy {
             body = body.child(format!("{} {} · {} {} · {} {} · {} {} · {} {}", t!("Eklenen"), plan.added,
                 t!("Korunan"), plan.paths.len()-plan.added, t!("Kaldırılan"), plan.removed.len(),
@@ -282,6 +283,9 @@ impl Render for Import {
             footer = footer.child(div().id("cancel").track_focus(&cancel).role(Role::Button).px_4().py_2()
                 .cursor_pointer().bg(p.hover).child(if self.done { t!("Kapat") } else { t!("İptal") })
                 .on_click(|_,w,_| w.remove_window()));
+        }
+        if over_limit && !self.busy {
+            footer = footer.child(div().flex_1().text_color(p.danger).child(t!("En fazla 2.048 klasör sabitlenebilir. Daha az klasör seçin.")));
         }
         if !self.done && !self.busy && plan.enabled {
             let label = if self.confirming { t!("Sabitlenenleri değiştir") } else if self.replace { t!("Kaldırılacakları incele…") } else { t!("Klasörleri ekle") };
