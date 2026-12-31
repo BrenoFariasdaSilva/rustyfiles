@@ -780,11 +780,18 @@ fn set_created(p: &Path, made: std::time::SystemTime) -> std::io::Result<()> {
     f.set_times(std::fs::FileTimes::new().set_created(made))
 }
 
+/// Whether Windows refused to make an item for want of administrator rights. In the root of the system drive it says so with a code of
+/// its own for a file, "a required privilege is not held by the client" (1314), and that was shown as an error where Explorer asks
+/// for the rights (issue 8494).
+fn wants_rights(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(windows::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD.0 as i32)
+}
+
 /// `name`, `name (2)`, … (the caller passes the name in the UI language) — returns the created path.
 pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let p = unique_name(dir, name.trim_end_matches(['.', ' ']), "");
     match std::fs::create_dir(exact(&p)) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, true)?,
+        Err(e) if wants_rights(&e) => new_item_by_shell(&p, true)?,
         Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),
         r => r?,
     }
@@ -802,7 +809,7 @@ pub fn new_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
 
 fn make_file(dir: &Path, p: PathBuf) -> anyhow::Result<PathBuf> {
     match std::fs::OpenOptions::new().write(true).create_new(true).open(exact(&p)) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, false)?,
+        Err(e) if wants_rights(&e) => new_item_by_shell(&p, false)?,
         Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),
         r => drop(r?),
     }
@@ -1381,6 +1388,14 @@ pub(crate) mod probe {
 mod tests {
     use super::*;
     use windows_core::HRESULT;
+
+    /// Issue 8494: a new file in the root of the system drive.
+    #[test]
+    fn both_refusals_for_want_of_rights_ask_for_them() {
+        let e = std::io::Error::from_raw_os_error;
+        assert!(wants_rights(&e(5)) && wants_rights(&e(1314)));
+        assert!(!wants_rights(&e(80)) && !wants_rights(&e(112)), "a name that is taken and a full disk are not about rights");
+    }
 
     #[test]
     fn a_look_that_comes_true_late_is_waited_for_and_a_false_one_ends() {

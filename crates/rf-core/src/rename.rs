@@ -461,6 +461,7 @@ pub fn tidy_name(name: &str) -> String {
     let mut joined = false;
     for c in name.chars() {
         if c == ' ' && joined && out.ends_with(' ') {
+            joined = false;
             continue;
         }
         joined = matches!(c, ':' | '*' | '?' | '<' | '>') || (c as u32) < 0x20;
@@ -659,6 +660,8 @@ mod tests {
         use super::tidy_name;
         assert_eq!(tidy_name("Report: draft 2026?.txt"), "Report - draft 2026.txt");
         assert_eq!(tidy_name("Notes: Q4 \"final\""), "Notes - Q4 'final'");
+        assert_eq!(tidy_name("Notes:  Final.txt"), "Notes -  Final.txt");
+        assert_eq!(tidy_name("this *  that"), "this  that");
         assert_eq!(tidy_name("Episode 1: The Beginning"), "Episode 1 - The Beginning");
         assert_eq!(tidy_name("Episode 1 : The Beginning"), "Episode 1 - The Beginning", "no double spaces around the dash");
         assert_eq!(tidy_name("AC/DC 1\\2 | live"), "AC-DC 1-2 - live");

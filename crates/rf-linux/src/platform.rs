@@ -4681,7 +4681,26 @@ pub mod listing {
         }
     }
 
-    pub(crate) fn entry_from(name: &str, meta: &std::fs::Metadata, link: bool) -> Entry {
+    /// The name to show for `real_name`. A byte that is not text shows as `\u{FFFD}` and its code (`men\u{FFFD}FC.txt`): the list keeps
+    /// the selection by name, so two such files must not look the same, or a delete would take the wrong one.
+    fn shown_name(real_name: &std::ffi::OsStr) -> std::borrow::Cow<'_, str> {
+        use std::fmt::Write as _;
+        if let Some(text) = real_name.to_str() {
+            return text.into();
+        }
+        let mut shown = String::new();
+        for part in real_name.as_encoded_bytes().utf8_chunks() {
+            shown.push_str(part.valid());
+            for byte in part.invalid() {
+                let _ = write!(shown, "{}{byte:02X}", char::REPLACEMENT_CHARACTER);
+            }
+        }
+        shown.into()
+    }
+
+    pub(crate) fn entry_from(real_name: impl AsRef<std::ffi::OsStr>, meta: &std::fs::Metadata, link: bool) -> Entry {
+        let real_name = real_name.as_ref();
+        let name = shown_name(real_name);
         let is_dir = meta.is_dir();
         let kind = if is_dir { EntryKind::Dir } else { EntryKind::File };
         let to_ms = |t: std::io::Result<std::time::SystemTime>| -> i64 {
@@ -4694,7 +4713,7 @@ pub mod listing {
         if meta.permissions().readonly() { attrs |= rf_core::entry::attrs::READONLY; }
         if link { attrs |= rf_core::entry::attrs::REPARSE_POINT; }
         let mut e = Entry::new(
-            name,
+            &name,
             kind,
             if is_dir { 0 } else { meta.len() },
             to_ms(meta.modified()),
@@ -4702,6 +4721,12 @@ pub mod listing {
             attrs,
         );
         e.link = link;
+        // (the same metadata read as the size: issue 4512)
+        use std::os::unix::fs::PermissionsExt as _;
+        e.executable = meta.permissions().mode() & 0o111 != 0;
+        if matches!(name, std::borrow::Cow::Owned(_)) {
+            e.real_name = Some(real_name.to_os_string().into());
+        }
         e
     }
 
@@ -4734,7 +4759,7 @@ pub mod listing {
                 return Err(ListError::Cancelled);
             }
             let Ok(de) = item else { continue };
-            let name = de.file_name().to_string_lossy().into_owned();
+            let name = de.file_name();
             let link = de.file_type().map_or(false, |ft| ft.is_symlink());
             // On Unix `DirEntry::metadata()` calls `lstat` and never follows symlinks, so a symlink to a folder
             // had `is_dir() == false` and opened via `xdg-open` instead of navigating inside rustyfiles. Follow
@@ -4753,6 +4778,11 @@ pub mod listing {
     }
 
     pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
+        // The watcher tells names as text. One that was not text does not say which file it is: the folder is listed again instead,
+        // or a file that changed would leave the list.
+        if name.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(ListError::InvalidName);
+        }
         let path = dir.join(name);
         let link = std::fs::symlink_metadata(&path).map_or(false, |m| m.file_type().is_symlink());
         match std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path)) {
@@ -4760,6 +4790,32 @@ pub mod listing {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(map_err(e)),
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn files_whose_names_are_not_text_are_found_again() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = std::env::temp_dir().join(format!("rf-listing-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [&b"caf\xe9.txt"[..], b"caf\xe8.txt", "café.txt".as_bytes()] {
+            std::fs::write(dir.join(std::ffi::OsStr::from_bytes(name)), name).unwrap();
+        }
+        let mut entries = Vec::new();
+        list_dir(&dir, 100, &|| false, &mut |b| entries.extend(b)).unwrap();
+        let mut names: Vec<&str> = entries.iter().map(|e| &*e.name).collect();
+        names.sort();
+        assert_eq!(names, ["café.txt", "caf\u{FFFD}E8.txt", "caf\u{FFFD}E9.txt"], "two files never have the same name in the list");
+        for e in &entries {
+            let path = e.path_in(&dir);
+            assert_eq!(std::fs::read(&path).unwrap(), path.file_name().unwrap().as_bytes(), "{path:?}");
+            assert_eq!(e.real_name.is_some(), &*e.name != "café.txt");
+            assert_eq!(&*e.ext, "txt");
+        }
+        assert!(stat_entry(&dir, "caf\u{FFFD}.txt").is_err(), "the folder is listed again");
+        assert!(stat_entry(&dir, "café.txt").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(test)]
@@ -7262,6 +7318,7 @@ pub mod window {
     pub fn set_small_corners(_hwnd: isize) {}
     pub fn set_round_corners(_hwnd: isize) {}
     pub fn set_owner(_hwnd: isize, _owner: isize) {}
+    pub fn show_without_cloaked_owner(_hwnd: isize) -> bool { false }
     pub fn raise_above_owner(_hwnd: isize) {}
     pub fn owner_chain_topmost(_hwnd: isize) -> bool { false }
     pub fn enable(_hwnd: isize) {}

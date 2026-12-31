@@ -186,8 +186,34 @@ pub fn set_power_mode(mode: PowerMode) -> bool {
     let code = unsafe { write(&mut overlay) };
     if code != 0 {
         log::warn!("power mode: Windows did not take {mode:?} ({code})");
+        return false;
     }
-    code == 0
+    if mode != PowerMode::Balanced && !stayed(&active_plan(), power_mode()) {
+        // WHY (issue 8027): a plan with no modes (Ultimate Performance) takes the call and works as before. The mode stayed
+        // stored over it, which reads as "no mode to show": the button left the panel for good, restarts included.
+        let mut none = GUID::zeroed();
+        let code = unsafe { write(&mut none) };
+        log::warn!("power mode: the active plan has no power modes; {mode:?} was taken back ({code})");
+        return false;
+    }
+    true
+}
+
+const BALANCED_PLAN: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+
+/// Whether a mode just asked for stands: always on the Balanced plan (where the modes belong), elsewhere only when there is
+/// still a mode to read afterwards. Pure.
+fn stayed(plan: &str, after: Option<PowerMode>) -> bool {
+    plan.eq_ignore_ascii_case(BALANCED_PLAN) || after.is_some()
+}
+
+/// The active power plan's id as Windows keeps it; empty when it cannot be read.
+fn active_plan() -> String {
+    windows_registry::LOCAL_MACHINE
+        .open(r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes")
+        .ok()
+        .and_then(|k| k.get_string("ActivePowerScheme").ok())
+        .unwrap_or_default()
 }
 
 // ------------------------------------------------------------------ Night light, Do not disturb, Airplane mode (read-only)
@@ -302,6 +328,14 @@ pub fn subscribe(callback: impl Fn(&SystemToggles) + Send + Sync + 'static) -> S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_mode_a_plan_cannot_hold_is_not_taken_as_set() {
+        let ultimate = "0e3dc9bb-8e5b-4ebb-941e-a708c6165f28";
+        assert!(!super::stayed(ultimate, None));
+        assert!(super::stayed(ultimate, Some(super::PowerMode::Performance)), "a maker's plan that has modes");
+        assert!(super::stayed("381B4222-F694-41F0-9685-FF5BB260DF2E", None));
+    }
+
     use super::*;
 
     #[test]

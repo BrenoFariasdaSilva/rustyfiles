@@ -74,6 +74,22 @@ pub(super) struct Band {
     pub moved: bool,
 }
 
+impl Band {
+    /// Moves the box's end to `pt`. Returns `false` when it is already on that canvas point, so repeated mouse messages at the same
+    /// pixel skip selection work and a desktop redraw (issue 4488).
+    pub(super) fn move_to(&mut self, pt: (i32, i32)) -> bool {
+        if self.cur == pt {
+            return false;
+        }
+        self.cur = pt;
+        let r = rect_of(self.start, self.cur);
+        if r.width() >= 3 || r.height() >= 3 {
+            self.moved = true;
+        }
+        true
+    }
+}
+
 /// The rubber band after the button comes up: the rectangle it had, fading out instead of vanishing at once. The look follows
 /// KDE Plasma's desktop FolderView rubber band (behaviour only, no KDE code): Kirigami corner radius, the highlight colour as
 /// the border, that colour at 0.3 alpha as the fill, and an opacity fade over Kirigami's short duration with a cubic bezier
@@ -196,7 +212,10 @@ pub(super) struct Renaming {
 }
 
 struct WallImage {
-    image: Arc<RenderImage>,
+    /// `None` when the background is only a colour: drawn with `bg(rgb_of(...))`, no bitmap made or uploaded (issue 4488).
+    image: Option<Arc<RenderImage>>,
+    /// The colour of that background. Kept here so that a new wallpaper shows at once with its label shadows, not its colour first.
+    background: Rgb,
     size: Size,
     shadows: Option<PictureShadows>,
 }
@@ -301,6 +320,8 @@ pub struct Hosted {
     pub note: Option<String>,
     pub wallpaper: Option<Wallpaper>,
     pub virtual_names: Vec<(VirtualKind, String)>,
+    /// Shared thumbnail/icon cache across all cover monitors so each extra monitor does not spawn its own `ThumbPool`.
+    pub images: Entity<crate::image_cache::ImageCache>,
 }
 
 pub struct DesktopView {
@@ -433,8 +454,8 @@ impl DesktopView {
     }
 
     /// What both kinds of view start with: the picture cache, the link to the Status Center, and the channel the worker threads report on.
-    fn start(cx: &mut Context<Self>) -> (Entity<ImageCache>, mpsc::UnboundedSender<Msg>) {
-        let images = cx.new(ImageCache::new_foreground);
+    fn start(shared_images: Option<Entity<ImageCache>>, cx: &mut Context<Self>) -> (Entity<ImageCache>, mpsc::UnboundedSender<Msg>) {
+        let images = shared_images.unwrap_or_else(|| cx.new(ImageCache::new_foreground));
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         // the file operations the desktop starts report to the Status Center, whose button and flyout belong to main windows: this
         // view shows the running one and the failures in its own strip
@@ -454,7 +475,7 @@ impl DesktopView {
     }
 
     pub fn new(args: PreviewArgs, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (images, tx) = Self::start(cx);
+        let (images, tx) = Self::start(None, cx);
 
         // everything that can block (listing the folders, asking the shell where the Desktop is, reading the wallpaper, asking for the
         // localised names) happens on this thread; the shell's own questions go through `sta::call`
@@ -492,7 +513,7 @@ impl DesktopView {
     /// The view of one monitor's desktop in cover mode. Nothing is loaded here: the host read the folders, the layout file and the
     /// wallpaper once for all the monitors and hands them over; `window` is told by [`DesktopView::set_window`] once it exists.
     pub fn hosted(h: Hosted, cx: &mut Context<Self>) -> Self {
-        let (images, tx) = Self::start(cx);
+        let (images, tx) = Self::start(Some(h.images), cx);
         let mut v = Self::blank(images, tx, h.store, h.peers.clone(), Some(0), "wallcache", cx);
         v.load_note = h.note;
         v.backend = Some(h.backend);
@@ -692,7 +713,7 @@ impl DesktopView {
     pub fn monitors_changed(&mut self, infos: Vec<rf_win::desktop::monitors::MonitorInfo>, key: &str, cx: &mut Context<Self>) {
         let Some(b) = self.backend.clone() else { return };
         let Some(canvas) = infos.iter().position(|m| m.device_key == key) else { return };
-        let next = b.with_monitors(infos, canvas);
+        let next = b.with_monitors(infos, canvas, &self.store.get());
         let old_spec = b.specs.get(b.canvas);
         let new_spec = next.specs.get(next.canvas);
         let own_geometry_changed = match (old_spec, new_spec) {
@@ -979,8 +1000,10 @@ impl DesktopView {
         }
         self.wall_asked = None;
         self.wall_gen = self.wall_gen.wrapping_add(1);
-        if let Some(old) = self.wall.take() {
-            cx.defer(move |cx| cx.drop_image(old.image, None));
+        if let Some(old) = self.wall.take()
+            && let Some(image) = old.image
+        {
+            cx.defer(move |cx| cx.drop_image(image, None));
         }
     }
 
@@ -1038,13 +1061,19 @@ impl DesktopView {
                     if primary
                         && rendered.note.is_none()
                         && rf_win::shellhost::mode::detect() == rf_win::shellhost::ShellMode::Shell
-                        && let Some(rgb) = rf_win::desktop_colour::average(&rendered.bitmap.data)
+                        && let Some(rgb) = rendered
+                            .bitmap
+                            .as_deref()
+                            .map_or(Some((rendered.background.0, rendered.background.1, rendered.background.2)), |b| rf_win::desktop_colour::average(&b.data))
                         && let Some(dir) = crate::settings::app_dir()
                         && rf_win::desktop_colour::keep(&dir, rgb)
                     {
                         log::info!("desktop: the bare desktop's colour is the wallpaper's now ({})", rf_win::desktop_colour::format(rgb));
                     }
-                    let shadows = shadow.then(|| PictureShadows::new(LightGrid::new(&rendered.bitmap), areas));
+                    let shadows = shadow.then(|| {
+                        let grid = rendered.bitmap.as_deref().map_or_else(|| LightGrid::solid(rendered.background), LightGrid::new);
+                        PictureShadows::new(grid, areas)
+                    });
                     (rendered, shadows)
                 })
                 .await;
@@ -1055,12 +1084,11 @@ impl DesktopView {
                         // (a warning: a reporter's log keeps warnings only, and this line is the whole answer to "my desktop is black")
                         log::warn!("desktop wallpaper: {note}");
                     }
-                    if let Some(image) = to_render_image(&rendered.bitmap)
-                        && let Some(old) = v.wall.replace(WallImage { image, size: want, shadows })
-                    {
+                    let image = rendered.bitmap.as_deref().and_then(to_render_image);
+                    if let Some(old) = v.wall.replace(WallImage { image, background: rendered.background, size: want, shadows }) {
                         // the GPU atlas keeps an uploaded image until it is told to let go; the pieces of the old picture go with it
                         let pieces: Vec<_> = v.halos.extract_if(|k, _| k.place.is_some()).filter_map(|(_, h)| h.image).collect();
-                        cx.defer(move |cx| pieces.into_iter().chain([old.image]).for_each(|i| cx.drop_image(i, None)));
+                        cx.defer(move |cx| pieces.into_iter().chain(old.image).for_each(|i| cx.drop_image(i, None)));
                     }
                 } else if v.wall_asked.is_some()
                     && (v.wall_asked.is_some_and(|a| a != want && v.wall.as_ref().is_none_or(|w| w.size != a)) || v.wall_gen != gen_now)
@@ -1523,12 +1551,13 @@ impl DesktopView {
             (None, None, Some(l)) => (l.clone(), p.text_secondary),
             _ => return None,
         };
-        let (w, h) = self.map.shown_size();
+        let (w, _) = self.map.shown_size();
+        let work = self.backend.as_ref().and_then(|b| b.specs.get(b.canvas)).map(|s| s.work);
         Some(
             div()
                 .absolute()
                 .left(px(0.))
-                .top(px(h - 96.0))
+                .top(px(self.map.note_top(work)))
                 .w(px(w))
                 .flex()
                 .justify_center()
@@ -1603,7 +1632,7 @@ impl Render for DesktopView {
             cx.on_blur(&self.focus, window, |_, _, cx| cx.notify()).detach();
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
-                    this.cancel_pointer(cx);
+                    this.on_window_deactivated(window, cx);
                 }
                 cx.notify();
             })
@@ -1661,12 +1690,12 @@ impl Render for DesktopView {
         };
 
         // the wallpaper, or the background colour until it is there (omitted while live wallpaper apps draw behind the transparent cover)
-        let bg = self.wall_src.as_ref().map_or(Rgb(32, 32, 32), |w| w.background);
+        let bg = self.wall.as_ref().map(|w| w.background).or(self.wall_src.as_ref().map(|w| w.background)).unwrap_or(Rgb(32, 32, 32));
         // Rounded corners, when the setting asks for them, with black behind them: all four, also where two monitors meet (the
         // user's choice). The radius is in logical px, so it looks the same on every monitor's scale. The bottom pixel row is not
         // this window's (`cover::geometry`); the black under the bottom corners there is `rf_win::desktop::cornerpatch`.
-        let wallpaper: Option<AnyElement> = (!live_wallpaper).then(|| match &self.wall {
-            Some(w) => img(w.image.clone()).absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).object_fit(ObjectFit::Fill).rounded(px(radius)).into_any_element(),
+        let wallpaper: Option<AnyElement> = (!live_wallpaper).then(|| match self.wall.as_ref().and_then(|w| w.image.as_ref()) {
+            Some(image) => img(image.clone()).absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).object_fit(ObjectFit::Fill).rounded(px(radius)).into_any_element(),
             None => div().absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).bg(rgb_of(bg)).rounded(px(radius)).into_any_element(),
         });
         // the season's falling snow, over the wallpaper and under the icons; the time is the view's own clock, so the
@@ -1926,8 +1955,35 @@ mod label_tests {
 
 #[cfg(test)]
 mod landing_tests {
-    use super::{BAND_FADE_MS, Landing, SNOW_FRAME, band_fade_left, band_radius, landing_progress, snow_next};
+    use super::{BAND_FADE_MS, Band, Landing, SNOW_FRAME, band_fade_left, band_radius, landing_progress, snow_next};
+    use std::collections::BTreeSet;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn moving_the_selection_box_to_the_same_canvas_point_does_nothing() {
+        let mut band = Band {
+            start: (10, 20),
+            cur: (10, 20),
+            base: BTreeSet::new(),
+            additive: false,
+            can_toggle_desktop: true,
+            moved: false,
+        };
+        assert!(!band.move_to((10, 20)), "the start point again needs no work");
+        assert!(!band.moved, "a move to the same point does not start a drag");
+
+        assert!(band.move_to((11, 20)), "a new point updates the box");
+        assert_eq!(band.cur, (11, 20));
+        assert!(!band.moved, "a 2 px box is not yet a drag");
+        assert!(!band.move_to((11, 20)), "repeating the current point needs no work");
+
+        assert!(band.move_to((12, 20)), "reaching 3 px marks the box as moved");
+        assert!(band.moved, "a 3 px box counts as a drag");
+        assert!(!band.move_to((12, 20)), "repeating the point after moving still does nothing");
+
+        assert!(band.move_to((10, 20)), "returning to the start still updates the box");
+        assert!(band.moved, "returning to the start keeps moved true so it is not a click");
+    }
 
     #[test]
     fn the_snow_keeps_its_pace_and_rests_after_a_slow_picture() {

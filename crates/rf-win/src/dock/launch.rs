@@ -435,9 +435,10 @@ pub fn activate(hwnd: isize) {
         Way::AltTab => unsafe { windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(restore_h, true) },
         Way::Front => crate::window::bring_to_front(focus_target(h).0 as isize),
     }
-    if taken {
-        see_it_on_top(hwnd);
-    }
+    // Not only after a restore: a full-screen game that is always on top while it has the keyboard gives that up a moment after losing
+    // it, and Windows then puts it above every ordinary window, the one just brought forward included. The app picked in the Dock
+    // stayed behind the game until the second click.
+    see_it_on_top(hwnd);
 }
 
 /// What [`see_it_on_top`] does at one of its looks. Pure.
@@ -458,8 +459,8 @@ fn lift(has_keyboard: bool, covered: bool, look: usize) -> Lift {
     }
 }
 
-/// Looks twice, a moment after a restore, whether the window that got the keyboard also came above the others, and lifts it when it did
-/// not. Issue 3446: some programs (Tauri windows) were left under the window that had been in front, with the raise that goes with the
+/// Looks twice, a moment after a window was brought forward, whether the window that got the keyboard also came above the others, and
+/// lifts it when it did not. Issue 3446: some programs (Tauri windows) were left under the window that had been in front, with the raise that goes with the
 /// foreground call already done; the same program run as administrator, whose restore goes the Alt+Tab way ([`way`]), always came up.
 pub(crate) fn see_it_on_top(hwnd: isize) {
     const LOOKS_MS: [u64; 2] = [80, 250];
@@ -473,7 +474,7 @@ pub(crate) fn see_it_on_top(hwnd: isize) {
             if what == Lift::Leave {
                 continue;
             }
-            log::warn!("dock: a restored window ({}) has the keyboard but stands under another ({}): {what:?}", class_of(h), over.map(class_of).unwrap_or_default());
+            log::warn!("dock: a window brought forward ({}) has the keyboard but stands under another ({}): {what:?}", class_of(h), over.map(class_of).unwrap_or_default());
             unsafe {
                 match what {
                     Lift::Raise => {
@@ -485,7 +486,7 @@ pub(crate) fn see_it_on_top(hwnd: isize) {
         }
     };
     if let Err(e) = std::thread::Builder::new().name("dock-restored-on-top".into()).spawn(look) {
-        log::debug!("dock: cannot look after the restored window: {e}");
+        log::debug!("dock: cannot look after the window brought forward: {e}");
     }
 }
 
@@ -586,8 +587,13 @@ pub fn minimize(hwnd: isize) {
         }
         return;
     }
-    unsafe {
-        let _ = ShowWindowAsync(h, SW_MINIMIZE);
+    // A window of a program that runs as administrator refuses this from us (error 5) and stayed in front without a word (issue 8507).
+    // The command its own title bar button sends is the second way.
+    if !unsafe { ShowWindowAsync(h, SW_MINIMIZE).as_bool() } {
+        let refused = windows::core::Error::from_thread();
+        if let Err(e) = unsafe { PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)) } {
+            log::warn!("dock: a window cannot be minimized: {refused}; as a command: {e}");
+        }
     }
 }
 

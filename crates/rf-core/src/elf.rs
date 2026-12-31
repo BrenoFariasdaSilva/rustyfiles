@@ -45,19 +45,39 @@ pub fn is_elf(path: &Path) -> bool {
     std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut m)).is_ok() && m == *b"\x7fELF"
 }
 
-/// Up to this much of the file is read (headers and the dynamic section are near the start).
+/// Up to this much of the file is read first (the headers are near the start).
 const MAX_READ: u64 = 16 << 20;
+/// Up to this much of the dynamic section or the string table is read when it lies further on.
+const MAX_PART: u64 = 1 << 20;
 
 pub fn info(path: &Path) -> Option<ElfInfo> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.seek(SeekFrom::End(0)).ok()?;
     f.seek(SeekFrom::Start(0)).ok()?;
     let mut b = Vec::new();
-    f.take(len.min(MAX_READ)).read_to_end(&mut b).ok()?;
-    parse(&b)
+    (&mut f).take(len.min(MAX_READ)).read_to_end(&mut b).ok()?;
+    // a bigger program keeps its dynamic section after its code, past the part read above, and a Go
+    // program its string table too: they are read where they are, so that the libraries it needs
+    // are still listed
+    let mut parts: Vec<(u64, Vec<u8>)> = Vec::new();
+    loop {
+        let (info, beyond) = parse_parts(&b, &parts)?;
+        let Some((off, size)) = beyond.filter(|_| parts.len() < 2) else { return Some(info) };
+        let mut d = Vec::new();
+        if f.seek(SeekFrom::Start(off)).is_err() || (&mut f).take(size.min(MAX_PART)).read_to_end(&mut d).is_err() {
+            return Some(info);
+        }
+        parts.push((off, d));
+    }
 }
 
 pub fn parse(b: &[u8]) -> Option<ElfInfo> {
+    parse_parts(b, &[]).map(|(i, _)| i)
+}
+
+/// `b` is the start of the file and `parts` other parts of it, each with its offset. Also answers
+/// which part of the file is still missing: the dynamic section, then its string table.
+fn parse_parts(b: &[u8], parts: &[(u64, Vec<u8>)]) -> Option<(ElfInfo, Option<(u64, u64)>)> {
     if b.get(..4)? != b"\x7fELF" {
         return None;
     }
@@ -71,16 +91,22 @@ pub fn parse(b: &[u8]) -> Option<ElfInfo> {
         2 => false,
         _ => return None,
     };
+    // the bytes from offset `o` on, in the part that holds it
+    let from = |o: usize| -> Option<&[u8]> {
+        let part = parts.iter().find_map(|(at, p)| p.get(o.checked_sub(usize::try_from(*at).ok()?)?..).filter(|p| !p.is_empty()));
+        part.or_else(|| b.get(o..))
+    };
+    let get = |o: usize, n: usize| from(o)?.get(..n);
     let u16_at = |o: usize| -> Option<u64> {
-        let s: [u8; 2] = b.get(o..o + 2)?.try_into().ok()?;
+        let s: [u8; 2] = get(o, 2)?.try_into().ok()?;
         Some(if le { u16::from_le_bytes(s) } else { u16::from_be_bytes(s) } as u64)
     };
     let u32_at = |o: usize| -> Option<u64> {
-        let s: [u8; 4] = b.get(o..o + 4)?.try_into().ok()?;
+        let s: [u8; 4] = get(o, 4)?.try_into().ok()?;
         Some(if le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) } as u64)
     };
     let u64_at = |o: usize| -> Option<u64> {
-        let s: [u8; 8] = b.get(o..o + 8)?.try_into().ok()?;
+        let s: [u8; 8] = get(o, 8)?.try_into().ok()?;
         Some(if le { u64::from_le_bytes(s) } else { u64::from_be_bytes(s) })
     };
     let word = |o: usize| if bits == 64 { u64_at(o) } else { u32_at(o) };
@@ -129,11 +155,12 @@ pub fn parse(b: &[u8]) -> Option<ElfInfo> {
         4 => Kind::Core,
         _ => Kind::Unknown,
     };
+    let mut beyond = None;
     if let Some((off, size)) = dynamic {
         const FLAGS_1: u64 = 0x6fff_fffb;
         const PIE: u64 = 0x0800_0000;
         let ent = if bits == 64 { 16 } else { 8 };
-        let (mut strtab, mut needed, mut soname) = (None, Vec::new(), None);
+        let (mut strtab, mut strsz, mut needed, mut soname) = (None, None, Vec::new(), None);
         for k in 0..(size / ent).min(4096) {
             let e = (off + k * ent) as usize;
             let (Some(tag), Some(val)) = (word(e), word(e + ent as usize / 2)) else { break };
@@ -141,6 +168,7 @@ pub fn parse(b: &[u8]) -> Option<ElfInfo> {
                 0 => break,
                 1 => needed.push(val),
                 5 => strtab = Some(val),
+                10 => strsz = Some(val),
                 14 => soname = Some(val),
                 // a program with all its libraries inside has no loader, only this mark tells it from a library
                 FLAGS_1 if val & PIE != 0 && out.kind == Kind::Shared => out.kind = Kind::Executable,
@@ -151,15 +179,24 @@ pub fn parse(b: &[u8]) -> Option<ElfInfo> {
             // the string table's address → where it is in the file
             if let Some(base) = loads.iter().find(|(v, _, sz)| addr >= *v && addr < v + sz).map(|(v, o, _)| addr - v + o) {
                 let s = |i: u64| -> Option<String> {
-                    let st = b.get((base + i) as usize..)?;
+                    let st = from((base + i) as usize)?;
                     Some(String::from_utf8_lossy(st.split(|&c| c == 0).next()?).into_owned())
                 };
                 out.needed = needed.into_iter().filter_map(s).filter(|n| !n.is_empty()).collect();
                 out.soname = soname.and_then(s);
+                if let Some(size) = strsz.filter(|&n| n > 0).map(|n| n.min(MAX_PART))
+                    && get(base as usize, size as usize).is_none()
+                {
+                    beyond = Some((base, size));
+                }
             }
         }
+        let size = size.min(MAX_PART);
+        if size > 0 && get(off as usize, size as usize).is_none() {
+            beyond = Some((off, size));
+        }
     }
-    Some(out)
+    Some((out, beyond))
 }
 
 fn machine_name(m: u64) -> String {
@@ -239,6 +276,67 @@ mod tests {
         // cut short: no panic, still the header
         assert_eq!(parse(&b[..80]).map(|i| i.machine), Some("x86-64".into()));
         assert!(parse(b"MZ\x90\0").is_none());
+    }
+
+    /// A program bigger than the part read at first keeps its dynamic section after its code, past
+    /// that part, and a Go program its string table too: the libraries it needs are still listed.
+    #[test]
+    fn a_big_programs_libraries_are_listed() {
+        let far = MAX_READ + 0x1000;
+        for strings_far in [false, true] {
+            let mut head = vec![0u8; 0x400];
+            head[..4].copy_from_slice(b"\x7fELF");
+            head[4] = 2;
+            head[5] = 1;
+            head[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            head[18..20].copy_from_slice(&62u16.to_le_bytes());
+            head[32..40].copy_from_slice(&64u64.to_le_bytes());
+            head[54..56].copy_from_slice(&56u16.to_le_bytes());
+            head[56..58].copy_from_slice(&4u16.to_le_bytes());
+            let ph = |b: &mut Vec<u8>, k: usize, ty: u32, off: u64, vaddr: u64, sz: u64| {
+                let h = 64 + k * 56;
+                b[h..h + 4].copy_from_slice(&ty.to_le_bytes());
+                b[h + 8..h + 16].copy_from_slice(&off.to_le_bytes());
+                b[h + 16..h + 24].copy_from_slice(&vaddr.to_le_bytes());
+                b[h + 32..h + 40].copy_from_slice(&sz.to_le_bytes());
+            };
+            let interp = b"/lib64/ld-linux-x86-64.so.2\0";
+            head[0x200..0x200 + interp.len()].copy_from_slice(interp);
+            ph(&mut head, 0, 3, 0x200, 0x200, interp.len() as u64);
+            ph(&mut head, 1, 1, 0, 0, 0x400);
+            ph(&mut head, 2, 1, far, far, 0x1000);
+            // the strings near the start, as C linkers put them, or after the dynamic section
+            let strs = b"\0libc.so.6\0libm.so.6\0";
+            let str_at = if strings_far { far + 0x100 } else { 0x300 };
+            if !strings_far {
+                head[0x300..0x300 + strs.len()].copy_from_slice(strs);
+            }
+            // the dynamic section past the first part: NEEDED 1, NEEDED 11, STRTAB, STRSZ, NULL
+            let mut dynamic = Vec::new();
+            for (t, v) in [(1u64, 1u64), (1, 11), (5, str_at), (10, strs.len() as u64), (0, 0)] {
+                dynamic.extend_from_slice(&t.to_le_bytes());
+                dynamic.extend_from_slice(&v.to_le_bytes());
+            }
+            ph(&mut head, 3, 2, far, far, dynamic.len() as u64);
+            let path = std::env::temp_dir().join(format!("rf-elf-big-{}-{strings_far}", std::process::id()));
+            {
+                use std::io::Write;
+                let mut f = std::fs::File::create(&path).unwrap();
+                f.set_len(far + 0x1000).unwrap();
+                f.write_all(&head).unwrap();
+                f.seek(SeekFrom::Start(far)).unwrap();
+                f.write_all(&dynamic).unwrap();
+                if strings_far {
+                    f.seek(SeekFrom::Start(str_at)).unwrap();
+                    f.write_all(strs).unwrap();
+                }
+            }
+            let i = info(&path);
+            let _ = std::fs::remove_file(&path);
+            let i = i.unwrap();
+            assert_eq!(i.kind, Kind::Executable);
+            assert_eq!(i.needed, ["libc.so.6", "libm.so.6"], "strings after the dynamic section: {strings_far}");
+        }
     }
 
     #[cfg(target_os = "linux")]

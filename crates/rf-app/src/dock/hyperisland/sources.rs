@@ -375,7 +375,7 @@ pub struct Sources {
     _audio: Subscription,
     _watch: Subscription,
     _power: Subscription,
-    _bluetooth: Subscription,
+    _bluetooth: bluetooth::Bluetooth,
     media: media::Media,
     _pump: Task<()>,
 }

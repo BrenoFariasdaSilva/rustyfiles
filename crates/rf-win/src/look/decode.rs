@@ -123,21 +123,25 @@ fn adobe_to_srgb(image: &mut RgbaImage) {
 /// Whether the bytes are a Targa picture. The format has no signature, so the reader above never knew one and a `.tga` file could not be
 /// opened at all: its header is told by numbers that fit together, or by the footer that newer files have.
 fn is_tga(b: &[u8]) -> bool {
-    if b.ends_with(b"TRUEVISION-XFILE.\0") {
-        return true;
-    }
-    let Some(h) = b.first_chunk::<18>() else { return false };
-    let (kind, side, depth) = (h[2], |i: usize| usize::from(u16::from_le_bytes([h[i], h[i + 1]])), h[16]);
-    let (mapped, map) = (matches!(kind, 1 | 9), side(5) * usize::from(h[7]).div_ceil(8));
-    let pixels = side(12) * side(14);
-    let whole = 18 + usize::from(h[0]) + map + pixels * usize::from(depth).div_ceil(8);
-    matches!(kind, 1..=3 | 9..=11)
+    b.ends_with(b"TRUEVISION-XFILE.\0") || b.first_chunk().is_some_and(|h| tga_size(h, b.len() as u64).is_some())
+}
+
+/// Properties and the preview pane need only the header and file length to show the size (#7920).
+pub(crate) fn tga_size(h: &[u8; 18], len: u64) -> Option<(u32, u32)> {
+    let (kind, side, depth) = (h[2], |i: usize| u32::from(u16::from_le_bytes([h[i], h[i + 1]])), h[16]);
+    let (mapped, map) = (matches!(kind, 1 | 9), side(5) * u32::from(h[7]).div_ceil(8));
+    let (width, height) = (side(12), side(14));
+    let pixels = u64::from(width) * u64::from(height);
+    let bytes = u64::from(depth).div_ceil(8);
+    // A run can repeat one pixel up to 128 times and takes one extra byte for the count.
+    let data = if kind > 3 { pixels.div_ceil(128) * (1 + bytes) } else { pixels * bytes };
+    (matches!(kind, 1..=3 | 9..=11)
         && h[1] == u8::from(mapped)
         && mapped == (map > 0)
         && if matches!(kind, 2 | 10) { matches!(depth, 15 | 16 | 24 | 32) } else { matches!(depth, 8 | 16) }
         && h[17] & 0xc0 == 0
         && pixels > 0
-        && (kind > 3 || b.len() >= whole)
+        && len >= 18 + u64::from(h[0]) + u64::from(map) + data).then_some((width, height))
 }
 
 /// The sRGB byte of a linear light value. Below 0 and "not a number" are black, 1 and above (a lamp, the sky) are white.

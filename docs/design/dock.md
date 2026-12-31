@@ -1124,6 +1124,10 @@ setting switched on while the dock runs needs no special case.
   `GetNotificationsAsync(Toast)` work (about 10 ms a call), the push event `NotificationChanged` throws `0x80070490`. So the list is
   POLLED: when the panel opens and every 2 seconds while it is open, never while it is closed (the reader is a thread of its own, COM
   MTA, ended when the panel is hidden).
+* WHERE THE LIST COMES FROM. It is read from Windows' notification database (`wpndatabase.db`, read-only, `rf_win::toasts::store`), and
+  `GetNotificationsAsync` is asked only when that cannot be read. On some machines with the same build 26300 that call makes Windows
+  rewrite the database for every notification (issue 824): 81 notifications took 5.7 s and about 775 MB of writes at every reading,
+  against about 20 ms and no write from the database (120 to 170 ms the first time, when the programs' names are looked up).
 * ACCESS. Only `GetAccessStatus()` is called; the call that makes Windows show a consent prompt (`RequestAccessAsync`) is never made
   (a test reads the module's source and fails if it ever appears in code), and the list is read only when the status is `Allowed`.
   Otherwise the panel says it in one line ("Bildirimlere erişim kapalı. Windows'ta izin verin.") with a button that opens

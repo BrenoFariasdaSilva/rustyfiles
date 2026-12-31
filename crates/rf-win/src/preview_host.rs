@@ -1047,7 +1047,7 @@ pub fn show(owner: isize, path: &Path, rect: RECT, colors: &Colors) -> bool {
 /// Like [`show`], cancelling without attaching if [`begin_show`], [`detach_for_hide`], or
 /// [`detach_from`] advanced the generation while the handler was loading (issue 471).
 pub fn show_gen(epoch: u64, owner: isize, path: &Path, rect: RECT, colors: &Colors) -> bool {
-    if GEN.load(Ordering::SeqCst) != epoch || !owner_can_show(owner) || stopped_answering(path) {
+    if GEN.load(Ordering::SeqCst) != epoch || !owner_can_show(owner) || stopped_answering(path) || kept_off(path) {
         return false;
     }
     let Some(hwnd) = ensure_host_window(HostKind::Handler) else { return false };
@@ -1429,6 +1429,23 @@ pub fn release_paths(paths: &[PathBuf], limit: std::time::Duration) -> bool {
         log::info!("preview: let go of the file it showed before it is deleted");
     }
     released
+}
+
+/// How long [`keep_off`] holds: long enough for the pane's next frames after a question closed and for the try itself.
+const KEEP_OFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+static KEPT_OFF: std::sync::Mutex<Option<(Vec<PathBuf>, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// `paths` are not loaded into the preview for a moment. Call before [`release_paths`] when an operation on them is tried again.
+///
+/// WHY (issue 8326): the preview is hidden while a question stands over it and comes back in the frame after the answer. That could
+/// be just after `release_paths` had looked and found nothing: the file was then opened again under the second try, every time.
+pub fn keep_off(paths: &[PathBuf]) {
+    *KEPT_OFF.lock().unwrap() = Some((paths.to_vec(), std::time::Instant::now()));
+}
+
+fn kept_off(path: &Path) -> bool {
+    KEPT_OFF.lock().unwrap().as_ref().is_some_and(|(paths, since)| since.elapsed() < KEEP_OFF && paths.iter().any(|p| path.starts_with(p)))
 }
 
 /// The host window, its currently attached owner, and the latest owner with a pending show —
@@ -2317,5 +2334,19 @@ mod lookup_tests {
             lookup_handler_with("pdf", &half_braced),
             HandlerLookup::Unregistered { ext: "pdf".into(), clsid: "{3A84F9C2-6164-485C-A7D9-4B27F8AC009E".into() }
         );
+    }
+}
+
+#[cfg(test)]
+mod keep_off_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_tried_again_is_not_loaded_for_a_moment() {
+        keep_off(&[PathBuf::from(r"C:\docs\a.pdf"), PathBuf::from(r"C:\old")]);
+        assert!(kept_off(Path::new(r"C:\docs\a.pdf")) && kept_off(Path::new(r"C:\old\in\b.docx")));
+        assert!(!kept_off(Path::new(r"C:\docs\a.pdf.pdf")) && !kept_off(Path::new(r"C:\docs")), "another file, the folder around it");
+        KEPT_OFF.lock().unwrap().as_mut().unwrap().1 -= KEEP_OFF;
+        assert!(!kept_off(Path::new(r"C:\docs\a.pdf")), "over");
     }
 }

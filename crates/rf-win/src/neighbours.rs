@@ -76,6 +76,26 @@ pub fn follows_the_view(aumid: &str) -> bool {
     ["microsoft.windows.photos_", "microsoft.photoslegacy_"].iter().any(|f| family.starts_with(f))
 }
 
+/// Whether Windows opens files of this kind with a Photos from before 2026, which stays an empty window after [`launch`].
+///
+/// WHY (issues 428, 4850 and 8449): a double click left Photos 2024 empty, with the picture shown from File Explorer and from "Open
+/// with". Updating Photos to 2026 helped one reporter. Another's pictures opened once downloaded ones went through the shell with the
+/// list as their folder view, as from Explorer (issue 5975), so an old Photos gets every picture that way.
+pub fn opens_in_old_photos(path: &Path) -> bool {
+    let Some(id) = default_packaged_aumid(path) else { return false };
+    let family = id.split('!').next().unwrap_or("");
+    if !family.to_ascii_lowercase().starts_with("microsoft.windows.photos_") {
+        return false;
+    }
+    let full = crate::dock::iconload::package_full_names(family);
+    crate::dock::iconpick::newest_package(&full).is_some_and(|i| is_old_photos(&full[i]))
+}
+
+/// By the version in a package's full name: Photos counts by the year up to `2026.…`, then as `2608.…`. Pure.
+fn is_old_photos(full_name: &str) -> bool {
+    full_name.split('_').nth(1).and_then(|v| v.split('.').next()).and_then(|major| major.parse::<u32>().ok()).is_some_and(|major| major < 2026)
+}
+
 /// Whether Windows opens files of this kind with Media Player, which plays several files given to it at once as a list
 /// (`openrules::open_many`).
 pub fn opens_in_media_player(path: &Path) -> bool {
@@ -363,6 +383,17 @@ fn wait_for_app(family: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issues 428, 4850 and 8449: the versions reported empty, and those seen to show the picture.
+    #[test]
+    fn a_photos_from_before_2026_is_old() {
+        let full = |v: &str| format!("Microsoft.Windows.Photos_{v}_x64__8wekyb3d8bbwe");
+        assert!(is_old_photos(&full("2024.11010.23003.0")));
+        assert!(is_old_photos(&full("24.24070.23002.0")));
+        assert!(!is_old_photos(&full("2026.11090.22001.0")));
+        assert!(!is_old_photos(&full("2608.1401.21.0")));
+        assert!(!is_old_photos("Microsoft.Windows.Photos"), "a version that cannot be read changes nothing");
+    }
 
     #[test]
     fn only_an_appx_progid_is_a_packaged_app() {

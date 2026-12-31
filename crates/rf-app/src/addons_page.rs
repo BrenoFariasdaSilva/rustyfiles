@@ -86,6 +86,7 @@ struct State {
     /// Each screenshot once read, with its width over its height (`None`: it could not be read), by its address.
     shots: HashMap<String, Option<(Arc<RenderImage>, f32)>>,
     shot_loading: std::collections::HashSet<String>,
+    shot_strip: ShotStrip,
     /// Add-ons whose "Check for updates" is reading the list now, and those it found up to date.
     checking: std::collections::HashSet<String>,
     up_to_date: std::collections::HashSet<String>,
@@ -105,6 +106,22 @@ struct State {
     addon_first: std::collections::HashSet<String>,
     /// The words searched and the order chosen that [`Self::addon_first`] was taken for.
     addon_first_for: (String, AddonSort),
+}
+
+/// The open add-on's strip of screenshots: whose it is, how far it is scrolled, and how far it was at the last turn of the wheel.
+#[derive(Clone, Default)]
+struct ShotStrip {
+    of: String,
+    scroll: ScrollHandle,
+    seen: std::rc::Rc<std::cell::Cell<Pixels>>,
+}
+
+impl ShotStrip {
+    /// Whether the strip moved since the last call. The turn of the wheel that moved it is not the page's as well; one that did not
+    /// (the strip is at its end, or all its pictures fit) scrolls the page.
+    fn moved(&self, now: Pixels) -> bool {
+        self.seen.replace(now) != now
+    }
 }
 
 /// The order of the add-ons on the page: the list's own, or by a number of theirs (the user, 2026-12-19).
@@ -259,8 +276,7 @@ fn stats_marks(p: &Palette, s: addons::Stats, full: bool) -> AnyElement {
 /// A choice in a row of choices (the themes' filter, the add-ons' order): a pill, tinted when it is the one chosen.
 fn chip(p: &Palette, id: &'static str, label: &str, on: bool) -> Stateful<Div> {
     let over = if on { p.accent.opacity(0.2) } else { p.pressed };
-    div()
-        .id(id)
+    rf_ui::a11y::radio(div().id(id), label.to_string(), on)
         .h(px(28.))
         .px_3()
         .flex()
@@ -1595,8 +1611,8 @@ fn symbol(id: &str) -> L {
 /// the focus ring shows where it stands (the plain `button` has none).
 fn action(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, primary: bool, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let ring = p.text;
-    let base = div()
-        .id(id)
+    let label: SharedString = label.into();
+    let base = rf_ui::a11y::button(div().id(id), label.clone())
         .h(px(32.))
         .px_4()
         .flex()
@@ -1616,7 +1632,7 @@ fn action(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>,
     } else {
         base.bg(p.hover).border_color(p.border).hover(|s| s.bg(p.pressed))
     };
-    base.child(label.into()).on_click(move |_, window, cx| run(window, cx)).into_any_element()
+    base.child(label).on_click(move |_, window, cx| run(window, cx)).into_any_element()
 }
 
 /// The small pill of a card: who made it, "Installed", "Experimental".
@@ -1778,8 +1794,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     };
     let ring = p.text;
     // (the part that opens the row: the buttons at its end are beside it, not inside it, so a press on one does not open or close)
-    let head = h_flex()
-        .id(SharedString::from(format!("addon-row-{id}")))
+    let head = rf_ui::a11y::toggle_button(h_flex().id(SharedString::from(format!("addon-row-{id}"))), info.name.clone(), open)
         .flex_1()
         .min_w_0()
         .gap_3()
@@ -1887,8 +1902,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     if info.source.starts_with("https://") {
         let source = info.source.clone();
         meta = meta.child(
-            h_flex()
-                .id(SharedString::from(format!("addon-source-{id}")))
+            rf_ui::a11y::link(h_flex().id(SharedString::from(format!("addon-source-{id}"))), t!("Kaynak kodu"))
                 .gap_1()
                 .items_center()
                 .text_color(p.accent)
@@ -2012,8 +2026,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                 Some((picture, ratio)) => {
                     let url = url.clone();
                     Some(
-                        frame
-                            .id(SharedString::from(format!("addon-shot-{id}-{n}")))
+                        rf_ui::a11y::link(frame.id(SharedString::from(format!("addon-shot-{id}-{n}"))), url.clone())
                             .w(px(SHOT_H * ratio))
                             .cursor_pointer()
                             .child(img(picture).size_full())
@@ -2027,9 +2040,29 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         })
         .collect();
     if !shots.is_empty() {
+        let st = state(cx);
+        if st.shot_strip.of != info.id {
+            st.shot_strip = ShotStrip { of: info.id.clone(), ..Default::default() };
+        }
+        let strip = st.shot_strip.clone();
         body = body
             .child(part(t!("Ekran görüntüleri")))
-            .child(h_flex().id(SharedString::from(format!("addon-shots-{id}"))).w_full().gap_2().pb_1().overflow_x_scroll().children(shots));
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("addon-shots-{id}")))
+                    .w_full()
+                    .gap_2()
+                    .pb_1()
+                    .overflow_x_scroll()
+                    .track_scroll(&strip.scroll)
+                    // (the strip has scrolled by the time this is called; the page behind it scrolled along)
+                    .on_scroll(move |_, _, cx| {
+                        if strip.moved(strip.scroll.offset().x) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .children(shots),
+            );
     }
     // an add-on someone else makes: said plainly before it is installed (the list pins its file, but what is in it is its maker's)
     if info.maker() == addons::Maker::Community {
@@ -2713,6 +2746,16 @@ mod tests {
     }
 
     /// The list's pictures come from the disk while the kept copy is young enough; only a missing or an old one asks the web.
+    #[test]
+    fn a_turn_of_the_wheel_moves_the_screenshots_or_the_page_not_both() {
+        let strip = super::ShotStrip::default();
+        assert!(!strip.moved(gpui::px(0.)), "all pictures fit: the page scrolls");
+        assert!(strip.moved(gpui::px(-60.)));
+        assert!(strip.moved(gpui::px(-90.)), "the last bit up to the end");
+        assert!(!strip.moved(gpui::px(-90.)), "at the end: the page scrolls");
+        assert!(strip.moved(gpui::px(-30.)), "and back");
+    }
+
     #[test]
     fn a_kept_picture_is_used_until_it_is_old() {
         use std::time::Duration;

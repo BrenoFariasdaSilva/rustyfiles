@@ -12,6 +12,7 @@
 //! Only formats WIC reads with its own codecs are done here; every other file (videos, documents, RAW, HEIC, …) and
 //! every file this cannot read goes the shell's way, as before.
 
+mod ahead;
 mod colour;
 
 use std::os::windows::io::AsRawHandle;
@@ -201,16 +202,18 @@ pub fn source_colour(path: &Path) -> Option<String> {
 }
 
 // The camera and Photoshop readers have already unpacked their pixels. Keep the source
-// precision until WIC has applied the document profile, then return straight RGBA.
+// precision until WIC has applied the document profile, then return straight RGBA. With a CMYK profile `rgb` holds four
+// 8-bit parts a pixel, 0 for no ink.
 pub(crate) fn profile_to_srgb(bytes: &[u8], width: u32, height: u32, rgb: &[u8], bits: u16) -> Option<Vec<u8>> {
-    use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat48bppRGB};
-    let format = match bits {
-        8 => GUID_WICPixelFormat24bppRGB,
-        16 => GUID_WICPixelFormat48bppRGB,
+    use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat48bppRGB};
+    let (format, pixel) = match (bytes.get(16..20)?, bits) {
+        (b"RGB ", 8) => (GUID_WICPixelFormat24bppRGB, 3),
+        (b"RGB ", 16) => (GUID_WICPixelFormat48bppRGB, 6),
+        (b"CMYK", 8) => (GUID_WICPixelFormat32bppCMYK, 4),
         _ => return None,
     };
-    let stride = width.checked_mul(3 * u32::from(bits / 8))?;
-    if !(128..=4 << 20).contains(&bytes.len()) || &bytes[16..20] != b"RGB "
+    let stride = width.checked_mul(pixel)?;
+    if !(128..=4 << 20).contains(&bytes.len())
         || rgb.is_empty() || stride.checked_mul(height)? as usize != rgb.len()
     {
         return None;
@@ -390,7 +393,11 @@ pub(crate) fn decode_in(path: &Path, size: u32, bounds: Option<(u32, u32)>) -> a
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         // (the decoder reads from this handle and does not own it: it is declared first, and so closed last)
         let file = shared_read(path)?;
-        let decoder = factory.CreateDecoderFromFileHandle(file.as_raw_handle() as usize, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let decoder = if ahead::helps(path) {
+            factory.CreateDecoderFromStream(&ahead::ReadAhead::stream(file.try_clone()?)?, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?
+        } else {
+            factory.CreateDecoderFromFileHandle(file.as_raw_handle() as usize, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?
+        };
         let frame = decoder.GetFrame(0)?;
         let (mut fw, mut fh) = (0u32, 0u32);
         frame.GetSize(&mut fw, &mut fh)?;

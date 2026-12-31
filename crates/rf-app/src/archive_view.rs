@@ -1056,7 +1056,55 @@ pub type AskPassword<'a> = &'a dyn Fn(&Path, bool, &dyn Fn() -> bool) -> Asked;
 /// WHY (issue 6365): with passwords not remembered the one typed to look into the archive is gone once its list is read, and opening
 /// or copying anything out of it ended with "This archive is password protected".
 pub fn extract_items_asking(paths: &[PathBuf], ask: AskPassword, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<Vec<PathBuf>> {
-    extract_items_with(paths, None, Some(ask), cancelled, progress)
+    extract_items_with(paths, None, None, Some(ask), cancelled, progress)
+}
+
+/// [`extract_items_asking`], unpacking under `base_dir` when given so free-space checks run on the destination drive
+/// instead of `%TEMP%` (issue 6749).
+pub fn extract_items_into_asking(
+    paths: &[PathBuf],
+    base_dir: Option<&Path>,
+    ask: AskPassword,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(rf_archive::Progress),
+) -> anyhow::Result<Vec<PathBuf>> {
+    extract_items_with(paths, base_dir, None, Some(ask), cancelled, progress)
+}
+
+/// Creates a temporary staging folder inside `dest` for unpacking archive items onto the destination drive (issue 6749).
+/// Returns `None` if `dest` is not a local writable directory, or is on the drive of the usual temporary folder: nothing is gained
+/// there, and the folder of the user (one a cloud program follows, say) stays free of ours. The folder is hidden while it is there.
+pub fn staging_dir_on(dest: &Path) -> Option<PathBuf> {
+    if !dest.is_dir() || on_one_drive(dest, &std::env::temp_dir()) {
+        return None;
+    }
+    staging_dir_in(dest)
+}
+
+/// By the drive letter or `\\server\share` alone: a mounted folder that leads to another disk is unpacked in the usual place.
+#[cfg(windows)]
+fn on_one_drive(a: &Path, b: &Path) -> bool {
+    let root = |p: &Path| p.components().next().map(|c| c.as_os_str().to_string_lossy().trim_start_matches(r"\\?\").to_lowercase());
+    root(a) == root(b)
+}
+
+#[cfg(not(windows))]
+fn on_one_drive(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let drive = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+    drive(a) == drive(b)
+}
+
+fn staging_dir_in(dest: &Path) -> Option<PathBuf> {
+    static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = dest.join(format!(".rustyfiles-unpack-{}-{stamp:x}{n}", std::process::id()));
+    std::fs::create_dir(&dir).ok()?;
+    // (elsewhere the dot in front of the name hides it)
+    #[cfg(windows)]
+    let _ = rf_win::fileinfo::set_flags(&dir, None, Some(true));
+    Some(dir)
 }
 
 /// [`options`] for extracting `archive`, asking for its password when it needs one that is not known. `None` when the question was
@@ -1131,17 +1179,20 @@ const AUTO_COPY_MAX: u64 = PREVIEW_EXTRACT_RESTED_MAX + (64 << 20);
 
 /// [`extract_items`] with a limit on the bytes written (see `rf_archive::Options::max_bytes`).
 pub fn extract_items_max(paths: &[PathBuf], max_bytes: Option<u64>, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<Vec<PathBuf>> {
-    extract_items_with(paths, max_bytes, None, cancelled, progress)
+    extract_items_with(paths, None, max_bytes, None, cancelled, progress)
 }
 
 fn extract_items_with(
     paths: &[PathBuf],
+    base_dir: Option<&Path>,
     max_bytes: Option<u64>,
     ask: Option<AskPassword>,
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(rf_archive::Progress),
 ) -> anyhow::Result<Vec<PathBuf>> {
-    clean_temp();
+    if base_dir.is_none() {
+        clean_temp();
+    }
     let mut out: Vec<PathBuf> = paths.to_vec();
     // A.zip can hold both a.txt and A.txt (#5103). Give each spelling a separate temp folder
     // on Windows, otherwise the two returned paths can both read the first file's contents.
@@ -1179,7 +1230,7 @@ fn extract_items_with(
         let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = temp_root().join(format!("{stem}-{stamp:x}{n}"));
+        let dir = base_dir.map_or_else(temp_root, Path::to_path_buf).join(format!("{stem}-{stamp:x}{n}"));
         let mut opts = options(&archive);
         let written: Vec<PathBuf> = inners.iter().map(|p| written_inside(&archive, p)).collect();
         opts.only = written.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
@@ -1207,7 +1258,9 @@ fn extract_items_with(
             };
             out[i] = p;
         }
-        note_as_made(&dir);
+        if base_dir.is_none() {
+            note_as_made(&dir);
+        }
     }
     Ok(out)
 }
@@ -2578,6 +2631,19 @@ mod tests {
         clean_temp_in(&base, 0);
         assert!(!dir.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staging_dir_is_created_inside_dest() {
+        let dest = std::env::temp_dir().join(format!("rf-av-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        assert!(staging_dir_on(&dest).is_none(), "non-existent dest falls back");
+        std::fs::create_dir_all(&dest).unwrap();
+        assert!(staging_dir_on(&dest).is_none(), "on the drive of TEMP there is nothing to gain");
+        let stage = staging_dir_in(&dest).unwrap();
+        assert!(stage.is_dir());
+        assert_eq!(stage.parent(), Some(dest.as_path()));
+        let _ = std::fs::remove_dir_all(&dest);
     }
 
     /// A program that has an untouched copy open may save it any moment: none of its folder goes.

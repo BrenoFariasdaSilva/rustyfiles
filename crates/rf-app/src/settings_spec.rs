@@ -358,6 +358,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("sidebar_bin_in_list", Some(AppearanceSidebar), State),
     p("sidebar_tree", Some(AppearanceSidebar), Top),
     p("sidebar_tree_follow", Some(AppearanceSidebar), Child),
+    p("sidebar_tree_close_others", Some(AppearanceSidebar), Child),
     p("sidebar_tree_follow_pins", Some(AppearanceSidebar), Child),
     p("sidebar_pins_tree", Some(AppearanceSidebar), Top),
     p("sidebar_open", Some(AppearanceSidebar), State),
@@ -1196,8 +1197,7 @@ fn modified_bar(p: &Palette, row: &RowMenu) -> AnyElement {
 /// (it was `opacity(0.)`, which still took the click). Tab does not reach it yet (design 4.12, step M24).
 fn menu_button(p: &Palette, row: RowMenu) -> AnyElement {
     let pressed = p.pressed;
-    div()
-        .id(ElementId::Name(format!("{}-menu", row.id).into()))
+    rf_ui::a11y::menu_button(div().id(ElementId::Name(format!("{}-menu", row.id).into())), t!("Diğer seçenekler"), true)
         .absolute()
         .right_0()
         .top_0()
@@ -1390,6 +1390,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("sidebar_tree", "Klasör ağacı", Shown::Switch),
     ("sidebar_tree_follow", "Açık klasörü izle", Shown::Switch),
     ("preserve_pin_order", "Kaynak sırasını koru", Shown::Switch),
+    ("sidebar_tree_close_others", "Diğer dalları kapat", Shown::Switch),
     ("sidebar_tree_follow_pins", "Sabitlenen klasörleri ağaçta göster", Shown::Switch),
     ("sidebar_pins_tree", "Sabitlenen klasörler yerinde açılsın", Shown::Switch),
     ("sidebar_user_folders", "Kullanıcı klasörleri", Shown::Switch),

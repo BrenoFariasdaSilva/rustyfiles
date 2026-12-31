@@ -1055,8 +1055,7 @@ impl Render for LeftIsland {
         } else {
             start_button::logo(frames, logo_k, scale_factor, pal.mix, crate::seasonal::on_dock(cx), cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_start_logo_round)).into_any_element()
         };
-        let logo = div()
-            .id("dock-logo")
+        let logo = rf_ui::a11y::button(div().id("dock-logo"), t!("Başlat"))
             .relative()
             // the button takes a click on the island's whole end, not on the logo's square alone: up to the glass's edge and as high as
             // the glass (issue 5797); the logo stays where it was. In the shared island it is an icon of the row like the apps'.
@@ -1140,7 +1139,7 @@ impl Render for LeftIsland {
                 })
             })
             .when(!field_hidden, |d| {
-                d.on_click(move |ev, _, cx| {
+                rf_ui::a11y::button(d, t!("Ara")).on_click(move |ev, _, cx| {
                     if !is_left_click(ev) {
                         return;
                     }
@@ -1237,8 +1236,7 @@ impl Render for LeftIsland {
                         None => text_14(div(), pk).child(plan::initial(&app.name)).into_any_element(),
                     };
                     row = row.child(
-                        div()
-                            .id(("dock-left-pin", i))
+                        rf_ui::a11y::toggle_button(div().id(("dock-left-pin", i)), app.name.clone(), in_front)
                             .size(px(PIN * pk))
                             .flex()
                             .items_center()

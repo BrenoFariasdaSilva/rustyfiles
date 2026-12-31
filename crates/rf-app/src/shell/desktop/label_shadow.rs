@@ -1,7 +1,7 @@
 //! The wallpaper worker measures the light behind each name, and how dark the shadow under the white letters has to be for it
 //! (`label_halo` draws that shadow). Until the shadow's picture is there, one faint copy directly below the ink stands in for it.
 
-use rf_core::desktop::geom::{Rect, Size};
+use rf_core::desktop::geom::{Rect, Rgb, Size};
 use rf_win::thumbs::Bgra;
 
 pub const TEXT_ALPHA: f32 = 1.0;
@@ -63,7 +63,16 @@ pub(super) struct LightGrid {
     pub id: u64,
 }
 
+static NEXT_GRID_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl LightGrid {
+    /// One colour everywhere, without making a full-screen bitmap to measure it (issue 4488).
+    pub(super) fn solid(bg: Rgb) -> Self {
+        let l = bgra_light([bg.2, bg.1, bg.0, 255]);
+        let color = [bg.2 as f32 / 255.0, bg.1 as f32 / 255.0, bg.0 as f32 / 255.0];
+        Self { size: Size::new(1, 1), blocks: vec![(l, l * l)], colors: vec![color], id: NEXT_GRID_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+
     pub(super) fn new(bitmap: &Bgra) -> Self {
         let size = Size::new(bitmap.width, bitmap.height);
         let stride = size.w.div_ceil(BLOCK) as usize;
@@ -90,8 +99,7 @@ impl LightGrid {
                 }
             }
         }
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Self { size, blocks, colors, id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+        Self { size, blocks, colors, id: NEXT_GRID_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
     }
 
     /// The picture blurred by `sigma` pixels, `w` x `h` pixels from `at` on. Past the picture's edge its outermost colours go on.
@@ -99,6 +107,9 @@ impl LightGrid {
         let stride = self.size.w.div_ceil(BLOCK) as usize;
         if self.colors.is_empty() {
             return vec![[0.0; 3]; w * h];
+        }
+        if let &[c] = self.colors.as_slice() {
+            return vec![c; w * h];
         }
         // For each pixel of one axis, the blocks around it and how much each of them counts.
         let near = |from: i32, n: usize, blocks: usize| -> Vec<(usize, Vec<f32>)> {
@@ -422,6 +433,28 @@ mod tests {
         assert!(pad > 0.0 && pad < 4.0);
         assert_eq!(glow(24.0).0, 2.0 * blur, "twice the text, twice the blur");
         assert!(GLOW_ALPHA > 0.3 && GLOW_ALPHA < 0.55, "darkens the picture under the words without hiding it");
+    }
+
+    #[test]
+    fn a_solid_light_grid_matches_a_full_bitmap_of_the_same_colour() {
+        let bg = Rgb(195, 0, 82);
+        let (w, h) = (64, 48);
+        let data = [bg.2, bg.1, bg.0, 255].repeat((w * h) as usize);
+        let full = LightGrid::new(&Bgra { width: w, height: h, data });
+        let solid = LightGrid::solid(bg);
+        assert_ne!(full.id, solid.id, "each light grid gets its own id");
+        let area = Area { canvas: Size::new(w, h), text: Rect::new(10, 12, 50, 30), font: 12 };
+        assert_eq!(Shadow::for_area(&solid, area), Shadow::for_area(&full, area), "label shadows match the bitmap");
+        let far = Area { canvas: Size::new(3094, 1264), text: Rect::new(2900, 1100, 3000, 1130), font: 12 };
+        assert_eq!(Shadow::for_area(&solid, far), Shadow::for_area(&full, area), "a far icon on a wide desktop reads the same colour");
+        let got = solid.soft((10, 12), (8, 4), 6.0);
+        let want = full.soft((10, 12), (8, 4), 6.0);
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(&want) {
+            for i in 0..3 {
+                assert!((a[i] - b[i]).abs() < 1e-5, "blurred colour channel {i} matches the bitmap");
+            }
+        }
     }
 
     #[test]

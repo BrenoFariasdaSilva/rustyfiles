@@ -527,7 +527,7 @@ impl MiddleIsland {
                 let (groups, everywhere, claims) = cx
                     .background_executor()
                     .spawn(async move {
-                        let groups = super::task_feed::running_groups(shared);
+                        let mut groups = super::task_feed::running_groups(shared);
                         // the recent apps: their file is read here the first time, and every running app's key is kept before this
                         // monitor's rule leaves some out (an app running on another dock is not a recent one)
                         let everywhere: Vec<String> = if recent {
@@ -536,7 +536,7 @@ impl MiddleIsland {
                         } else {
                             Vec::new()
                         };
-                        let claims = rf_win::dock::pinargs::claims(&pins, &groups);
+                        let claims = rf_win::dock::pinargs::claims(&pins, &mut groups);
                         (rf_win::dock::monitors::filter_groups(rule, this_monitor, groups, |t: &Task| rf_win::dock::monitors::monitor_of_window(t.hwnd)), everywhere, claims)
                     })
                     .await;
@@ -2594,8 +2594,7 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
                         });
                     let hover_bg = pal.hover_fill().hsla();
-                    div()
-                        .id(("dock-item", ix))
+                    rf_ui::a11y::toggle_button(div().id(("dock-item", ix)), task_button_title(item, &self.last_groups, self.last_foreground), in_front)
                         .absolute()
                         .left(u(0.0))
                         .bottom(u(task_foot))
@@ -2787,8 +2786,7 @@ impl Render for MiddleIsland {
                             .rounded(u(4.0))
                             .bg(pal.hover_fill().hsla())
                     });
-                    div()
-                        .id(("dock-item", ix))
+                    rf_ui::a11y::toggle_button(div().id(("dock-item", ix)), item_name(item), in_front)
                         .absolute()
                         .map(|d| stand(d, edge, u(0.0), u(mb + baseline)))
                         .w(u(w))

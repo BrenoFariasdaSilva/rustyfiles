@@ -644,8 +644,7 @@ impl DialogView {
     fn button_row(&self, buttons: Div, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let Some(side) = self.side.as_ref() else { return buttons.into_any_element() };
         let tip = side.tip.clone();
-        let icon = div()
-            .id("dlg-side")
+        let icon = rf_ui::a11y::button(div().id("dlg-side"), tip.clone())
             .size(px(32.))
             .flex()
             .items_center()
@@ -750,8 +749,7 @@ impl DialogView {
                 .border_color(if on { p.accent } else { p.border })
                 .when(on, |d| d.bg(p.accent).flex().items_center().justify_center().child(Icon::new(IconName::Check).size(icon::XS).text_color(p.accent_text)));
             list = list.child(
-                h_flex()
-                    .id(("dlg-check", i))
+                rf_ui::a11y::checkbox(h_flex().id(("dlg-check", i)), c.label.clone(), on)
                     .h(px(30.))
                     .px_2()
                     .gap_2()
@@ -792,8 +790,7 @@ impl Render for DialogView {
                 canvas(move |b, _, _| at.set(Some(b)), |_, _, _, _| {}).absolute().size_full()
             });
             buttons = buttons.child(
-                div()
-                    .id(("dlg-btn", ix))
+                rf_ui::a11y::button(div().id(("dlg-btn", ix)), b.label.clone())
                     .relative()
                     .children(probe)
                     // the keyboard's button: a ring in the text's colour around it, outside its own fill
@@ -918,6 +915,9 @@ impl Render for DialogView {
             }))
             .child(
                 v_flex()
+                    .id("dialog-card")
+                    .role(Role::Dialog)
+                    .aria_label(self.title.clone())
                     .relative()
                     .w(px(if self.rich.is_some() { RICH_W } else { PLAIN_W }))
                     .when(!windowed, |d| d.max_h(window.viewport_size().height - px(CARD_MARGIN)))
@@ -983,8 +983,7 @@ pub(crate) fn segmented(id: impl Into<SharedString>, options: &[SharedString], s
         let on = oi == selected;
         let pick = pick.clone();
         seg = seg.child(
-            div()
-                .id(SharedString::from(format!("{id}-{oi}")))
+            rf_ui::a11y::radio(div().id(SharedString::from(format!("{id}-{oi}"))), o.clone(), on)
                 .flex_1()
                 .h(px(28.))
                 .flex()

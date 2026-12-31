@@ -42,6 +42,11 @@ pub fn items(hibernate: bool, switch_user: bool) -> Vec<Action> {
     Action::ALL.into_iter().filter(|a| (hibernate || *a != Action::Hibernate) && (switch_user || *a != Action::SwitchUser)).collect()
 }
 
+/// The place of "Shut down" in a menu of `items`; the last row where it is missing. Pure.
+pub fn shut_down_row(items: &[Action]) -> usize {
+    items.iter().position(|a| *a == Action::Shutdown).unwrap_or(items.len().saturating_sub(1))
+}
+
 /// Whether Windows itself offers Switch user here: not when the policy "Hide entry points for Fast User Switching" is on
 /// (`hidden_by_policy`), and not in a remote session, where the same call only ends the connection.
 fn can_switch_user(hidden_by_policy: bool, remote: bool) -> bool {
@@ -418,6 +423,7 @@ mod tests {
     fn switch_user_is_there_only_where_windows_offers_it() {
         assert_eq!(items(false, true), [Action::Lock, Action::Sleep, Action::SwitchUser, Action::SignOut, Action::Restart, Action::Shutdown]);
         assert_eq!(items(true, true), Action::ALL);
+        assert_eq!((shut_down_row(&items(true, true)), shut_down_row(&items(false, false)), shut_down_row(&[])), (6, 4, 0));
         assert!(can_switch_user(false, false));
         assert!(!can_switch_user(true, false), "an administrator hid it");
         assert!(!can_switch_user(false, true), "it would only end the remote connection");

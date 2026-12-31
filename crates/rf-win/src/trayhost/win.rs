@@ -551,6 +551,9 @@ impl TrayWindow for Win32Window {
     }
 
     fn raise(&mut self) {
+        if crate::dock::island::topmost_suppressed() {
+            return;
+        }
         if let Some(h) = self.hwnd {
             // OUR window only; Explorer's is never touched
             unsafe {
@@ -1292,5 +1295,9 @@ impl super::appbar_server::AppBarServer for Win32AppBar {
             let _ = SHUnlockShared(p);
             written
         }
+    }
+
+    fn full_screen(&self) -> bool {
+        crate::dock::fullscreen::foreground_is_fullscreen()
     }
 }

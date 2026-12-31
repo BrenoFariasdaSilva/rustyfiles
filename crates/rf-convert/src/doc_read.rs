@@ -149,6 +149,46 @@ pub(crate) fn image_from_bytes(bytes: Vec<u8>, alt: &str) -> Option<Image> {
     Some(Image { data: png.into_inner(), ext: "png", width: w, height: h, alt: alt.to_string() })
 }
 
+/// [`image_from_bytes`] for a picture of a web page, a Markdown file or a book, upright as a browser shows it. Phones often store a photo
+/// sideways, with a note (EXIF) that says how to turn it. A PDF has no place for that note, so the photo lay on its side there.
+fn page_image_from_bytes(bytes: Vec<u8>, alt: &str) -> Option<Image> {
+    let upright = turned_upright(&bytes).unwrap_or(bytes);
+    image_from_bytes(upright, alt)
+}
+
+/// The picture turned the way its EXIF note says: a JPEG stays a JPEG, anything else becomes PNG. `None` when there is nothing to turn,
+/// or the picture cannot be read or is huge.
+fn turned_upright(bytes: &[u8]) -> Option<Vec<u8>> {
+    use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, codecs::{jpeg::JpegEncoder, png::PngEncoder}, metadata::Orientation};
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let is_jpeg = reader.format() == Some(ImageFormat::Jpeg);
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok().filter(|o| *o != Orientation::NoTransforms)?;
+    let (w, h) = decoder.dimensions();
+    if (w as u64) * (h as u64) > MAX_PIXELS {
+        return None;
+    }
+    // (a four-colour JPEG is read as RGB: its profile does not fit any more)
+    let profile = decoder.icc_profile().ok().flatten().filter(|_| !matches!(jpeg_info(bytes), Some((_, _, 4))));
+    let mut img = DynamicImage::from_decoder(decoder).ok()?;
+    img.apply_orientation(orientation);
+    let mut out = Vec::new();
+    if is_jpeg {
+        let mut encoder = JpegEncoder::new_with_quality(&mut out, 95);
+        if let Some(p) = profile {
+            let _ = encoder.set_icc_profile(p);
+        }
+        img.write_with_encoder(encoder).ok()?;
+    } else {
+        let mut encoder = PngEncoder::new(&mut out);
+        if let Some(p) = profile {
+            let _ = encoder.set_icc_profile(p);
+        }
+        img.write_with_encoder(encoder).ok()?;
+    }
+    Some(out)
+}
+
 /// Joins neighbouring spans that look the same, drops empty ones.
 fn merge_spans(spans: Vec<Span>) -> Vec<Span> {
     let mut out: Vec<Span> = Vec::with_capacity(spans.len());
@@ -587,7 +627,7 @@ fn load_picture(src: &str, alt: &str, base: Option<&Path>, lost: &mut Lost) -> O
         // (the original's case matters for base64: cut the same offsets)
         let payload = &src[5 + comma + 1..];
         let bytes = if rest[..comma].contains("base64") { base64_decode(payload) } else { None };
-        let img = bytes.and_then(|b| image_from_bytes(b, alt));
+        let img = bytes.and_then(|b| page_image_from_bytes(b, alt));
         if img.is_none() {
             lost.pictures += 1;
         }
@@ -612,7 +652,7 @@ fn load_picture(src: &str, alt: &str, base: Option<&Path>, lost: &mut Lost) -> O
     let path: PathBuf = if Path::new(rel).is_absolute() { PathBuf::from(rel) } else { base.join(rel) };
     // (a picture is a file of a sane size)
     let ok = std::fs::metadata(&path).map(|m| m.is_file() && m.len() <= 64 * 1024 * 1024).unwrap_or(false);
-    let img = if ok { std::fs::read(&path).ok().and_then(|b| image_from_bytes(b, alt)) } else { None };
+    let img = if ok { std::fs::read(&path).ok().and_then(|b| page_image_from_bytes(b, alt)) } else { None };
     if img.is_none() {
         lost.pictures += 1;
     }
@@ -859,7 +899,7 @@ impl HtmlCx<'_> {
                     return None;
                 }
                 let path = resolve_in_zip(file, src);
-                let img = zip_read(zip, &path).and_then(|b| image_from_bytes(b, alt));
+                let img = zip_read(zip, &path).and_then(|b| page_image_from_bytes(b, alt));
                 if img.is_none() {
                     self.lost.pictures += 1;
                 }
@@ -2530,6 +2570,119 @@ mod tests {
         let d = docx(&z.finish().unwrap().into_inner()).unwrap();
         assert!(matches!(&d.blocks[..], [Block::Para(s)] if spans_text(s) == "5 \u{b0}C \u{2192} \u{3b1}\u{3a9} \u{2611}\u{25fb} \u{2713}"), "{:?}", d.blocks);
         assert_eq!(d.notes, ["some characters of a symbol font are not carried"]);
+    }
+
+    const RED: [u8; 3] = [220, 20, 20];
+    const GREEN: [u8; 3] = [20, 180, 20];
+    const BLUE: [u8; 3] = [20, 20, 220];
+    const GREY: [u8; 3] = [128, 128, 128];
+
+    /// 32 x 16 pixels with a colour in each corner (red and green above, blue and grey below), and a note (EXIF) that says how to turn it.
+    fn picture_with_turn(orientation: u8, mut encoder: impl image::ImageEncoder) {
+        let img = image::RgbImage::from_fn(32, 16, |x, y| {
+            image::Rgb(match (x < 16, y < 8) {
+                (true, true) => RED,
+                (false, true) => GREEN,
+                (true, false) => BLUE,
+                (false, false) => GREY,
+            })
+        });
+        let note = [b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".as_slice(), &[orientation, 0, 0, 0], &[0; 4]].concat();
+        encoder.set_exif_metadata(note).unwrap();
+        encoder.set_icc_profile(b"a colour profile".to_vec()).unwrap();
+        encoder.write_image(&img, 32, 16, image::ExtendedColorType::Rgb8).unwrap();
+    }
+
+    fn jpeg_with_turn(orientation: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        picture_with_turn(orientation, image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95));
+        out
+    }
+
+    /// The colours in the corners: above left, above right, below left, below right.
+    fn corners(img: &Image) -> [[u8; 3]; 4] {
+        let pixels = image::load_from_memory(&img.data).unwrap().to_rgb8();
+        assert_eq!((img.width, img.height), pixels.dimensions());
+        let (w, h) = (img.width, img.height);
+        let nearest = |x: u32, y: u32| {
+            let p = pixels.get_pixel(x, y).0;
+            let far = |c: &[u8; 3]| c.iter().zip(p).map(|(a, b)| u32::from(a.abs_diff(b))).sum::<u32>();
+            [RED, GREEN, BLUE, GREY].into_iter().min_by_key(far).unwrap()
+        };
+        [nearest(2, 2), nearest(w - 3, 2), nearest(2, h - 3), nearest(w - 3, h - 3)]
+    }
+
+    fn only_image(d: &Document) -> &Image {
+        match &d.blocks[..] {
+            [Block::Image(i)] => i,
+            other => panic!("one picture was expected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_phone_photo_in_a_page_is_upright_in_the_converted_file() {
+        let cases = [
+            (2, (32, 16), [GREEN, RED, GREY, BLUE]),
+            (3, (32, 16), [GREY, BLUE, GREEN, RED]),
+            (4, (32, 16), [BLUE, GREY, RED, GREEN]),
+            (5, (16, 32), [RED, BLUE, GREEN, GREY]),
+            (6, (16, 32), [BLUE, RED, GREY, GREEN]),
+            (7, (16, 32), [GREY, GREEN, BLUE, RED]),
+            (8, (16, 32), [GREEN, GREY, RED, BLUE]),
+        ];
+        for (orientation, size, colours) in cases {
+            let src = format!("data:image/jpeg;base64,{}", base64_encode(&jpeg_with_turn(orientation)));
+            for doc in [markdown(&format!("![photo]({src})"), None), html(&format!("<img src=\"{src}\" alt=\"photo\">"), None)] {
+                let img = only_image(&doc);
+                assert_eq!((img.ext, (img.width, img.height), corners(img)), ("jpg", size, colours), "orientation {orientation}");
+                assert_eq!(turned_upright(&img.data), None, "orientation {orientation}: nothing turns it a second time");
+                assert!(img.data.windows(16).any(|b| b == b"a colour profile"), "orientation {orientation}: the colour profile stays");
+            }
+        }
+    }
+
+    #[test]
+    fn a_photo_beside_a_markdown_file_is_upright_in_the_converted_file() {
+        let dir = std::env::temp_dir().join(format!("rf-convert-turned-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut png = Vec::new();
+        picture_with_turn(6, image::codecs::png::PngEncoder::new(&mut png));
+        std::fs::write(dir.join("photo.jpg"), jpeg_with_turn(6)).unwrap();
+        std::fs::write(dir.join("photo.png"), png).unwrap();
+        let docs = ["photo.jpg", "photo.png"].map(|name| markdown(&format!("![photo]({name})"), Some(&dir)));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (doc, ext) in docs.iter().zip(["jpg", "png"]) {
+            let img = only_image(doc);
+            assert_eq!((img.ext, corners(img)), (ext, [BLUE, RED, GREY, GREEN]));
+            let mut decoder = image::ImageReader::new(Cursor::new(&img.data)).with_guessed_format().unwrap().into_decoder().unwrap();
+            let profile = image::ImageDecoder::icc_profile(&mut decoder).unwrap();
+            assert_eq!(profile.as_deref(), Some(b"a colour profile".as_slice()), "the colour profile of the {ext} stays");
+        }
+    }
+
+    #[test]
+    fn a_photo_that_is_upright_already_is_not_written_anew() {
+        for orientation in [0, 1, 9] {
+            let jpeg = jpeg_with_turn(orientation);
+            let doc = markdown(&format!("![photo](data:image/jpeg;base64,{})", base64_encode(&jpeg)), None);
+            assert!(only_image(&doc).data == jpeg, "orientation {orientation}: the same bytes");
+        }
+    }
+
+    #[test]
+    fn a_phone_photo_in_a_book_is_upright_in_the_converted_file() {
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut put = |name: &str, data: &[u8]| {
+            z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut z, data).unwrap();
+        };
+        put("META-INF/container.xml", b"<container><rootfiles><rootfile full-path=\"book.opf\"/></rootfiles></container>");
+        put("book.opf", b"<package><manifest><item id=\"c\" href=\"c.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c\"/></spine></package>");
+        put("c.xhtml", b"<html><body><img src=\"photo.jpg\" alt=\"photo\"/></body></html>");
+        put("photo.jpg", &jpeg_with_turn(6));
+        let back = epub(&z.finish().unwrap().into_inner()).unwrap();
+        let photo = back.blocks.iter().find_map(|b| if let Block::Image(i) = b { Some(i) } else { None }).unwrap();
+        assert_eq!(corners(photo), [BLUE, RED, GREY, GREEN]);
     }
 
     #[test]

@@ -212,6 +212,9 @@ pub mod ctxmenu {
         pub deferred: Option<u8>,
     }
 
+    pub const MENU_NEW_FOLDER: u32 = 5;
+    pub const MENU_NEW_TEXT: u32 = 6;
+
     #[derive(Clone)]
     pub struct ExtraItem {
         pub id: u32,
@@ -607,6 +610,8 @@ pub mod dock {
         pub fn launch_as_admin(_app: &crate::apps::App) -> anyhow::Result<()> {
             anyhow::bail!("not supported on Linux")
         }
+        pub fn can_run_as_admin(_aumid: &str) -> bool { true }
+        pub fn can_run_as_admin_known(_aumid: &str) -> Option<bool> { None }
         pub fn launch_file_as_admin(_path: &Path) -> anyhow::Result<()> {
             anyhow::bail!("not supported on Linux")
         }
@@ -871,6 +876,7 @@ pub mod localized {
 
 pub mod menu_theme {
     pub fn set_wanted(_dark: Option<bool>) {}
+    pub fn follow(_hwnd: isize) {}
 }
 
 pub mod mft {}
@@ -948,6 +954,9 @@ pub mod network {
     /// Linux: the network places GVfs has connected ("docs on nas"), in the sidebar's Network section.
     pub fn network_shortcuts() -> Vec<(String, PathBuf)> { [crate::gvfs::mounts(), crate::kio::mounts()].concat() }
     pub fn map_drive_dialog(_owner: isize) {}
+    pub fn map_share_dialog(_owner: isize, _share: &str) {}
+    /// Windows' `\\server\share`: a path here is never one.
+    pub fn share_root(_p: &Path) -> Option<String> { None }
     pub fn disconnect_drive_dialog(_owner: isize) {}
     /// The Windows windows the Network menu starts. Linux has none of them: the menu's items do nothing here.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1036,6 +1045,7 @@ pub mod preview_host {
     pub fn reposition(_rect: [i32; 4]) {}
     pub fn hide() {}
     pub fn release_paths(_paths: &[std::path::PathBuf], _limit: std::time::Duration) -> bool { true }
+    pub fn keep_off(_paths: &[std::path::PathBuf]) {}
     pub fn detach_for_hide() {}
     pub fn hide_for_owner(_hwnd: isize) {}
     pub fn detach_from(_hwnd: isize) {}
@@ -1173,6 +1183,22 @@ pub mod security {
         }
     }
 
+    /// Whether any execute bit is set (issue 4512).
+    pub fn is_executable(mode: u32) -> bool {
+        mode & 0o111 != 0
+    }
+
+    /// The mode to write for the executable checkbox. Turning it on adds execute for the owner and for everyone who can
+    /// already read the file, so a private 0600 script stays private (0700) and no other bit changes; off takes the
+    /// execute bits off the rest.
+    pub fn executable_mode(current: u32, on: bool) -> u32 {
+        if on {
+            current | ((current & 0o444) >> 2) | 0o100
+        } else {
+            current & !0o111
+        }
+    }
+
     pub fn read(path: &Path) -> anyhow::Result<Security> {
         let m = std::fs::metadata(path)?;
         let uid = m.uid();
@@ -1197,6 +1223,33 @@ pub mod security {
     }
 
     pub fn ticks(_mask: u32, _is_dir: bool) -> Vec<Right> { Vec::new() }
+
+    #[cfg(test)]
+    mod executable_tests {
+        use super::*;
+
+        #[test]
+        fn executable_mode_adds_and_clears_only_the_execute_bits() {
+            assert!(!is_executable(0o644));
+            assert!(is_executable(0o755));
+            assert_eq!(executable_mode(0o644, true), 0o755);
+            assert_eq!(executable_mode(0o600, true), 0o700);
+            assert_eq!(executable_mode(0o666, true), 0o777);
+            assert_eq!(executable_mode(0o640, true), 0o750);
+            assert_eq!(executable_mode(0o200, true), 0o300);
+            assert_eq!(executable_mode(0o4644, true), 0o4755);
+            assert_eq!(executable_mode(0o775, false), 0o664);
+            let p = std::env::temp_dir().join(format!("rf-exec-mode-{}", std::process::id()));
+            let _ = std::fs::remove_file(&p);
+            std::fs::write(&p, b"x").unwrap();
+            set_mode(&p, executable_mode(read(&p).unwrap().mode, true)).unwrap();
+            assert_eq!(read(&p).unwrap().mode & 0o777, 0o755);
+            assert_eq!(format_mode(read(&p).unwrap().mode), "rwxr-xr-x (0755)");
+            set_mode(&p, executable_mode(read(&p).unwrap().mode, false)).unwrap();
+            assert_eq!(read(&p).unwrap().mode & 0o777, 0o644);
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
 }
 
 pub mod sendto {
@@ -1319,6 +1372,7 @@ pub mod shellfolder {
     }
     pub fn is_namespace_name(_s: &str) -> bool { false }
     pub fn browsable(_s: &str) -> Option<Place> { None }
+    pub fn is_folder(_s: &str) -> bool { false }
     pub fn display_name(_parsing: &str) -> Option<String> { None }
     pub fn parent(_parsing: &str) -> Option<Place> { None }
     pub fn devices() -> Vec<ShellChild> { Vec::new() }
@@ -1347,6 +1401,7 @@ pub mod shellhost {
     pub mod mode {
         use super::ShellMode;
         pub fn detect() -> ShellMode { ShellMode::Explorer }
+        pub fn end_last() -> bool { true }
     }
     pub mod ready {
         pub const VAR: &str = "RUSTYFILES_SHELL_READY_EVENT";

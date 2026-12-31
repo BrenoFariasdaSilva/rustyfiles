@@ -336,6 +336,12 @@ pub(crate) fn window_theme_changed(old: &Settings, new: &Settings) -> bool {
         || old.windows_file_explorer_theme != new.windows_file_explorer_theme || old.explorer_metrics != new.explorer_metrics
 }
 
+/// Whether the files' icons come from somewhere else now, so that every picture made is a wrong one. Another light or dark theme is not
+/// that: Windows' icons and the thumbnails are the same in both, and an icon pack's pictures are kept per appearance.
+fn icon_source_changed(old: &Settings, new: &Settings) -> bool {
+    new.icon_theme != old.icon_theme || new.icon_theme_pack != old.icon_theme_pack || new.theme_folder != old.theme_folder
+}
+
 /// Cached value of `Settings::catch_explorer_windows` so Dock click actions can check it without reading settings on the worker thread.
 pub(crate) static CATCH_EXPLORER_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -393,7 +399,7 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     if window_changed {
         apply_window_theme(cx);
     }
-    let icon_pack_changed = s.icon_theme != old.icon_theme || s.icon_theme_pack != old.icon_theme_pack || s.theme_folder != old.theme_folder;
+    let icon_pack_changed = icon_source_changed(&old, &s);
     let theme_changed = s.theme != old.theme;
     s.save_in_background(move |s| {
         // after the save, or DirectLook reads the old value (two tray icons once background mode was turned on)
@@ -408,9 +414,10 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     if icon_pack_changed || theme_changed {
         // A newly installed pack must be visible without a restart, and a system-theme switch must pick the other variant.
         crate::icon_theme::clear_caches();
-        crate::image_cache::clear_for_pack_change(cx);
     }
     if icon_pack_changed {
+        // (not for another theme alone: every row drew our placeholder icon until its own was made again)
+        crate::image_cache::clear_for_pack_change(cx);
         crate::icon_theme::refresh_packs();
         prewarm_icon_pack(cx);
     }
@@ -450,7 +457,6 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     if look_changed {
         apply_window_theme(cx);
         crate::icon_theme::clear_caches();
-        crate::image_cache::clear_for_pack_change(cx);
         prewarm_icon_pack(cx);
     }
     crate::addon_look::refresh(cx);
@@ -535,6 +541,21 @@ mod tests {
         new.font = None;
         new.accent_color = "#348CAB".into();
         assert!(super::window_theme_changed(&old, &new));
+    }
+
+    /// Light or dark switched: the rows keep the icons they have. An icon pack or a theme folder brings others.
+    #[test]
+    fn another_theme_alone_keeps_the_icons_already_made() {
+        let old = Settings::default();
+        let changed = |set: fn(&mut Settings)| {
+            let mut new = old.clone();
+            set(&mut new);
+            super::icon_source_changed(&old, &new)
+        };
+        assert!(!changed(|s| s.theme = super::ThemePref::Light) && !changed(|s| s.theme = super::ThemePref::Black));
+        assert!(changed(|s| s.icon_theme_pack = "Papirus".into()));
+        assert!(changed(|s| s.icon_theme = crate::settings::IconThemePref::Freedesktop));
+        assert!(changed(|s| s.theme_folder = "Nord".into()));
     }
 
     /// Discussion 2907: renaming a new item right away is on by default (matching Explorer), stays on in a file that never

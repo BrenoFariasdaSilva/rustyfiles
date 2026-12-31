@@ -11,10 +11,10 @@ use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FL
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
 use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ASFW_ANY, DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT,
-    TranslateMessage, WM_QUIT,
+    TranslateMessage, WM_PAINT, WM_QUIT,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -73,6 +73,7 @@ fn pump_until(event: HANDLE, timeout: Option<Duration>) -> bool {
         }
         if r.0 == WAIT_OBJECT_0.0 + 1 {
             let mut msg = MSG::default();
+            let mut last_paint = None;
             unsafe {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -82,6 +83,18 @@ fn pump_until(event: HANDLE, timeout: Option<Duration>) -> bool {
                     }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                    // In Concat, winit asks for another paint until Show returns. The queue
+                    // may never empty, so check the pipe and the deadline here. Give the
+                    // same window a short break between paints to avoid spinning a CPU core.
+                    let paint = (msg.message == WM_PAINT).then_some(msg.hwnd);
+                    let repeated = paint.is_some() && paint == last_paint;
+                    last_paint = paint;
+                    if WaitForSingleObject(event, u32::from(repeated)) == WAIT_OBJECT_0 {
+                        return true;
+                    }
+                    if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                        return false;
+                    }
                 }
             }
             continue;
@@ -197,6 +210,31 @@ mod tests {
     use windows::Win32::System::Threading::CreateEventW;
 
     use crate::proto::{Request, Response};
+
+    #[test]
+    fn the_picker_can_answer_while_the_app_still_has_messages() {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::System::Threading::SetEvent;
+        use windows::Win32::UI::WindowsAndMessaging::{KillTimer, MSG, PM_REMOVE, PeekMessageW, PostMessageW, SetTimer, WM_APP};
+
+        thread_local! {
+            static DONE: super::Handle = super::Handle(unsafe { CreateEventW(None, true, false, None) }.unwrap());
+        }
+
+        // The app asks for another turn just as the I/O completes.
+        unsafe extern "system" fn ready(_: HWND, _: u32, id: usize, _: u32) {
+            unsafe {
+                let _ = KillTimer(None, id);
+                let _ = PostMessageW(None, WM_APP, WPARAM(0), LPARAM(0));
+                let _ = DONE.with(|event| SetEvent(event.0));
+            }
+        }
+
+        assert_ne!(unsafe { SetTimer(None, 0, 10, Some(ready)) }, 0);
+        assert!(DONE.with(|event| super::pump_until(event.0, Some(Duration::from_secs(2)))));
+        let pending = unsafe { PeekMessageW(&mut MSG::default(), None, WM_APP, WM_APP, PM_REMOVE) };
+        assert!(pending.as_bool(), "The app should still have its next message");
+    }
 
     /// The dialog's end of a pipe of the test's own, as `pick` makes it.
     fn pipe(name: &str) -> (super::Handle, super::Handle) {

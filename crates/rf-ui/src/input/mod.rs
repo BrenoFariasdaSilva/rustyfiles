@@ -30,8 +30,9 @@ pub enum InputEvent {
     Focus,
     Blur,
     Change,
-    /// The text has a Korean syllable in it that the input method is still composing. `Change` follows when it is done. Only for search
-    /// boxes: a field that checks its text or writes into it waits for `Change`.
+    /// The text has a Korean syllable in it that the input method is still composing, or had one until Backspace took it apart.
+    /// `Change` follows when it is done. Only for search boxes, which then read `search_text`: a field that checks its text or writes
+    /// into it waits for `Change`.
     Composing,
     PressEnter { secondary: bool, shift: bool },
 }

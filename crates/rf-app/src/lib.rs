@@ -908,6 +908,7 @@ fn open_main_window_handle(
     }
     #[cfg(target_os = "linux")]
     let again = ipc.is_none().then(|| (start.clone(), bounds));
+    let no_session = matches!(start, workspace::WindowStart::WithoutSession);
     // (the glass's graphics device is made while the window is: it is most of what a window with the glass waits for)
     if settings::glass_available() && cx.global::<settings::Settings>().backdrop_in_use() == settings::BackdropPref::Glass {
         rf_win::glass::warm();
@@ -950,7 +951,9 @@ fn open_main_window_handle(
     }) {
         Ok((handle, ws)) => {
             // (the first main window after an update opens the "What's new" tab; a window of a picker or a side process never comes here)
-            whats_new::offer(cx);
+            if !no_session {
+                whats_new::offer(cx);
+            }
             app_icon::on_window_opened(cx);
             Some((handle, ws))
         }
@@ -1278,6 +1281,7 @@ mod early_handover_tests {
             "Photos",
             r"..\Photos",
             "--new-window",
+            "--no-session",
             "--background",
             "--pick",
             r"/select,D:\a.txt",
@@ -1881,10 +1885,11 @@ pub fn main() {
     let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !dock && !no_window && !background_start && !snip_only);
     // jump list task "New window"
     let new_window = arg.as_deref() == Some(rf_win::jumplist::NEW_WINDOW_ARG);
+    let no_session = arg.as_deref() == Some(workspace::NO_SESSION_ARG);
     // `--downloads`: HyperDownload's window (a running rustyfiles opens it; a first start opens it beside its own window)
     let downloads_window = arg.as_deref() == Some(downloads_view::LAUNCH_ARG);
     // (`--hd-follow=` is not a folder either: it was handed to Explorer, which opened Documents, and the download was never shown)
-    let arg = arg.filter(|_| !new_window && !downloads_window && hd_follow.is_none());
+    let arg = arg.filter(|_| !new_window && !no_session && !downloads_window && hd_follow.is_none());
     let win_e = arg.as_deref() == Some(workspace::WIN_E_ARG);
     let explicit_this_pc = win_e || arg.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(workspace::WIN_E_PLACE));
     // Win+E starting a fresh process opens where File Explorer is set to open (This PC or Home).
@@ -2128,6 +2133,7 @@ pub fn main() {
         _ if open_look_settings => format!("{}{}", settings_view::OPEN_PAGE_PREFIX, settings_arg.as_deref().unwrap_or_default()),
         _ if pick.is_some() => format!("{}{}", picker::PICK_PREFIX, pick.as_deref().unwrap_or_default()),
         _ if new_window => rf_win::jumplist::NEW_WINDOW_ARG.to_string(),
+        _ if no_session => workspace::NO_SESSION_ARG.to_string(),
         _ if downloads_window => downloads_view::LAUNCH_ARG.to_string(),
         _ if quick_search => quick_search::LAUNCH_ARG.to_string(),
         _ if hd_follow.is_some() => format!("{}{}", hyperdownload::FOLLOW_PREFIX, hd_follow.as_deref().unwrap_or_default()),
@@ -2433,9 +2439,11 @@ pub fn main() {
                 let first = if open_look_settings { Some(Location::Settings) } else { start };
                 cx.spawn(async move |cx| {
                     let _ = cx.update(|cx| {
-                        // after a restart rustyfiles made itself: the windows that were open (issue 5132), and the folder this start
-                        // was asked for, if any, in one more
-                        if restart_windows::reopen(cx) == 0 || first.is_some() {
+                        if no_session {
+                            // A window saved before an update can contain the same crashing tab (issue 8143).
+                            let _ = open_main_window_handle(workspace::WindowStart::WithoutSession, None, None, cx);
+                        } else if restart_windows::reopen(cx) == 0 || first.is_some() {
+                            // After a restart, open an explicitly requested folder alongside the restored windows (issue 5132).
                             open_main_window(first, None, None, cx);
                         }
                         start_mark("window opened");

@@ -45,6 +45,11 @@ pub struct Entry {
     /// mark their folders only with the tag, without the "online only" attributes, issue 1719: Huawei Family Storage) or it stands
     /// inside a registered sync root (a folder on this device has no tag left, issue 4222). Set by the folder listing.
     pub cloud: bool,
+    /// Linux: an execute bit is set (issue 4512), read from the same metadata as the size. Always false on Windows.
+    pub executable: bool,
+    /// Linux: the name on the disk when it is not text. A name there is bytes, and an old disk or archive can hold some that are not
+    /// UTF-8. `name` is then only what is shown, and no file has that name. `None` for every other item.
+    pub real_name: Option<Arc<std::ffi::OsString>>,
 }
 
 impl Entry {
@@ -53,12 +58,20 @@ impl Entry {
             Some(i) if kind == EntryKind::File && i > 0 && i + 1 < name.len() => shared_ext(&name[i + 1..]),
             _ => shared_ext(""),
         };
-        Self { name: name.into(), ext, kind, size, modified_ms, created_ms, attrs, label: None, link: false, cloud: false }
+        Self { name: name.into(), ext, kind, size, modified_ms, created_ms, attrs, label: None, link: false, cloud: false, executable: false, real_name: None }
     }
 
     /// The name to show (and sort and type-select by): the localized one when there is one.
     pub fn shown(&self) -> &str {
         self.label.as_deref().unwrap_or(&self.name)
+    }
+
+    /// Where the item is, in its folder `dir`. (`dir.join(&*e.name)` finds nothing for a name that is not text.)
+    pub fn path_in(&self, dir: &std::path::Path) -> std::path::PathBuf {
+        match &self.real_name {
+            Some(real) => dir.join(&**real),
+            None => dir.join(&*self.name),
+        }
     }
 
     pub fn is_dir(&self) -> bool {

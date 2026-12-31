@@ -1860,7 +1860,7 @@ impl QuickSearch {
                 this.opening = None;
                 // (an arrow key ends a composed syllable that was searched for already: a second search would put the selection back
                 // on the first row, issue 7824)
-                if this.searched.as_ref() != Some(&input.read(cx).value()) {
+                if this.searched.as_ref() != Some(&input.read(cx).search_text()) {
                     this.run_search(cx);
                 }
             }
@@ -2022,7 +2022,7 @@ impl QuickSearch {
         self.menu_requested = false;
         self.drag_press = None;
         let generation = self.generation;
-        let query = self.input.read(cx).value();
+        let query = self.input.read(cx).search_text();
         self.searched = Some(query.clone());
         let s = cx.global::<Settings>();
         let (engine, with_bookmarks, index_on, show_recent) = (s.web_search, s.quick_search_bookmarks, s.name_index, s.quick_search_recent);
@@ -2601,8 +2601,7 @@ impl Render for QuickSearch {
                             .text_color(p.text_tertiary)
                             .child(div().flex_1().child(section_title(item.section)))
                             .child(
-                                div()
-                                    .id("qs-forget-all")
+                                rf_ui::a11y::button(div().id("qs-forget-all"), t!("Temizle"))
                                     .px_1()
                                     .rounded(theme::RADIUS_SM)
                                     .cursor_pointer()
@@ -2640,8 +2639,7 @@ impl Render for QuickSearch {
             let icon = self.icon(item, &p, cx);
             let recent = item.section == Section::Recent;
             list = list.child(
-                h_flex()
-                    .id(("qs", ix))
+                rf_ui::a11y::option(h_flex().id(("qs", ix)), title.clone(), sel)
                     .group("qs-row")
                     .relative()
                     .h(px(ROW_H))
@@ -2679,8 +2677,7 @@ impl Render for QuickSearch {
                     // a recent item can be taken off the list: its × under the pointer, Shift+Delete on the selected row (issue 1230)
                     .when(recent, |d| {
                         d.child(
-                            div()
-                                .id(("qs-forget", ix))
+                            rf_ui::a11y::button(div().id(("qs-forget", ix)), t!("Listeden kaldır (Shift+Delete)"))
                                 .flex_shrink_0()
                                 .p_1()
                                 .rounded(theme::RADIUS_SM)
@@ -2696,8 +2693,7 @@ impl Render for QuickSearch {
                         )
                     })
                     .child(
-                        div()
-                            .id(("qs-actions", ix))
+                        rf_ui::a11y::menu_button(div().id(("qs-actions", ix)), t!("Eylemler"), true)
                             .flex_shrink_0()
                             .p_1()
                             .rounded(theme::RADIUS_SM)
@@ -2940,8 +2936,7 @@ impl Render for QuickSearch {
                                 .when(!bar, |d| d.children(hypersearch_logo()))
                                 .when(bar && !query.is_empty(), |d| {
                                     d.child(
-                                        div()
-                                            .id("qs-clear")
+                                        rf_ui::a11y::button(div().id("qs-clear"), t!("Temizle"))
                                             .flex_shrink_0()
                                             .cursor_pointer()
                                             .opacity(0.7)

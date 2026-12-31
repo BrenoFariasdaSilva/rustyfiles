@@ -119,7 +119,8 @@ pub fn init(cx: &mut App) {
         // Delete or Backspace alone: the command keeps no shortcut at all (not for a global hotkey's); one that has none gets the
         // key itself (issue 6080)
         let none = has_no_keys(&action, cx.global::<crate::settings::Settings>().keybindings.keys_of(&action));
-        let clear = !quick_search && !usb_stop && !none && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified();
+        let clear = !quick_search && !usb_stop && !none && matches!(ev.keystroke.key.as_str(), "delete" | "backspace") && !ev.keystroke.modifiers.modified()
+            && !(ev.keystroke.key == "delete" && del_alone(&action, own));
         // Ctrl twice is a shortcut for HyperSearch alone (Windows' hotkeys take no modifier by itself, and only its one is heard in
         // another way). More time than when it is used: the keys are being tried out here
         let taps = tapped.take().filter(|t| *t > started && t.elapsed() < std::time::Duration::from_millis(800));
@@ -163,9 +164,18 @@ pub fn init(cx: &mut App) {
 
 /// Whether Delete, pressed while `action` is recorded, sets its built-in Del again instead of taking the shortcut away: only for a
 /// command that has Del of its own (Move to Recycle Bin), and only once it was changed or cleared (`own`). On an unchanged one
-/// Delete still clears.
+/// Delete sets Del alone where second keys stand beside it (see `del_alone`) and clears otherwise.
 fn del_comes_back(action: &str, own: bool) -> bool {
     own && crate::command_palette::shortcut_entries().iter().any(|(_, built_in, a)| a == action && *built_in == "Del")
+}
+
+/// Whether Delete pressed while an unchanged `action` is recorded sets Del alone instead of taking the shortcut away:
+/// only for a command that has Del of its own and second keys besides (Move to Recycle Bin and its Ctrl+D in issue 8378).
+/// Recording Del alone frees the second keys for another command. Backspace and the row button still take it away.
+fn del_alone(action: &str, own: bool) -> bool {
+    !own
+        && crate::command_palette::shortcut_entries().iter().any(|(_, built_in, a)| a == action && *built_in == "Del")
+        && SECOND_KEYS.iter().any(|(_, a)| *a == action)
 }
 
 /// Whether `action` has no shortcut now: `own`, the user's entry for it, is the cleared one, or there is neither one nor a built-in
@@ -568,6 +578,22 @@ mod tests {
         assert!(super::del_comes_back("DeleteItems", true));
         assert!(!super::del_comes_back("DeleteItems", false), "unchanged: Delete takes it away");
         assert!(!super::del_comes_back("NewTab", true));
+    }
+
+    /// Issue 8378: Ctrl+D could not be given to Duplicate because Delete could not be set to Del alone.
+    #[test]
+    fn del_alone_frees_the_second_keys_of_the_command_that_has_del() {
+        assert!(super::del_alone("DeleteItems", false));
+        assert!(!super::del_alone("DeleteItems", true), "changed or cleared: Delete gives the built in keys back");
+        assert!(!super::del_alone("NewTab", false));
+        assert!(!super::del_alone("Refresh", false), "second keys but no Del of its own");
+        let entries = crate::command_palette::shortcut_entries();
+        let custom = |a: &str| match a {
+            "DeleteItems" => Some("delete".to_string()),
+            "DuplicateItems" => Some("ctrl-d".to_string()),
+            _ => None,
+        };
+        assert!(super::conflicts(&entries, &custom).is_empty());
     }
 
     /// Issue 6080: Delete and Backspace take a shortcut away, so they can be recorded only for a command that has none.

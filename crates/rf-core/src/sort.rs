@@ -708,7 +708,8 @@ pub fn set_folders_first_by_name_only(on: bool) {
     FOLDERS_FIRST_BY_NAME_ONLY.store(on, AtomicOrdering::Relaxed);
 }
 
-pub(crate) fn folders_first_by_name_only() -> bool {
+/// Whether layouts should keep folders apart only when sorting by name or path.
+pub fn folders_first_by_name_only() -> bool {
     FOLDERS_FIRST_BY_NAME_ONLY.load(AtomicOrdering::Relaxed)
 }
 
