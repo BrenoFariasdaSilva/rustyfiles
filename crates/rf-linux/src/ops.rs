@@ -54,6 +54,8 @@ struct Run<'a> {
     total_bytes: u64,
     last_report: Option<std::time::Instant>,
     errors: Vec<String>,
+    /// What came into folders that were there already, for Undo: taking such a folder itself back took its old files along (issue 9003).
+    arrived: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Run<'_> {
@@ -499,7 +501,8 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run, mut copied: Option<&mut Vec<
                     }
                 };
                 let target = dst.join(e.file_name());
-                let old = if merging {
+                // (a file and a folder of one name are both kept, as on Windows: the folder went for good, with all in it, issue 8996)
+                let old = if merging && !of_two_kinds(&e.path(), &target) {
                     std::fs::symlink_metadata(&target).ok().map(|md| (md.dev(), md.ino()))
                 } else { None };
                 entries.push((e.path(), target, old));
@@ -514,8 +517,12 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run, mut copied: Option<&mut Vec<
                 run.fail(&target, &e);
                 continue;
             }
+            let (merges, before) = (merges(&child, &target), run.errors.len());
             if !copy_tree(&child, &target, run, copied.as_deref_mut()) {
                 return false;
+            }
+            if merging && !merges && run.errors.len() == before {
+                run.arrived.push((child, target));
             }
         }
         if !merging && let (Ok(from), Ok(to)) = (std::fs::File::open(src), std::fs::File::open(dst)) {
@@ -528,12 +535,6 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run, mut copied: Option<&mut Vec<
         }
         let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(md.mode() & 0o7777));
     } else {
-        if dst.is_dir() && !md.file_type().is_symlink() {
-            if let Err(e) = std::fs::remove_dir_all(dst) {
-                run.fail(dst, &e);
-                return true;
-            }
-        }
         match copy_file(src, dst, run) {
             Ok(true) => run.step(src),
             Ok(false) => return false,
@@ -549,9 +550,15 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run, mut copied: Option<&mut Vec<
     true
 }
 
-fn remove_any(p: &Path) -> std::io::Result<()> {
-    let md = std::fs::symlink_metadata(p)?;
-    if md.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }
+/// Whether the folder `src` goes into the folder `dst` that is there already.
+fn merges(src: &Path, dst: &Path) -> bool {
+    dst.is_dir() && std::fs::symlink_metadata(src).is_ok_and(|m| m.is_dir())
+}
+
+/// Whether one of the two is a folder and the other is not. (A folder merges through a link to a folder; a file only takes the link's place.)
+fn of_two_kinds(src: &Path, dst: &Path) -> bool {
+    let folder = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    exists(dst) && if folder(src) { !dst.is_dir() } else { folder(dst) }
 }
 
 /// Whether `a` and `b` are one item: the same name in the same folder, which a link to that folder (or a second mount of it) gives
@@ -661,19 +668,12 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
         // all the answers are applied so the remaining indices stay valid.
         let mut skip = vec![false; plan.len()];
         for ((c, r), i) in conflicts.iter().zip(answers).zip(conflict_indices) {
+            // A file never takes the place of a folder, nor a folder that of a file: both are kept, as on Windows. The folder was
+            // deleted for good before the copy began, also when the file to copy was in it (issue 8996).
+            let r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
             match r {
-                Resolve::Replace => {
-                    // A folder over a folder merges. Before removing an item of a different
-                    // kind, check that it is still the one the user agreed to replace.
-                    if c.src_dir != c.dst_dir {
-                        let replace = replacements.remove(&plan[i]);
-                        let (src, dst) = &mut plan[i];
-                        check_arrival(src, dst, replace)?;
-                        if *dst == c.dst && exists(dst) {
-                            remove_any(dst)?;
-                        }
-                    }
-                }
+                // (a folder over a folder merges)
+                Resolve::Replace => {}
                 Resolve::Skip => {
                     skip[i] = true;
                 }
@@ -711,7 +711,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     for (src, _) in &plan {
         measure(src, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new() };
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new() };
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(totals.items.max(1), 0, None);
 
@@ -729,14 +729,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
             // the same file system: a rename, at once (into an existing folder of the same name: merged below)
             if !dst.is_dir() || !src.is_dir() {
                 // A file renamed over a file replaces it in one step on Linux, so a rename that
-                // fails leaves the old file as it was; only a folder where a file goes (or the
-                // other way) has to go first, or the rename cannot work at all.
-                if exists(dst) && dst.is_dir() != src.is_dir() {
-                    if let Err(e) = remove_any(dst) {
-                        run.fail(dst, &e);
-                        continue;
-                    }
-                }
+                // fails leaves the old file as it was.
                 match std::fs::rename(src, dst) {
                     Ok(()) => {
                         let mut t = Totals::default();
@@ -768,6 +761,8 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
             None
         };
         let before = run.errors.len();
+        let merged = merges(src, dst);
+        run.arrived.clear();
         let mut copied = Vec::new();
         if !copy_tree(src, dst, &mut run, move_dir.is_some().then_some(&mut copied)) {
             return Ok(false);
@@ -790,7 +785,12 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                 }
             }
         }
-        tracker.results.lock().unwrap().push((src.clone(), dst.clone()));
+        let mut results = tracker.results.lock().unwrap();
+        if merged {
+            results.append(&mut run.arrived);
+        } else {
+            results.push((src.clone(), dst.clone()));
+        }
     }
     if !run.errors.is_empty() {
         anyhow::bail!("{} item(s) failed:\n{}", run.errors.len(), run.errors.join("\n"));
@@ -844,7 +844,7 @@ pub fn delete_permanent(paths: &[PathBuf], tracker: &Tracker) -> anyhow::Result<
     for p in paths {
         measure(p, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new() };
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new() };
     for p in paths {
         if !delete_tree(p, &mut run) {
             return Ok(false);
@@ -863,7 +863,7 @@ fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], trac
     for p in paths {
         measure(p, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new() };
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new() };
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(totals.items.max(1), 0, None);
     for p in paths {
@@ -1372,7 +1372,7 @@ mod tests {
         let to = std::fs::OpenOptions::new().write(true).open(name).unwrap();
         assert!(to.set_permissions(std::fs::Permissions::from_mode(0o644)).is_err());
         let t = tracker();
-        let mut run = Run { tracker: &t, done_items: 0, total_items: 1, done_bytes: 0, total_bytes: 5, last_report: None, errors: Vec::new() };
+        let mut run = Run { tracker: &t, done_items: 0, total_items: 1, done_bytes: 0, total_bytes: 5, last_report: None, errors: Vec::new(), arrived: Vec::new() };
         let md = std::fs::metadata(&src).unwrap();
         assert!(write_part(&src, std::fs::File::open(&src).unwrap(), to, &md, &mut run, Verify::Off).unwrap());
         assert_eq!(std::fs::read(name).unwrap(), b"hello\n");
@@ -1662,7 +1662,64 @@ mod tests {
         assert!(dst.join("inner/empty").is_dir());
         assert_eq!(std::fs::read(dst.join("b")).unwrap(), b"data");
         assert_eq!(std::fs::read_link(dst.join("link")).unwrap(), Path::new("inner/a"));
-        assert_eq!(*t.results.lock().unwrap(), [(src, dst)]);
+        let mut results = t.results.lock().unwrap().clone();
+        results.sort();
+        assert_eq!(results, ["b", "inner", "link"].map(|n| (src.join(n), dst.join(n))));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Issue 9003: Undo took the whole folder, with the files that had been in it before.
+    #[test]
+    fn a_folder_merge_notes_only_what_came_for_undo() {
+        let d = scratch("merge-undo");
+        for kind in [Transfer::Copy, Transfer::Move] {
+            let (src, out) = (d.join("docs"), d.join("out"));
+            std::fs::create_dir_all(src.join("inner")).unwrap();
+            std::fs::create_dir_all(src.join("fresh/deep")).unwrap();
+            std::fs::create_dir_all(out.join("docs/inner")).unwrap();
+            std::fs::write(src.join("new.txt"), b"new").unwrap();
+            std::fs::write(src.join("inner/new.txt"), b"new").unwrap();
+            std::fs::write(out.join("docs/old.txt"), b"old").unwrap();
+            std::fs::write(out.join("docs/inner/old.txt"), b"old").unwrap();
+            let t = tracker();
+            assert!(transfer(kind, std::slice::from_ref(&src), &out, &t).unwrap());
+            let mut results = t.results.lock().unwrap().clone();
+            results.sort();
+            assert_eq!(results, ["fresh", "inner/new.txt", "new.txt"].map(|n| (src.join(n), out.join("docs").join(n))));
+            assert!(out.join("docs/old.txt").exists() && out.join("docs/inner/old.txt").exists());
+            assert_eq!(src.exists(), kind == Transfer::Copy);
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Issue 8996: the folder was deleted for good, with the file that was to be moved out of it.
+    #[test]
+    fn a_file_and_a_folder_of_one_name_are_both_kept() {
+        let d = scratch("two-kinds");
+        std::fs::create_dir(d.join("video.mp4")).unwrap();
+        std::fs::write(d.join("video.mp4/video.mp4"), b"film").unwrap();
+        std::fs::write(d.join("video.mp4/other"), b"other").unwrap();
+        let mut t = tracker();
+        t.ask = Some(Box::new(|c| Some(vec![Resolve::Replace; c.len()])));
+        assert!(transfer(Transfer::Move, &[d.join("video.mp4/video.mp4")], &d, &t).unwrap());
+        assert_eq!(std::fs::read(d.join("video (2).mp4")).unwrap(), b"film");
+        assert_eq!(std::fs::read(d.join("video.mp4/other")).unwrap(), b"other");
+
+        // the same inside a folder that merges, both ways round
+        for p in ["src/all/a", "out/all/b"] {
+            std::fs::create_dir_all(d.join(p)).unwrap();
+            std::fs::write(d.join(p).join("in"), b"folder").unwrap();
+        }
+        std::fs::write(d.join("src/all/b"), b"file").unwrap();
+        std::fs::write(d.join("out/all/a"), b"file").unwrap();
+        assert!(transfer(Transfer::Copy, &[d.join("src/all")], &d.join("out"), &t).unwrap());
+        for p in ["a", "b (2)"] {
+            assert_eq!(std::fs::read(d.join("out/all").join(p)).unwrap(), b"file", "{p}");
+        }
+        for p in ["a (2)/in", "b/in"] {
+            assert_eq!(std::fs::read(d.join("out/all").join(p)).unwrap(), b"folder", "{p}");
+        }
         std::fs::remove_dir_all(d).unwrap();
     }
 
