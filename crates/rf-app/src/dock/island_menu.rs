@@ -508,7 +508,7 @@ fn open_now(req: MenuRequest, cx: &mut App) {
     {
         items.insert(at + 1, Item::Row(Row::ShownHere));
     }
-    if req.spot == Spot::Glass && rf_win::engine_guard::shell_present() {
+    if req.spot == Spot::Glass && crate::shell::mode().is_some_and(super::control::exit_allowed) {
         items.push(Item::Row(Row::Quit));
     }
     if let Some(ime) = &req.ime {
@@ -850,7 +850,8 @@ impl MenuView {
             Row::Quit => {
                 // the main app ends everything (`background::quit_all`); with no main app running the dock ends itself
                 std::thread::spawn(|| {
-                    if !crate::search_pipe::ask_quit() {
+                    // Explorer may have closed while the menu was open.
+                    if super::control::exit_allowed(rf_win::shellhost::mode::detect()) && !crate::search_pipe::ask_quit() {
                         super::control::stop_now();
                     }
                 });
