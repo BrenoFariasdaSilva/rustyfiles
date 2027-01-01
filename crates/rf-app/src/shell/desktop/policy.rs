@@ -9,7 +9,7 @@
 //!   (changing the Public folder asks for administrator rights, which this program never triggers);
 //! * files that come from the Public Desktop are copied, never moved out of it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rf_core::desktop::items::Origin;
 use rf_win::fileops::Transfer;
@@ -82,6 +82,16 @@ pub fn into_folder(read_only: bool, sources_public: bool, dest_public: bool, def
         return Err(Refusal::NotYours);
     }
     Ok(if sources_public { Transfer::Copy } else { default })
+}
+
+/// The files of one drop on a folder, with what is done to each part of them: when it is a move and some of them lie in the Public
+/// Desktop, only those are copied. The user's own files, dragged in the same selection, still move (issue 8728).
+pub fn parts_of_drop(default: Transfer, sources: Vec<PathBuf>, public: Option<&Path>) -> Vec<(Transfer, Vec<PathBuf>)> {
+    if default == Transfer::Copy {
+        return vec![(default, sources)];
+    }
+    let (shared, own): (Vec<PathBuf>, Vec<PathBuf>) = sources.into_iter().partition(|p| public.is_some_and(|dir| is_under(p, dir)));
+    [(default, own), (Transfer::Copy, shared)].into_iter().filter(|(_, files)| !files.is_empty()).collect()
 }
 
 /// Shortcuts to files are made in a folder (Alt or Ctrl+Shift held at the drop, issue 862): wherever a copy would be allowed, since
@@ -180,6 +190,19 @@ mod tests {
         // files from the Public Desktop are copied even when the usual rule says move
         assert_eq!(into_folder(false, true, false, Transfer::Move), Ok(Transfer::Copy));
         assert_eq!(into_folder(true, true, false, Transfer::Move), Err(Refusal::ReadOnly));
+    }
+
+    /// Issue 8728: one shortcut of the Public Desktop in the selection left the user's own files behind as well.
+    #[test]
+    fn the_users_own_files_move_when_shared_ones_are_dragged_with_them() {
+        let public = Path::new(r"C:\Users\Public\Desktop");
+        let (own, shared) = (PathBuf::from(r"C:\Users\me\Desktop\a.txt"), PathBuf::from(r"C:\Users\Public\Desktop\App.lnk"));
+        let both = vec![shared.clone(), own.clone()];
+        assert_eq!(parts_of_drop(Transfer::Move, both.clone(), Some(public)), [(Transfer::Move, vec![own.clone()]), (Transfer::Copy, vec![shared.clone()])]);
+        assert_eq!(parts_of_drop(Transfer::Copy, both.clone(), Some(public)), [(Transfer::Copy, both)], "one copy stays one operation");
+        assert_eq!(parts_of_drop(Transfer::Move, vec![shared.clone()], Some(public)), [(Transfer::Copy, vec![shared])], "never moved out");
+        assert_eq!(parts_of_drop(Transfer::Move, vec![own.clone()], Some(public)), [(Transfer::Move, vec![own.clone()])]);
+        assert_eq!(parts_of_drop(Transfer::Move, vec![own.clone()], None), [(Transfer::Move, vec![own])]);
     }
 
     /// The route that was open before: a shortcut that points at a folder is such a folder, so it follows the same function. The

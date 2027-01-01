@@ -448,8 +448,7 @@ impl CommandPalette {
 
     fn row(&self, ix: usize, icon: L, label: String, keys: SharedString, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let sel = ix == self.selected;
-        h_flex()
-            .id(("pal", ix))
+        rf_ui::a11y::option(h_flex().id(("pal", ix)), label.clone(), sel)
             .h(px(ROW_H))
             .flex_shrink_0()
             .px_3()

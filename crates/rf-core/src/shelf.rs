@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default, Clone)]
 pub struct Shelf {
     items: Vec<PathBuf>,
+    /// Each item's [`key`], in the same order, made once when the item is added: comparing
+    /// against the shelf never remakes the key of everything already on it.
+    keys: Vec<String>,
     /// The marked rows (as [`key`]s), and the one a Shift+click counts from.
     selected: HashSet<String>,
     anchor: Option<String>,
@@ -22,8 +25,9 @@ pub enum Pick {
     Range,
 }
 
+/// The key the rest of the app compares paths by. On a Linux disk "README" and "readme" are two files (#8588).
 fn key(p: &Path) -> String {
-    p.to_string_lossy().to_lowercase()
+    crate::navtree::norm(p)
 }
 
 impl Shelf {
@@ -38,25 +42,54 @@ impl Shelf {
     }
     pub fn contains(&self, p: &Path) -> bool {
         let k = key(p);
-        self.items.iter().any(|i| key(i) == k)
+        self.keys.iter().any(|i| *i == k)
     }
     /// Adds paths not already on the shelf; returns how many were added.
     pub fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> usize {
-        let before = self.items.len();
+        let paths: Vec<PathBuf> = paths.into_iter().collect();
+        // (a few paths: comparing their keys with the stored ones is cheaper than hashing the shelf)
+        if paths.len() <= 16 {
+            let before = self.items.len();
+            for p in paths {
+                let k = key(&p);
+                if !self.keys.contains(&k) {
+                    self.items.push(p);
+                    self.keys.push(k);
+                }
+            }
+            return self.items.len() - before;
+        }
+        let on_shelf: HashSet<&str> = self.keys.iter().map(String::as_str).collect();
+        let mut added: HashSet<String> = HashSet::new();
+        let mut fresh: Vec<(PathBuf, String)> = Vec::new();
         for p in paths {
-            if !self.contains(&p) {
-                self.items.push(p);
+            let k = key(&p);
+            if !on_shelf.contains(k.as_str()) && added.insert(k.clone()) {
+                fresh.push((p, k));
             }
         }
-        self.items.len() - before
+        let count = fresh.len();
+        for (p, k) in fresh {
+            self.items.push(p);
+            self.keys.push(k);
+        }
+        count
     }
     pub fn remove(&mut self, p: &Path) {
         let k = key(p);
-        self.items.retain(|i| key(i) != k);
+        let items = std::mem::take(&mut self.items);
+        let keys = std::mem::take(&mut self.keys);
+        for (i, ik) in items.into_iter().zip(keys) {
+            if ik != k {
+                self.items.push(i);
+                self.keys.push(ik);
+            }
+        }
         self.selected.remove(&k);
     }
     pub fn clear(&mut self) {
         self.items.clear();
+        self.keys.clear();
         self.deselect();
     }
     pub fn is_selected(&self, p: &Path) -> bool {
@@ -71,7 +104,7 @@ impl Shelf {
     }
     pub fn select(&mut self, p: &Path, pick: Pick) {
         let k = key(p);
-        let at = |k: &str| self.items.iter().position(|i| key(i) == k);
+        let at = |k: &str| self.keys.iter().position(|i| i == k);
         let Some(to) = at(&k) else { return };
         match pick {
             Pick::Only => self.selected = HashSet::from([k.clone()]),
@@ -83,7 +116,7 @@ impl Shelf {
             Pick::Range => {
                 // (the anchor stays, so the next Shift+click counts from the same row)
                 let from = self.anchor.as_deref().and_then(at).unwrap_or(to);
-                self.selected = self.items[from.min(to)..=from.max(to)].iter().map(|i| key(i)).collect();
+                self.selected = self.keys[from.min(to)..=from.max(to)].iter().cloned().collect();
                 if self.anchor.is_some() {
                     return;
                 }
@@ -97,19 +130,23 @@ impl Shelf {
         if !self.is_selected(grabbed) {
             return vec![grabbed.to_path_buf()];
         }
-        let mut out: Vec<PathBuf> = self.items.iter().filter(|i| self.is_selected(i)).cloned().collect();
+        let mut out: Vec<PathBuf> = self.items.iter().zip(&self.keys).filter(|(_, k)| self.selected.contains(*k)).map(|(i, _)| i.clone()).collect();
         let k = key(grabbed);
-        if let Some(at) = out.iter().position(|i| key(i) == k) {
-            out.rotate_left(at);
+        if let Some(at) = self.keys.iter().position(|i| *i == k) {
+            // (the grabbed row's place among the marked rows, not among all of them)
+            let marked_before = self.keys[..at].iter().filter(|i| self.selected.contains(*i)).count();
+            out.rotate_left(marked_before);
         }
         out
     }
     /// After a move: replaces moved items with their new locations.
     pub fn relocate(&mut self, from: &Path, to: &Path) {
         let k = key(from);
-        for i in &mut self.items {
-            if key(i) == k {
+        let mut to_key: Option<String> = None;
+        for (i, ik) in self.items.iter_mut().zip(&mut self.keys) {
+            if *ik == k {
                 *i = to.to_path_buf();
+                *ik = to_key.get_or_insert_with(|| key(to)).clone();
             }
         }
     }
@@ -129,6 +166,18 @@ mod tests {
         assert_eq!(s.len(), 2);
         s.relocate(Path::new(r"C:\c"), Path::new(r"D:\c"));
         assert!(s.contains(Path::new(r"d:\C")));
+    }
+
+    #[test]
+    fn keys_stay_with_their_items() {
+        let mut s = Shelf::default();
+        assert_eq!(s.add([PathBuf::from(r"C:\a"), PathBuf::from(r"c:\A"), PathBuf::from(r"C:\b")]), 2, "a duplicate inside one batch");
+        s.relocate(Path::new(r"C:\a"), Path::new(r"D:\a"));
+        assert_eq!(s.add([PathBuf::from(r"d:\A")]), 0, "the moved item is found by its new key");
+        s.remove(Path::new(r"C:\B"));
+        assert_eq!(s.items(), &[PathBuf::from(r"D:\a")]);
+        s.clear();
+        assert_eq!(s.add([PathBuf::from(r"D:\a")]), 1, "clearing forgets the keys too");
     }
 
     fn shelf_of(names: &[&str]) -> Shelf {
@@ -158,6 +207,19 @@ mod tests {
         s.deselect();
         s.select(Path::new("c"), Pick::Range);
         assert_eq!(marked(&s), ["c"], "nothing to count from: the row itself");
+    }
+
+    /// #8588: only the first of the two went on the shelf, so the second was missing from what was copied.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_differ_in_letter_case_are_two_items_on_linux() {
+        let (upper, lower) = (Path::new("/home/ana/README"), Path::new("/home/ana/readme"));
+        let mut s = Shelf::default();
+        assert_eq!(s.add([upper.to_path_buf(), lower.to_path_buf(), upper.to_path_buf()]), 2);
+        s.select(lower, Pick::Only);
+        assert_eq!(s.dragged_with(lower), [lower]);
+        s.remove(lower);
+        assert_eq!(s.items(), [upper]);
     }
 
     #[test]

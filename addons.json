@@ -241,7 +241,7 @@
     {
       "id": "rustyisland",
       "name": "rustyisland",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "license": "MIT",
       "by": "community",
       "author": "CHEYCKIT",
@@ -250,9 +250,9 @@
       "icon": "https://raw.githubusercontent.com/CHEYCKIT/rustyisland/main/assets/rustyisland.svg",
       "files": {
         "x64": {
-          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v1.0.4/rustyisland-1.0.4-x64.zip",
-          "sha256": "ef7a5af0280e0499ebc74f14847380c0f60fa6e8925a65dbb2c662d59f71125f",
-          "size": 7245691
+          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v1.0.5/rustyisland-1.0.5-x64.zip",
+          "sha256": "04280714283f8832b6723e35f2e153f84b3ee9da67287d6c47cd8517a2087bb6",
+          "size": 7250074
         }
       },
       "summary": "A notch at the top of the screen: Windows notifications, music controls and a clipboard history",
@@ -370,7 +370,7 @@
     {
       "id": "rustygroups",
       "name": "RustyGroups",
-      "version": "0.11.0",
+      "version": "0.13.0",
       "license": "MIT",
       "by": "community",
       "author": "k1rkman",
@@ -378,35 +378,35 @@
       "source": "https://github.com/k1rkman/rustygroups",
       "files": {
         "x64": {
-          "url": "https://github.com/k1rkman/rustygroups/releases/download/v0.11.0/rustygroups-0.11.0-x64.zip",
-          "sha256": "5898d172a0d61114eae8921dc5c3006b880d3228fc396c4ce7dae4e46df41b9e",
-          "size": 603521
+          "url": "https://github.com/k1rkman/rustygroups/releases/download/v0.13.0/rustygroups-0.13.0-x64.zip",
+          "sha256": "54bb451a33d9308ca4297a36288ed3b6eb4a731c9210e2dcd351f40904c57c14",
+          "size": 820846
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/k1rkman/rustygroups/releases/download/v0.11.0/rustygroups-256.png",
+      "icon": "https://github.com/k1rkman/rustygroups/releases/download/v0.13.0/rustygroups-256.png",
       "summary": "Named zones that group the icons of your desktop, or show a folder",
-      "description": "Named zones on the desktop that group its shortcuts, files and system icons, or show a folder. Grouped files stay in the Desktop folder: a zone only hides them on the desktop while it shows them, and they are back when it closes. Each zone has its own name, opacity and place, sticks to the screen's edges and to other zones, can roll up to its title and can stay hidden until the pointer comes over it. Icons have the size of the desktop's and go in the order you drag them to; pictures and documents show their thumbnail, except files that are only in the cloud, so that nothing is downloaded. Zones stay just above the desktop of rustyfiles (or Explorer) and under every window, also after Win+D. The zones follow rustyfiles' look while they run: theme, colours, accent, font, text size, language (English, German, Korean, Romanian, Simplified Chinese or a local language pack) and window material, HyperGlass included; for the glass they read the picture of the screen, which is only drawn, never kept or sent. It uses no network.",
-      "usage": "Install it, then Open it: a first, empty zone shows. Drag icons from the desktop into it; This PC, the Recycle Bin and the shortcuts of all users are under right click, Add from the desktop. Drag the title to move a zone and the edges to size it; double click the title to roll it up. Right click has everything else: new zone, rename, opacity, show a folder, start with Windows (off until you turn it on) and close. Open again shows where hidden zones are. A shortcut of all users needs the administrator's consent once. Settings are in %APPDATA%\\rustygroups.",
+      "description": "Named zones on the desktop that group its shortcuts, files and system icons, or show a folder. Grouped files stay in the Desktop folder: a zone only hides them on the desktop while it shows them, and they are back when it closes. Each zone has its own name, opacity and place, sticks to the screen's edges, the taskbar and other zones, can be locked, can roll up to its title and can stay hidden until the pointer comes over it. How fast zones move, open and close can be chosen, and a rolled up zone can be fainter. A keyboard shortcut, off until you choose one, shows all zones above the programs for a moment. Icons have the size of the desktop's and go in the order you drag them to; pictures and documents show their thumbnail, except files that are only in the cloud, so that nothing is downloaded. A zone can also be a list or a table with details, have its own colours and be saved and restored with the others. An item has the menu of rustyfiles or Windows and the usual keys; Delete sends the file to the Recycle Bin. While installed, it adds New zone to the menu of the Windows desktop (in your own part of the registry); Remove takes it away. Zones stay just above the desktop of rustyfiles (or Explorer) and under every window, also after Win+D. The zones follow rustyfiles' look while they run: theme, colours, accent, font, text size, language (English, German, Korean, Romanian, Simplified Chinese or a local language pack) and window material, HyperGlass included; for the glass they read the picture of the screen, which is only drawn, never kept or sent. It uses no network.",
+      "usage": "Install it, then Open it: a first, empty zone shows. Drag icons from the desktop into it; This PC, the Recycle Bin and the shortcuts of all users are under right click on the title, Add from the desktop. Drag the title to move a zone and the edges to size it; double click the title to roll it up. Right click on the title has everything else: settings, new zone, rename, show a folder, start with Windows (off until you turn it on) and close. Open again shows where hidden zones are. Settings has a shortcut that brings the zones to the front. A shortcut of all users needs the administrator's consent once. Settings are in %APPDATA%\\rustygroups.",
       "screenshots": [
-        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.11.0/assets/zones.png",
-        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.11.0/assets/look.png"
+        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.13.0/assets/zones.png",
+        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.13.0/assets/look.png"
       ],
       "locales": {
         "zh-Hans": {
           "summary": "桌面图标分区整理工具：支持自定义命名分组，或直接在桌面展示指定文件夹",
-          "description": "在桌面上创建自定义分区，用于分组收纳快捷方式、文件与系统图标，或直接展示某个文件夹的内容。分组后的文件仍留在“桌面”文件夹中：分区只是在显示时将它们在原桌面隐藏，关闭分区后即恢复原位。每个分区可独立设置名称、透明度与位置，支持吸附屏幕边缘及其他分区、双击标题栏卷起，以及鼠标移入前自动隐藏。图标大小与桌面一致，并按你的拖放顺序排列；图片和文档会显示缩略图，仅存储在云端的文件除外，以免触发下载。\n\n分区始终位于 rustyfiles（或文件资源管理器）桌面之上、其他所有窗口之下，按下 Win+D 显示桌面后依然保持可见。运行时会实时同步 rustyfiles 的外观：主题、配色、主题色、字体、字号、语言（英语、德语、韩语、罗马尼亚语、简体中文或本地语言包）及窗口材质（含 HyperGlass；毛玻璃效果仅实时读取当前屏幕画面用于绘制，绝不保存或上传）。完全不联网。",
-          "usage": "安装后点击“打开”即可看到第一个空分区。将桌面图标拖入即可收纳；“此电脑”“回收站”及所有用户共享的快捷方式可通过右键“从桌面添加”加入。拖动标题栏可移动分区，拖动边缘可调整大小，双击标题栏可卷起。右键菜单包含其余全部操作：新建分区、重命名、透明度、显示文件夹、随 Windows 启动（默认关闭）与关闭。再次点击“打开”可显示已隐藏的分区。添加所有用户共享的快捷方式时，需授予一次管理员权限。配置文件位于 %APPDATA%\\rustygroups。"
+          "description": "在桌面上创建自定义分区，用于分组收纳快捷方式、文件与系统图标，或直接展示某个文件夹的内容。分组后的文件仍留在“桌面”文件夹中：分区只是在显示时将它们在原桌面隐藏，关闭分区后即恢复原位。每个分区可独立设置名称、透明度与位置，支持吸附屏幕边缘、任务栏及其他分区，可锁定、双击标题栏卷起，以及鼠标移入前自动隐藏。可选择分区的动画速度以及展开和收起的延迟，卷起的分区也可以更透明。可设置快捷键（默认关闭），将所有分区暂时显示在其他程序之上。图标大小与桌面一致，并按你的拖放顺序排列；图片和文档会显示缩略图，仅存储在云端的文件除外，以免触发下载。分区也可以显示为列表或详细信息表格，使用单独的配色，并与其他分区一起备份和还原。右键单击项目会打开 rustyfiles 或 Windows 的菜单，也可使用常用快捷键；按 Delete 会将文件移到回收站。安装期间会在 Windows 桌面的右键菜单中添加“新建分组”（写入当前用户的注册表），移除加载项时会一并删除。\n\n分区始终位于 rustyfiles（或文件资源管理器）桌面之上、其他所有窗口之下，按下 Win+D 显示桌面后依然保持可见。运行时会实时同步 rustyfiles 的外观：主题、配色、主题色、字体、字号、语言（英语、德语、韩语、罗马尼亚语、简体中文或本地语言包）及窗口材质（含 HyperGlass；毛玻璃效果仅实时读取当前屏幕画面用于绘制，绝不保存或上传）。完全不联网。",
+          "usage": "安装后点击“打开”即可看到第一个空分区。将桌面图标拖入即可收纳；“此电脑”“回收站”及所有用户共享的快捷方式可通过右键单击标题栏，选择“从桌面添加”加入。拖动标题栏可移动分区，拖动边缘可调整大小，双击标题栏可卷起。右键单击标题栏可进行其余全部操作：设置、新建分区、重命名、显示文件夹、随 Windows 启动（默认关闭）与关闭。再次点击“打开”可显示已隐藏的分区。在“设置”中可选择将分区显示到最前的快捷键。添加所有用户共享的快捷方式时，需授予一次管理员权限。配置文件位于 %APPDATA%\\rustygroups。"
         },
         "ko-KR": {
           "summary": "바탕 화면 아이콘을 그룹화하거나 폴더를 표시하는 이름이 있는 영역",
-          "description": "바탕 화면의 바로 가기, 파일, 시스템 아이콘을 그룹으로 묶거나 폴더를 표시하는 영역입니다. 그룹화된 파일은 바탕 화면 폴더에 남습니다. 영역이 파일을 표시하는 동안에만 바탕 화면에서 숨겨지며 영역을 닫으면 다시 나타납니다. 영역마다 이름, 불투명도 및 위치를 설정할 수 있으며, 화면 가장자리 및 다른 영역에 자동으로 맞출 수 있습니다. 제목만 표시하도록 접거나 포인터를 올릴 때까지 숨길 수 있습니다. 아이콘 크기는 바탕 화면과 동일하며 끌어 놓은 순서로 정렬됩니다. 사진과 문서는 미리 보기로 표시되며, 클라우드에만 있는 파일은 다운로드되지 않도록 아이콘으로 표시됩니다. 영역은 Win+D를 누른 후에도 rustyfiles(또는 Explorer)의 바탕 화면 바로 위, 모든 창 아래에 유지됩니다. 실행 중 rustyfiles의 테마, 색상, 강조 색, 글꼴, 텍스트 크기, 언어(영어, 독일어, 한국어, 루마니아어, 중국어 간체 또는 로컬 언어 팩), HyperGlass를 포함한 창 배경 효과를 따릅니다. 유리 효과에 사용하는 화면 이미지는 화면에 그리기만 하며 저장하거나 전송하지 않습니다. 네트워크를 사용하지 않습니다.",
-          "usage": "설치 후 열기를 누르면 첫 번째 빈 영역이 나타납니다. 바탕 화면 아이콘을 영역에 끌어 놓으세요. 내 PC, 휴지통 및 모든 사용자의 바로 가기는 마우스 오른쪽 버튼을 클릭한 뒤 바탕 화면에서 추가 메뉴에서 찾을 수 있습니다. 제목을 끌어 이동하고 가장자리를 끌어 크기를 조절하세요. 제목을 두 번 클릭하면 접힙니다. 마우스 오른쪽 버튼 메뉴에서 새 영역, 이름 바꾸기, 불투명도, 폴더 표시, Windows와 함께 시작(직접 켤 때까지 꺼짐), 닫기를 사용할 수 있습니다. 다시 열기를 누르면 숨겨진 영역을 찾을 수 있습니다. 모든 사용자의 바로 가기를 추가하려면 관리자 동의가 한 번 필요합니다. 설정은 %APPDATA%\\rustygroups에 저장됩니다."
+          "description": "바탕 화면의 바로 가기, 파일, 시스템 아이콘을 그룹으로 묶거나 폴더를 표시하는 영역입니다. 그룹화된 파일은 바탕 화면 폴더에 남습니다. 영역이 파일을 표시하는 동안에만 바탕 화면에서 숨겨지며 영역을 닫으면 다시 나타납니다. 영역마다 이름, 불투명도 및 위치를 설정할 수 있으며, 화면 가장자리, 작업 표시줄 및 다른 영역에 자동으로 맞추고 잠글 수 있습니다. 제목만 표시하도록 접거나 포인터를 올릴 때까지 숨길 수 있습니다. 영역의 애니메이션 속도와 펼치고 접는 지연 시간을 선택할 수 있으며, 접은 영역을 더 투명하게 표시할 수 있습니다. 단축키(선택할 때까지 꺼짐)를 사용하면 모든 영역을 잠시 다른 프로그램 위에 표시할 수 있습니다. 아이콘 크기는 바탕 화면과 동일하며 끌어 놓은 순서로 정렬됩니다. 사진과 문서는 미리 보기로 표시되며, 클라우드에만 있는 파일은 다운로드되지 않도록 아이콘으로 표시됩니다. 영역을 목록이나 자세히 보기로 표시하고, 영역마다 색을 지정하고, 모든 영역을 함께 백업하고 복원할 수 있습니다. 항목에는 rustyfiles 또는 Windows의 메뉴와 일반적인 단축키를 사용할 수 있으며, Delete 키를 누르면 파일이 휴지통으로 이동합니다. 설치되어 있는 동안 Windows 바탕 화면 메뉴에 새 구역 항목을 추가하며(현재 사용자의 레지스트리), 제거하면 함께 삭제됩니다. 영역은 Win+D를 누른 후에도 rustyfiles(또는 Explorer)의 바탕 화면 바로 위, 모든 창 아래에 유지됩니다. 실행 중 rustyfiles의 테마, 색상, 강조 색, 글꼴, 텍스트 크기, 언어(영어, 독일어, 한국어, 루마니아어, 중국어 간체 또는 로컬 언어 팩), HyperGlass를 포함한 창 배경 효과를 따릅니다. 유리 효과에 사용하는 화면 이미지는 화면에 그리기만 하며 저장하거나 전송하지 않습니다. 네트워크를 사용하지 않습니다.",
+          "usage": "설치 후 열기를 누르면 첫 번째 빈 영역이 나타납니다. 바탕 화면 아이콘을 영역에 끌어 놓으세요. 내 PC, 휴지통 및 모든 사용자의 바로 가기는 제목을 마우스 오른쪽 버튼으로 클릭한 뒤 바탕 화면에서 추가 메뉴에서 찾을 수 있습니다. 제목을 끌어 이동하고 가장자리를 끌어 크기를 조절하세요. 제목을 두 번 클릭하면 접힙니다. 제목의 마우스 오른쪽 버튼 메뉴에서 설정, 새 영역, 이름 바꾸기, 폴더 표시, Windows와 함께 시작(직접 켤 때까지 꺼짐), 닫기를 사용할 수 있습니다. 다시 열기를 누르면 숨겨진 영역을 찾을 수 있습니다. 설정에서 영역을 맨 앞으로 가져오는 단축키를 선택할 수 있습니다. 모든 사용자의 바로 가기를 추가하려면 관리자 동의가 한 번 필요합니다. 설정은 %APPDATA%\\rustygroups에 저장됩니다."
         },
         "fr-FR": {
           "summary": "Des zones nommées qui regroupent les icônes de votre Bureau ou affichent un dossier",
-          "description": "Des zones nommées sur le Bureau qui regroupent ses raccourcis, ses fichiers et ses icônes système, ou affichent un dossier. Les fichiers regroupés restent dans le dossier Bureau : une zone ne fait que les masquer sur le Bureau tant qu’elle les affiche, et ils réapparaissent à sa fermeture. Chaque zone a son nom, son opacité et son emplacement, s’aimante aux bords de l’écran et aux autres zones, peut s’enrouler sur son titre et peut rester masquée jusqu’à ce que le pointeur passe dessus. Les icônes ont la taille de celles du Bureau et se rangent dans l’ordre où vous les faites glisser ; les images et les documents affichent leur miniature, sauf les fichiers qui ne sont que dans le cloud, pour que rien ne soit téléchargé. Les zones restent juste au-dessus du Bureau de rustyfiles (ou de l’Explorateur) et sous toutes les fenêtres, même après Win+D. Les zones suivent l’apparence de rustyfiles pendant qu’elles sont actives : thème, couleurs, couleur d’accentuation, police, taille du texte, langue (anglais, allemand, coréen, roumain, chinois simplifié ou un pack de langue local) et matériau de fenêtre, HyperGlass compris ; pour l’effet de verre, elles lisent l’image de l’écran, qui est seulement dessinée, jamais conservée ni envoyée. Elles n’utilisent pas le réseau.",
-          "usage": "Installez-le, puis cliquez sur Ouvrir : une première zone vide apparaît. Faites-y glisser des icônes depuis le Bureau ; Ce PC, la Corbeille et les raccourcis de tous les utilisateurs se trouvent dans le menu du clic droit, sous « Add from the desktop ». Faites glisser le titre pour déplacer une zone et les bords pour la redimensionner ; double-cliquez sur le titre pour l’enrouler. Le clic droit donne accès à tout le reste : nouvelle zone, renommer, opacité, afficher un dossier, lancer avec Windows (désactivé tant que vous ne l’activez pas) et fermer. Cliquer de nouveau sur Ouvrir montre où se trouvent les zones masquées. Un raccourci de tous les utilisateurs nécessite une fois l’accord de l’administrateur. Les paramètres se trouvent dans %APPDATA%\\rustygroups."
+          "description": "Des zones nommées sur le Bureau qui regroupent ses raccourcis, ses fichiers et ses icônes système, ou affichent un dossier. Les fichiers regroupés restent dans le dossier Bureau : une zone ne fait que les masquer sur le Bureau tant qu’elle les affiche, et ils réapparaissent à sa fermeture. Chaque zone a son nom, son opacité et son emplacement, s’aimante aux bords de l’écran, à la barre des tâches et aux autres zones, peut être verrouillée, peut s’enrouler sur son titre et peut rester masquée jusqu’à ce que le pointeur passe dessus. La vitesse à laquelle les zones bougent, s’ouvrent et se ferment peut être choisie, et une zone enroulée peut être plus transparente. Un raccourci clavier, désactivé tant que vous n’en choisissez pas, affiche un moment toutes les zones au-dessus des programmes. Les icônes ont la taille de celles du Bureau et se rangent dans l’ordre où vous les faites glisser ; les images et les documents affichent leur miniature, sauf les fichiers qui ne sont que dans le cloud, pour que rien ne soit téléchargé. Une zone peut aussi être une liste ou un tableau avec des détails, avoir ses propres couleurs et être sauvegardée et restaurée avec les autres. Un élément a le menu de rustyfiles ou de Windows et les raccourcis clavier habituels ; Suppr envoie le fichier dans la Corbeille. Tant que l’extension est installée, elle ajoute « New zone » au menu du Bureau de Windows (dans votre partie du Registre) ; la retirer l’enlève. Les zones restent juste au-dessus du Bureau de rustyfiles (ou de l’Explorateur) et sous toutes les fenêtres, même après Win+D. Les zones suivent l’apparence de rustyfiles pendant qu’elles sont actives : thème, couleurs, couleur d’accentuation, police, taille du texte, langue (anglais, allemand, coréen, roumain, chinois simplifié ou un pack de langue local) et matériau de fenêtre, HyperGlass compris ; pour l’effet de verre, elles lisent l’image de l’écran, qui est seulement dessinée, jamais conservée ni envoyée. Elles n’utilisent pas le réseau.",
+          "usage": "Installez-le, puis cliquez sur Ouvrir : une première zone vide apparaît. Faites-y glisser des icônes depuis le Bureau ; Ce PC, la Corbeille et les raccourcis de tous les utilisateurs se trouvent dans le menu du clic droit sur le titre, sous « Add from the desktop ». Faites glisser le titre pour déplacer une zone et les bords pour la redimensionner ; double-cliquez sur le titre pour l’enrouler. Le clic droit sur le titre donne accès à tout le reste : paramètres, nouvelle zone, renommer, afficher un dossier, lancer avec Windows (désactivé tant que vous ne l’activez pas) et fermer. Cliquer de nouveau sur Ouvrir montre où se trouvent les zones masquées. Les paramètres proposent un raccourci qui amène les zones au premier plan. Un raccourci de tous les utilisateurs nécessite une fois l’accord de l’administrateur. Les paramètres se trouvent dans %APPDATA%\\rustygroups."
         }
       }
     },
@@ -673,7 +673,7 @@
     {
       "id": "brimsy",
       "name": "Brimsy",
-      "version": "0.11.2",
+      "version": "0.11.3",
       "license": "MIT",
       "by": "community",
       "author": "LucasDelcloo",
@@ -681,18 +681,18 @@
       "source": "https://github.com/LucasDelcloo/brimsy",
       "files": {
         "x64": {
-          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.2/brimsy-0.11.2-x64.zip",
-          "sha256": "cd71ef24582eeaf380687aabfbf18eaa5ae580055a1ab4985eefb2448e322842",
-          "size": 3204423
+          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.3/brimsy-0.11.3-x64.zip",
+          "sha256": "d46f5ced97f2142b9a4ef0778da8cf8fb1cb1aca1d27f9bf27488dd8ef8d400c",
+          "size": 3270259
         },
         "arm64": {
-          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.2/brimsy-0.11.2-arm64.zip",
-          "sha256": "54686e321567f11dd75cce768ac89939272cf2e67e6c33323884a9ce0fb246e8",
-          "size": 2984895
+          "url": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.3/brimsy-0.11.3-arm64.zip",
+          "sha256": "8e92cec29b40a501d1fac342bd13602b353779a164f176466ef785814da06dcb",
+          "size": 3044796
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.2/brimsy-256.png",
+      "icon": "https://github.com/LucasDelcloo/brimsy/releases/download/v0.11.3/brimsy-256.png",
       "summary": "A living notch with mascots: music and lyrics, clipboard, timers, to-dos, a file shelf, system HUDs and what your AI helpers are doing",
       "description": "A notch at the top edge of the screen that opens when you hover it. Music shows the cover, controls, volume and synced lyrics, looked up on LRCLIB only when you open them. A video, also one in the browser, shows its thumbnail, 10 seconds back and forward and a button that brings its window to the front. The clipboard history keeps the text and the images you copy, with pins; copies that password managers mark as private are never recorded, and it is gone when Brimsy closes unless you choose to keep it. There is a Pomodoro timer, a water reminder, to-dos with a month planner, a shelf where you drop files to carry them and where new downloads land until you switch that off, the battery of your wireless devices, and HUDs for volume, brightness, Caps Lock and keyboard language. Ten mascots can live on the closed notch, in the colors and with the names you give them. Connect Claude Code, Codex, Cursor, GitHub Copilot or another AI helper in its Settings, and a mascot shows what each one is doing and tells you when it is done or needs you. An Agents page, off until you turn it on, shows how full their conversations are, the limits of your plan and the tokens used. If you switch it on, the top row of the open notch is a taskbar with Start, a search field, the system icons, a clock and the notifications, and the network, sound, battery and calendar open right in the notch. App notifications can appear there too: that keeps the Do not disturb of Windows on until you switch it off, close Brimsy or remove it. It hides while a program is full screen. It follows the theme, colors, font, text size, backdrop and language of rustyfiles at once; with HyperGlass, its Settings window is drawn with it. Nothing leaves the PC but the lyrics lookups and, if you switch them on, fetching the calendars whose address you add and Claude Code asking for its own limits. Brimsy runs without administrator rights; only turning the 80 % charge limit of some Acer laptops on or off asks for them, each time. In English, Spanish, Dutch, German, French and Simplified Chinese.",
       "usage": "Install it, then Open it. The first time it asks, on the notch, whether to start with Windows; nothing is set until you answer. Hover the top edge of the screen; the wheel, a two-finger swipe or the dots change pages. Open again (or run brimsy.exe --settings) for Settings; brimsy.exe --quit closes it. Pressing Open after an update replaces the running version. It never updates itself: rustyfiles does. Remove also takes away its start with Windows and its links to AI helpers. Settings and data stay in %APPDATA%\\Brimsy.",
@@ -814,7 +814,7 @@
     {
       "id": "obriva",
       "name": "Obriva",
-      "version": "0.1.2",
+      "version": "0.2.7",
       "license": "MIT",
       "by": "community",
       "author": "ItsJhonAlex",
@@ -822,26 +822,26 @@
       "source": "https://github.com/ItsJhonAlex/Obriva",
       "files": {
         "x64": {
-          "url": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.1.2/obriva-windows-x64.zip",
-          "sha256": "88f83f4e76bbd1c579141c08f61fbc79dcacb5202448c78d2667bee4711d7358",
-          "size": 4833607
+          "url": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.2.7/obriva-windows-x64.zip",
+          "sha256": "96b6afdcdf93e15c80a1869ad7824194cf153cea4e720cb65d88f8a13163e973",
+          "size": 6457696
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.1.2/obriva.png",
-      "summary": "A local task workspace with spaces, projects, checklists, and Kanban boards.",
-      "description": "Obriva keeps spaces, projects, checklists, and Kanban boards in a local SQLite database. It follows the rustyfiles look while it runs: theme, colours, accent, font, text size, language, and window material. Existing TaskFlow data under %APPDATA%\\TaskFlow is copied into %APPDATA%\\Obriva on first launch. It sends nothing over the network.",
-      "usage": "Install it, then Open it. Create a space, add a project, and switch between Checklist and Kanban. Right-click the sidebar to collapse it or move it to another side. Data stays in %APPDATA%\\Obriva.",
+      "icon": "https://github.com/ItsJhonAlex/Obriva/releases/download/v0.2.7/obriva.png",
+      "summary": "A local planner for tasks, projects, Kanban boards, a calendar and appointments, with reminders.",
+      "description": "Obriva is a personal planner that keeps everything in a local SQLite database on your PC. Organize your work into spaces and projects, and view each project as a checklist or a Kanban board. Tasks can have priorities, due dates, tags, subtasks and repetition. Today shows what is overdue and what is coming up, the monthly calendar shows your tasks and timed appointments, and Windows notifications remind you before each appointment. Ctrl+K searches everything and runs commands, and Ctrl+Z undoes changes. It follows the rustyfiles look: theme, colours, accent, font, text size, language and window material. It saves a backup every day, and you can optionally let an assistant such as Cursor or Claude work with your data through MCP. It sends nothing over the network.",
+      "usage": "Install it, then Open it. Create a space, add a project, and add tasks with Ctrl+N. Switch between Checklist and Kanban, or open Today (Ctrl+Shift+T) and Calendar (Ctrl+Shift+C). Settings (Ctrl+,) holds the language, theme, backups and assistant access. Data stays in %APPDATA%\\Obriva.",
       "locales": {
         "zh-Hans": {
-          "summary": "本地任务工作区，支持空间、项目、清单和看板",
-          "description": "Obriva 将空间、项目、清单和看板保存在本地 SQLite 数据库中。运行时跟随 rustyfiles 外观：主题、颜色、强调色、字体、字号、语言和窗口材质。首次启动时会把 %APPDATA%\\TaskFlow 中已有的 TaskFlow 数据复制到 %APPDATA%\\Obriva。不向网络发送任何数据。",
-          "usage": "安装后点击“打开”。创建空间、添加项目，并在“清单”与“看板”间切换。右键侧边栏可折叠或移到另一侧。数据保存在 %APPDATA%\\Obriva。"
+          "summary": "本地规划工具，支持任务、项目、看板、日历和日程，并带有提醒",
+          "description": "Obriva 是一款个人规划工具，所有内容都保存在电脑上的本地 SQLite 数据库中。你可以把工作整理到空间和项目中，并以清单或看板查看每个项目。任务可以设置优先级、截止日期、标签、子任务和重复。“今天”显示已逾期和即将到来的事项，月历显示任务和定时日程，Windows 通知会在每个日程前提醒你。Ctrl+K 可搜索全部内容并运行命令，Ctrl+Z 可撤销更改。它跟随 rustyfiles 外观：主题、颜色、强调色、字体、字号、语言和窗口材质。它每天保存一次备份，你也可以选择允许 Cursor 或 Claude 等助手通过 MCP 处理你的数据。不向网络发送任何数据。",
+          "usage": "安装后点击“打开”。创建空间、添加项目，并用 Ctrl+N 添加任务。在“清单”与“看板”间切换，或打开“今天”（Ctrl+Shift+T）和“日历”（Ctrl+Shift+C）。“设置”（Ctrl+,）包含语言、主题、备份和助手访问。数据保存在 %APPDATA%\\Obriva。"
         },
         "fr-FR": {
-          "summary": "Un espace de travail local pour vos tâches, avec des espaces, des projets, des listes de contrôle et des tableaux Kanban.",
-          "description": "Obriva conserve les espaces, les projets, les listes de contrôle et les tableaux Kanban dans une base de données SQLite locale. Il suit l’apparence de rustyfiles pendant son exécution : thème, couleurs, couleur d’accentuation, police, taille du texte, langue et matériau des fenêtres. Les données TaskFlow existantes sous %APPDATA%\\TaskFlow sont copiées dans %APPDATA%\\Obriva au premier lancement. Il n’envoie rien sur le réseau.",
-          "usage": "Installez-le, puis choisissez Ouvrir. Créez un espace, ajoutez un projet et passez de « Checklist » à « Kanban ». Faites un clic droit sur la barre latérale pour la réduire ou la déplacer d’un autre côté. Les données restent dans %APPDATA%\\Obriva."
+          "summary": "Un planificateur local pour les tâches, les projets, les tableaux Kanban, un calendrier et des rendez-vous, avec des rappels.",
+          "description": "Obriva est un planificateur personnel qui conserve tout dans une base de données SQLite locale sur votre PC. Organisez votre travail en espaces et en projets, et affichez chaque projet sous forme de liste de contrôle ou de tableau Kanban. Les tâches peuvent avoir des priorités, des dates d’échéance, des étiquettes, des sous-tâches et une répétition. Aujourd’hui affiche ce qui est en retard et ce qui arrive, le calendrier mensuel affiche vos tâches et vos rendez-vous horaires, et les notifications Windows vous rappellent chaque rendez-vous à l’avance. Ctrl+K permet de tout rechercher et d’exécuter des commandes, et Ctrl+Z annule les modifications. Il suit l’apparence de rustyfiles : thème, couleurs, couleur d’accentuation, police, taille du texte, langue et matériau des fenêtres. Il enregistre une sauvegarde chaque jour, et vous pouvez, si vous le souhaitez, autoriser un assistant tel que Cursor ou Claude à travailler avec vos données via MCP. Il n’envoie rien sur le réseau.",
+          "usage": "Installez-le, puis choisissez Ouvrir. Créez un espace, ajoutez un projet et ajoutez des tâches avec Ctrl+N. Passez de « Checklist » à « Kanban », ou ouvrez Aujourd’hui (Ctrl+Shift+T) et Calendrier (Ctrl+Shift+C). Les paramètres (Ctrl+,) regroupent la langue, le thème, les sauvegardes et l’accès de l’assistant. Les données restent dans %APPDATA%\\Obriva."
         }
       }
     },
@@ -1146,7 +1146,7 @@
     {
       "id": "rustytree",
       "name": "RustyTree",
-      "version": "2612.30.1",
+      "version": "2701.1.2",
       "license": "MIT",
       "by": "community",
       "author": "gad-ass",
@@ -1154,35 +1154,35 @@
       "source": "https://github.com/gad-ass/rustytree",
       "files": {
         "x64": {
-          "url": "https://github.com/gad-ass/rustytree/releases/download/v2612.30.1/rustytree-2612.30.1-x64.zip",
-          "sha256": "18c047cdfbe48ba727e80ab815a2dfe144627f8ea185ce3ca968cadbb1f2627b",
-          "size": 8162158
+          "url": "https://github.com/gad-ass/rustytree/releases/download/v2701.1.2/rustytree-2701.1.2-x64.zip",
+          "sha256": "cb03eb18b6bb84cee876865d89fe25a82534b5f7051608d62ebc2a849331636d",
+          "size": 7269221
         },
         "arm64": {
-          "url": "https://github.com/gad-ass/rustytree/releases/download/v2612.30.1/rustytree-2612.30.1-arm64.zip",
-          "sha256": "2eadd8732c7af34a04a10f7d85d87c71f1d38d68501a434c50795a9f9a90fa24",
-          "size": 7691605
+          "url": "https://github.com/gad-ass/rustytree/releases/download/v2701.1.2/rustytree-2701.1.2-arm64.zip",
+          "sha256": "40501a94782663c37d69bc07cbafb271c3a48f83afd4adf93cf658ea9e494f9d",
+          "size": 6821707
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/gad-ass/rustytree/releases/download/v2612.30.1/rustytree-256.png",
+      "icon": "https://github.com/gad-ass/rustytree/releases/download/v2701.1.2/rustytree-256.png",
       "summary": "See what takes up the space on a drive: a folder tree beside a map of tiles",
-      "description": "RustyTree scans a drive or a folder and shows the folder tree and a treemap side by side, already while it scans. Tiles are coloured by size, by file type or by depth, and there are lists of the largest files, of the file types and of files with the same content, where a whole image sequence or simulation counts as one. A filter shows only the files you ask for, and numbered pictures are one row and one tile. It lists older versions too (film_v1, film_v2), says where something does not fit together, and marks nothing by itself. Space shows a file before you delete it, in the preview of rustyfiles (1.3.3 or later); if you do not have it, RustyTree offers to download the portable one for the preview. Deleting goes to the Recycle Bin only, after a question, and is refused where the bin would not keep the file. A strip at the bottom collects what you drag to it, moves it all after one question, and can empty the bin, after a question too. It follows rustyfiles' theme, accent, font, text size, glass and language; 141 of its 249 texts were translated by machine. It needs no administrator rights; a faster scan of NTFS drives asks for them only when you choose it. It uses the network only if you say yes to that download. The program is unsigned.",
+      "description": "RustyTree scans a drive or a folder and shows the folder tree and a treemap side by side, already while it scans. Tiles are coloured by size, file type, age or depth, and there are lists of the largest files, of the file types and of files with the same content, where a whole image sequence or simulation counts as one. It remembers its last scans of a folder, on your computer only, and shows what has grown since. A filter shows only the files you ask for, and numbered pictures are one row and one tile. It lists older versions too (film_v1, film_v2), says where something does not fit together, and marks nothing by itself. Space shows a file before you delete it, in the preview of rustyfiles (1.3.3 or later); if you do not have it, RustyTree offers to download the portable one for the preview. Deleting goes to the Recycle Bin only, after a question, and is refused where the bin would not keep the file. A strip at the bottom collects what you drag to it, moves it all after one question, and can empty the bin, after a question too. It follows rustyfiles' theme, accent, font, text size, glass and language; 209 of its 319 texts were translated by machine. It needs no administrator rights; a faster scan of NTFS drives asks for them only when you choose it. It uses the network only if you say yes to that download. The program is unsigned.",
       "usage": "Install it, press Open and choose a drive or a folder. Click a tile to find the file in the tree, double-click to look at one folder alone. The settings can add \"Scan with RustyTree\" to the menu of folders and drives (off until you turn it on); removing the add-on removes it.",
       "screenshots": [
-        "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.30.1/docs/pictures/numbered.png",
-        "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.30.1/docs/pictures/map-by-type.png",
-        "https://raw.githubusercontent.com/gad-ass/rustytree/v2612.30.1/docs/pictures/filter.png"
+        "https://raw.githubusercontent.com/gad-ass/rustytree/v2701.1.2/docs/pictures/map.png",
+        "https://raw.githubusercontent.com/gad-ass/rustytree/v2701.1.2/docs/pictures/older-versions.png",
+        "https://raw.githubusercontent.com/gad-ass/rustytree/v2701.1.2/docs/pictures/changes.png"
       ],
       "locales": {
         "zh-Hans": {
           "summary": "查看磁盘空间被什么占用：文件夹树与方块图并排显示",
-          "description": "RustyTree 扫描磁盘或文件夹，并在扫描过程中并排显示文件夹树和矩形树图。方块按大小、文件类型或层级着色，提供最大文件、文件类型及重复内容文件列表（整组图像序列或仿真数据算作一项）。筛选器只显示你指定的文件，编号图片合并为一行和一个方块。它还会列出旧版本（如 film_v1、film_v2）、指出不匹配之处，且不自动做任何标记。“空间”可在删除前通过 rustyfiles 预览文件（1.3.3 或更高版本）；若未安装，RustyTree 会询问是否下载便携版仅用于预览。删除仅移入回收站，且需先确认；若回收站无法保留该文件则拒绝删除。可将项目拖到底部栏中收集，确认一次后一起移入回收站；也可在确认后清空回收站。跟随 rustyfiles 的主题、强调色、字体、字号、玻璃效果和语言；249 条文案中有 141 条为机器翻译。无需管理员权限；仅当你选择更快扫描 NTFS 驱动器时才请求管理员权限。仅在你同意下载预览组件时才联网。程序未签名。",
+          "description": "RustyTree 扫描磁盘或文件夹，并在扫描过程中并排显示文件夹树和矩形树图。方块按大小、文件类型、新旧程度或层级着色，提供最大文件、文件类型及重复内容文件列表（整组图像序列或仿真数据算作一项）。它会记住文件夹最近几次的扫描结果（仅保存在本机），并显示此后增大的内容。筛选器只显示你指定的文件，编号图片合并为一行和一个方块。它还会列出旧版本（如 film_v1、film_v2）、指出不匹配之处，且不自动做任何标记。按空格键可在删除前通过 rustyfiles 预览文件（1.3.3 或更高版本）；若未安装，RustyTree 会询问是否下载便携版仅用于预览。删除仅移入回收站，且需先确认；若回收站无法保留该文件则拒绝删除。可将项目拖到底部栏中收集，确认一次后一起移入回收站；也可在确认后清空回收站。跟随 rustyfiles 的主题、强调色、字体、字号、玻璃效果和语言；319 条文案中有 209 条为机器翻译。无需管理员权限；仅当你选择更快扫描 NTFS 驱动器时才请求管理员权限。仅在你同意下载预览组件时才联网。程序未签名。",
           "usage": "安装后点击“打开”，选择磁盘或文件夹。点击方块可在树中定位文件，双击可只看某个文件夹。设置中可将“用 RustyTree 扫描”加入文件夹和磁盘菜单（默认关闭）；卸载插件时会移除该项。"
         },
         "fr-FR": {
           "summary": "Voyez ce qui occupe l’espace sur un lecteur : une arborescence de dossiers à côté d’une carte de tuiles",
-          "description": "RustyTree analyse un lecteur ou un dossier et affiche côte à côte l’arborescence des dossiers et une carte proportionnelle, dès le début de l’analyse. Les tuiles sont colorées selon la taille, le type de fichier ou la profondeur, et il y a des listes des fichiers les plus volumineux, des types de fichiers et des fichiers au contenu identique, où toute une séquence d’images ou une simulation compte pour un seul élément. Un filtre n’affiche que les fichiers que vous demandez, et les images numérotées forment une seule ligne et une seule tuile. Il liste aussi les anciennes versions (film_v1, film_v2), signale les incohérences et ne marque rien de lui-même. La touche Espace montre un fichier avant que vous le supprimiez, dans l’aperçu de rustyfiles (1.3.3 ou ultérieur) ; si vous ne l’avez pas, RustyTree propose de télécharger la version portable pour l’aperçu. La suppression envoie uniquement vers la Corbeille, après une question, et elle est refusée là où la Corbeille ne conserverait pas le fichier. Une bande en bas rassemble ce que vous y faites glisser, déplace le tout après une seule question et peut vider la Corbeille, là aussi après une question. Il suit le thème, la couleur d’accentuation, la police, la taille du texte, le verre et la langue de rustyfiles ; 141 de ses 249 textes ont été traduits par une machine. Il ne nécessite pas de droits d’administrateur ; une analyse plus rapide des lecteurs NTFS ne les demande que lorsque vous la choisissez. Il n’utilise le réseau que si vous acceptez ce téléchargement. Le programme n’est pas signé.",
+          "description": "RustyTree analyse un lecteur ou un dossier et affiche côte à côte l’arborescence des dossiers et une carte proportionnelle, dès le début de l’analyse. Les tuiles sont colorées selon la taille, le type de fichier, l’âge ou la profondeur, et il y a des listes des fichiers les plus volumineux, des types de fichiers et des fichiers au contenu identique, où toute une séquence d’images ou une simulation compte pour un seul élément. Il garde en mémoire ses dernières analyses d’un dossier, sur votre ordinateur uniquement, et montre ce qui a grossi depuis. Un filtre n’affiche que les fichiers que vous demandez, et les images numérotées forment une seule ligne et une seule tuile. Il liste aussi les anciennes versions (film_v1, film_v2), signale les incohérences et ne marque rien de lui-même. La touche Espace montre un fichier avant que vous le supprimiez, dans l’aperçu de rustyfiles (1.3.3 ou ultérieur) ; si vous ne l’avez pas, RustyTree propose de télécharger la version portable pour l’aperçu. La suppression envoie uniquement vers la Corbeille, après une question, et elle est refusée là où la Corbeille ne conserverait pas le fichier. Une bande en bas rassemble ce que vous y faites glisser, déplace le tout après une seule question et peut vider la Corbeille, là aussi après une question. Il suit le thème, la couleur d’accentuation, la police, la taille du texte, le verre et la langue de rustyfiles ; 209 de ses 319 textes ont été traduits par une machine. Il ne nécessite pas de droits d’administrateur ; une analyse plus rapide des lecteurs NTFS ne les demande que lorsque vous la choisissez. Il n’utilise le réseau que si vous acceptez ce téléchargement. Le programme n’est pas signé.",
           "usage": "Installez-le, appuyez sur Ouvrir et choisissez un lecteur ou un dossier. Cliquez sur une tuile pour trouver le fichier dans l’arborescence, double-cliquez pour examiner un seul dossier. Les paramètres peuvent ajouter « Scan with RustyTree » au menu des dossiers et des lecteurs (désactivé tant que vous ne l’activez pas) ; supprimer le module complémentaire le retire."
         }
       }
@@ -1464,23 +1464,24 @@
     {
       "id": "rustyviewer",
       "name": "rustyviewer",
-      "version": "0.2.4",
+      "version": "0.3.5",
       "license": "MIT",
       "source": "https://github.com/imczars-exe/rustyviewer",
       "by": "community",
       "author": "imczars-exe",
       "experimental": true,
+      "uninstall": "--uninstall",
       "files": {
         "x64": {
-          "url": "https://github.com/imczars-exe/rustyviewer/releases/download/v0.2.4/rustyviewer-0.2.4-x64.zip",
-          "sha256": "f1cc441d27d134b4e7d147db828e5bddc644d366eb91a69f04f69dcd10be8daf",
-          "size": 312675
+          "url": "https://github.com/imczars-exe/rustyviewer/releases/download/v0.3.5/rustyviewer-0.3.5-x64.zip",
+          "sha256": "0443f1d69ba97d3229d0c3e778c0ba7aedb444607ab017419cddea5d846d4488",
+          "size": 2067150
         }
       },
-      "icon": "https://raw.githubusercontent.com/imczars-exe/rustyviewer/v0.2.4/assets/icono.png",
+      "icon": "https://raw.githubusercontent.com/imczars-exe/rustyviewer/v0.3.5/assets/icono.png",
       "summary": "A small, fast photo and video viewer",
-      "description": "Opens JPG, PNG, GIF, WebP, BMP, MP4, MKV, MOV, AVI and WebM with the codecs in Windows and follows the live appearance. Crops a photo and saves the copy where you choose. Moves a file to the Recycle Bin when you press Delete and confirm. No network requests, no settings, no registry changes. 10-bit H.264 and MKV with AC3 audio do not open.",
-      "usage": "Open it to browse your Pictures folder, or drop a file on the window. Removing it leaves nothing behind.",
+      "description": "Opens JPG, PNG, GIF, WebP, AVIF, BMP, HEIC, TIFF, ICO, JPEG XL, MP4, MKV, MOV, AVI and WebM and follows the live appearance. Some formats need Microsoft's free extensions. Crops, rotates, renames and shares. Delete moves the file to the Recycle Bin at once. No network requests of its own. Keeps volume and full screen in its own data folder and writes to the registry only if you register it as a viewer. 10-bit H.264 and MKV with AC3 audio do not open.",
+      "usage": "Open it to browse your Pictures folder, or drop a file on the window. Removing it deletes its registry entries and its data folder.",
       "locales": {
         "es-419": {
           "summary": "Visor de fotos y videos pequeño y rápido"
@@ -1490,46 +1491,39 @@
         },
         "fr-FR": {
           "summary": "Une petite visionneuse rapide de photos et de vidéos",
-          "description": "Ouvre les fichiers JPG, PNG, GIF, WebP, BMP, MP4, MKV, MOV, AVI et WebM avec les codecs de Windows et suit l’apparence en direct. Aucune requête réseau, aucun paramètre, aucune modification du Registre. Les vidéos H.264 10 bits et les fichiers MKV avec audio AC3 ne s’ouvrent pas.",
-          "usage": "Ouvrez-la pour parcourir votre dossier Images, ou déposez un fichier sur la fenêtre. La supprimer ne laisse rien derrière elle."
+          "description": "Ouvre les fichiers JPG, PNG, GIF, WebP, AVIF, BMP, HEIC, TIFF, ICO, JPEG XL, MP4, MKV, MOV, AVI et WebM et suit l’apparence en direct. Certains formats demandent les extensions gratuites de Microsoft. Recadre, pivote, renomme et partage. Suppr envoie aussitôt le fichier à la Corbeille. Aucune requête réseau de sa part. Garde le volume et le plein écran dans son propre dossier de données et n’écrit dans le Registre que si vous l’enregistrez comme visionneuse. Les vidéos H.264 10 bits et les fichiers MKV avec audio AC3 ne s’ouvrent pas.",
+          "usage": "Ouvrez-la pour parcourir votre dossier Images, ou déposez un fichier sur la fenêtre. La supprimer efface ses entrées du Registre et son dossier de données."
         }
       }
     },
     {
       "id": "toolbx-plus",
-      "name": "toolbx+",
-      "version": "0.6.0",
+      "name": "hasp",
+      "version": "0.7.1",
       "license": "MIT",
       "by": "community",
       "author": "UCursor",
       "experimental": true,
-      "source": "https://github.com/UCursor/toolbx-plus",
+      "source": "https://github.com/UCursor/hasp",
       "files": {
         "x64": {
-          "url": "https://github.com/UCursor/toolbx-plus/releases/download/v0.6.0/toolbx-plus-0.6.0-x64.zip",
-          "sha256": "c36ac7156395198ffdd75765163cb703092ce74e72b8fe2024b097e67bc66123",
-          "size": 536291
+          "url": "https://github.com/UCursor/hasp/releases/download/v0.7.1/toolbx-plus-x64.zip",
+          "sha256": "aed3881c9c065c4aef4a87fc28ca5ef57ef3563db10470df8946fd5ada44d45b",
+          "size": 509138
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/toolbx-plus-256.png",
-      "summary": "Offline color picker, UI-wrapping screen ruler, smooth screen zoom, hold-key shortcut guide, and app launcher for rustyfiles.",
-      "description": "A fast, lightweight, 100% offline native Rust utility add-on for rustyfiles. Includes an exact 1:1 color picker with wheel zoom and format cycling, a UI Automation screen ruler that wraps elements and measures point-to-point distances, smooth fixed-point bilinear whole-screen zoom, a translucent Ctrl/Alt hold shortcut guide showing Windows and toolbx+ shortcuts, and a searchable Start Menu app launcher with real icons. Follows rustyfiles' look.json live (Dark, Light, Black, Mica, Acrylic, Glass, accent, and font) with zero network calls, zero telemetry, and no WebView runtime.",
-      "usage": "Install it and open it from rustyfiles or the tray icon. Defaults: Alt+Q Color Picker, Alt+W Screen Ruler, Alt+E Screen Zoom, Alt+D App Launcher. Every shortcut can be rebound or turned off individually. Hold Ctrl or Alt without moving the mouse to view the shortcut guide; moving the mouse cancels it immediately. --uninstall removes the start-with-Windows entry and Start Menu shortcut; add --purge to remove saved data.",
+      "icon": "https://raw.githubusercontent.com/UCursor/hasp/v0.7.1/assets/toolbx-plus-256.png",
+      "summary": "Fast, offline utility tools for designers and AI workflows: color picker, ruler, screen zoom, element pin, shortcut guide, and app launcher.",
+      "description": "hasp (formerly toolbx+) is a fast, 100% offline native Rust utility suite for designers and AI workflows. Includes an exact color picker, UI-wrapping screen ruler, smooth whole-screen bilinear zoom, Element Pin (multi-select UI controls with PNG crops and AI-readable uimap/1 text maps saved under %LOCALAPPDATA%\\toolbx-plus\\pins by default), a translucent Ctrl/Alt hold shortcut guide, and a searchable Start Menu app launcher. Uses a local Ctrl/Alt key hook (WH_KEYBOARD_LL) only for the hold-key shortcut guide and while the color picker is open; it stores no keys and sends nothing. Follows rustyfiles' look.json live with zero network calls, zero telemetry, and no WebView runtime.",
+      "usage": "Install it and open it from rustyfiles or the tray icon. Defaults: Alt+Q Color Picker, Alt+W Ruler, Alt+E Screen Zoom, Alt+X Element Pin, Alt+D App Launcher. Every shortcut can be rebound or turned off individually. Hold Ctrl or Alt without moving the mouse to view shortcuts. In Element Pin, click controls to pin, press N for a note, Ctrl+C or Enter to copy, or Esc / shake / triple-click for the white cancel bubble.",
       "screenshots": [
-        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/onboarding.png",
-        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/tools.png",
-        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/picker.png",
-        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/appearance.png",
-        "https://raw.githubusercontent.com/UCursor/toolbx-plus/v0.6.0/assets/screenshots/shortcuts.png"
-      ],
-      "locales": {
-        "fr-FR": {
-          "summary": "Pipette à couleurs hors ligne, règle d’écran qui entoure les éléments d’interface, zoom fluide de l’écran, guide des raccourcis par maintien d’une touche et lanceur d’applications pour rustyfiles.",
-          "description": "Un module complémentaire utilitaire natif en Rust, rapide, léger et 100 % hors ligne, pour rustyfiles. Il comprend une pipette à couleurs exacte au pixel près (1:1) avec zoom à la molette et changement de format, une règle d’écran basée sur UI Automation qui entoure les éléments et mesure les distances d’un point à un autre, un zoom fluide de tout l’écran par interpolation bilinéaire en virgule fixe, un guide des raccourcis translucide affiché en maintenant Ctrl ou Alt, qui présente les raccourcis de Windows et de toolbx+, et un lanceur d’applications du menu Démarrer avec recherche et vraies icônes. Suit en direct le fichier look.json de rustyfiles (sombre, clair, noir, Mica, Acrylic, Glass, couleur d’accentuation et police), sans aucun appel réseau, sans télémétrie et sans environnement d’exécution WebView.",
-          "usage": "Installez-le et ouvrez-le depuis rustyfiles ou l’icône de la zone de notification. Raccourcis par défaut : Alt+Q pipette à couleurs, Alt+W règle d’écran, Alt+E zoom de l’écran, Alt+D lanceur d’applications. Chaque raccourci peut être réattribué ou désactivé individuellement. Maintenez Ctrl ou Alt sans bouger la souris pour voir le guide des raccourcis ; bouger la souris l’annule immédiatement. --uninstall supprime l’entrée de lancement avec Windows et le raccourci du menu Démarrer ; ajoutez --purge pour supprimer les données enregistrées."
-        }
-      }
+        "https://raw.githubusercontent.com/UCursor/hasp/v0.7.1/assets/screenshots/onboarding.png",
+        "https://raw.githubusercontent.com/UCursor/hasp/v0.7.1/assets/screenshots/tools.png",
+        "https://raw.githubusercontent.com/UCursor/hasp/v0.7.1/assets/screenshots/picker.png",
+        "https://raw.githubusercontent.com/UCursor/hasp/v0.7.1/assets/screenshots/appearance.png",
+        "https://raw.githubusercontent.com/UCursor/hasp/v0.7.1/assets/screenshots/shortcuts.png"
+      ]
     },
     {
       "id": "rustyfiles-traffic-monitor",
@@ -1557,6 +1551,201 @@
       "summary": "Live network speed, CPU, memory, GPU, temperature and AI token quota monitor on your desktop.",
       "description": "Track live network speeds, CPU, memory, disk, GPU, temperatures and AI token/quota usage (Antigravity, Codex, Kiro, Copilot) in a compact desktop HUD that follows rustyfiles' appearance live. Every DLL in %APPDATA%\\rustyfiles-traffic-monitor\\plugins is loaded when the monitor starts. Monitoring stays local by default; optional AI token providers start off and only contact their services when enabled in Settings.",
       "usage": "Press Open to start the monitor, and press Open again or right-click the HUD or tray icon for Settings. Settings and traffic history stay in %APPDATA%\\rustyfiles-traffic-monitor. Removing the add-on clears any sign-in startup entry."
+    },
+    {
+      "id": "rustylens",
+      "name": "RustyLens",
+      "version": "0.1.1",
+      "license": "MIT",
+      "source": "https://github.com/Tcpzox/rustylens",
+      "by": "community",
+      "author": "Tcpzox",
+      "experimental": true,
+      "files": {
+        "x64": {
+          "url": "https://github.com/Tcpzox/rustylens/releases/download/v0.1.1/rustylens-0.1.1-x64.zip",
+          "sha256": "83bc93e6451da9d2d541b6bb6797d3b466189779781600b3a78ef4230a7148d9",
+          "size": 216369
+        }
+      },
+      "icon": "https://github.com/Tcpzox/rustylens/releases/download/v0.1.1/rustylens-256.png",
+      "summary": "Shows what a file or folder really is: checksums, download marks, alternate streams, lockers and a peek inside.",
+      "description": "RustyLens inspects one file or folder you pick, drop or pass on the command line. It reads the real type from the bytes, shows size and size on disk, links, file ID, attributes and dates, lists NTFS alternate streams and the Zone.Identifier download mark, and names the programs holding the file open through Restart Manager. A peek shows text, hexadecimal bytes, image details or folder contents; SHA-256 and CRC-32 are computed in a streamed pass you can cancel. Unblock removes only the Zone.Identifier stream, and only when you press it. The program sends and receives nothing over the network. It writes only recent.json, at most six paths you opened, under %APPDATA%\\rustylens (or RUSTYFILES_CONFIG_DIR\\rustylens).",
+      "usage": "Install it and press Open, or drop a file or folder on the window. Pass a path on the command line to inspect it directly. Another file opens the picker, Copy report puts every shown value on the clipboard, F5 refreshes and Esc closes. Tab and Shift+Tab move between controls, Enter or Space activates one, Ctrl+O opens the picker and Ctrl+C copies the report. RustyLens follows rustyfiles' theme, accent, font, text size and language (English and Turkish) live; without look.json it falls back to --theme, --lang and Windows. There are no settings. Remove leaves the recent list in %APPDATA%\\rustylens; delete that folder to clear it. Unblock is the only change outside the program, and only on a file you choose.",
+      "locales": {
+        "tr": {
+          "summary": "Bir dosyanın veya klasörün gerçekte ne olduğunu gösterir: sağlama toplamları, indirme işaretleri, alternatif akışlar, açan programlar ve içine bir bakış.",
+          "description": "RustyLens seçtiğiniz, sürükleyip bıraktığınız veya komut satırında verdiğiniz tek bir dosyayı ya da klasörü inceler. Gerçek türü baytlardan okur; boyutu ve diskte kapladığı alanı, bağlantıları, dosya kimliğini, öznitelikleri ve tarihleri gösterir; NTFS alternatif akışlarını ve Zone.Identifier indirme işaretini listeler; dosyayı açık tutan programları Restart Manager ile adlandırır. İçine bakış metni, onaltılık baytları, resim bilgilerini veya klasör içeriğini gösterir; SHA-256 ve CRC-32 iptal edilebilen tek geçişte hesaplanır. Unblock yalnızca Zone.Identifier akışını siler ve yalnızca siz bastığınızda çalışır. Program ağ üzerinden hiçbir şey göndermez veya almaz. Yalnızca recent.json dosyasını, açtığınız en fazla altı yolu %APPDATA%\\rustylens (veya RUSTYFILES_CONFIG_DIR\\rustylens) altına yazar.",
+          "usage": "Kurup Open düğmesine basın ya da pencereye bir dosya veya klasör bırakın. Doğrudan incelemek için komut satırına bir yol yazın. Başka dosya seçiciyi açar, Raporu kopyala gösterilen tüm değerleri panoya kopyalar, F5 yeniler ve Esc kapatır. Tab ve Shift+Tab kontroller arasında gezinir, Enter veya Space seçili kontrolü çalıştırır, Ctrl+O seçiciyi açar ve Ctrl+C raporu kopyalar. RustyLens rustyfiles' temasını, vurgu rengini, yazı tipini, metin boyutunu ve dilini (İngilizce ve Türkçe) canlı izler; look.json yoksa --theme, --lang ve Windows ayarlarına döner. Ayar sayfası yoktur. Kaldırma işlemi son açılanlar listesini %APPDATA%\\rustylens içinde bırakır; silmek için o klasörü kaldırın. Program klasörü dışındaki tek değişiklik, yalnızca sizin seçtiğiniz dosyada Unblock ile yapılır."
+        }
+      },
+      "screenshots": [
+        "https://raw.githubusercontent.com/Tcpzox/rustylens/v0.1.1/assets/screenshot-file.png",
+        "https://raw.githubusercontent.com/Tcpzox/rustylens/v0.1.1/assets/screenshot-download-mark.png",
+        "https://raw.githubusercontent.com/Tcpzox/rustylens/v0.1.1/assets/screenshot-light-turkish.png",
+        "https://raw.githubusercontent.com/Tcpzox/rustylens/v0.1.1/assets/screenshot-folder.png",
+        "https://raw.githubusercontent.com/Tcpzox/rustylens/v0.1.1/assets/screenshot-live-appearance.png",
+        "https://raw.githubusercontent.com/Tcpzox/rustylens/v0.1.1/assets/screenshot-locked.png"
+      ]
+    },
+    {
+      "id": "mouse-desktop",
+      "name": "Mouse Desktop",
+      "version": "0.2.0",
+      "license": "MIT",
+      "source": "https://github.com/sh3nw4ld/mouse-desktop",
+      "by": "community",
+      "author": "sh3nw4ld (fork of fpinero/mouse-desktop)",
+      "experimental": true,
+      "uninstall": "--uninstall",
+      "files": {
+        "x64": {
+          "url": "https://github.com/sh3nw4ld/mouse-desktop/releases/download/v0.2.0/mouse-desktop-0.2.0-x64.zip",
+          "sha256": "8823ec8228054b2965101aa2f6e5c50f7ba13d5e8ca89dc80535bdd7bcf65c53",
+          "size": 158928
+        },
+        "arm64": {
+          "url": "https://github.com/sh3nw4ld/mouse-desktop/releases/download/v0.2.0/mouse-desktop-0.2.0-arm64.zip",
+          "sha256": "593169c2cbd02eaebff71c41c787ca2d33c430ec1d72556ce351d989edc74047",
+          "size": 148301
+        }
+      },
+      "icon": "https://github.com/sh3nw4ld/mouse-desktop/releases/download/v0.2.0/mouse-desktop-256.png",
+      "summary": "Switch Windows virtual desktops with a mouse drag, without Administrator privileges.",
+      "description": "Hold the wheel button (or a configured right/side button) and drag horizontally to switch Windows virtual desktops via Ctrl+Win+Left/Right. Ordinary clicks are replayed intact. This is a fork of fpinero/mouse-desktop packaged for rustyfiles with --uninstall, RUSTYFILES_CONFIG_DIR support and update-safe autostart. It uses a WH_MOUSE_LL hook and SendInput locally, makes no network requests, and has no custom window to style with look.json. Enabling Start with Windows adds an HKCU Run entry pointing through rustyfiles' current junction; --uninstall stops any running copy and removes that entry while leaving config.toml intact.",
+      "usage": "Press Open to start Mouse Desktop in the notification area. Hold the wheel button and drag left or right to switch desktops. Right-click the tray icon to pause gestures, edit or reload config.toml, toggle Start with Windows, or exit. Settings are stored in %RUSTYFILES_CONFIG_DIR%\\mouse-desktop\\config.toml (or %APPDATA%\\mouse-desktop\\config.toml when started standalone) and remain after removal. Unknown launch arguments such as --theme and --lang are ignored.",
+      "locales": {
+        "ru-RU": {
+          "summary": "Переключайте виртуальные рабочие столы Windows жестом мыши без прав администратора.",
+          "description": "Зажмите кнопку колеса (или правую/боковую кнопку в настройках) и потяните курсор горизонтально, чтобы переключать виртуальные рабочие столы через Ctrl+Win+Left/Right. Обычные клики возвращаются без потерь. Это форк fpinero/mouse-desktop, упакованный для rustyfiles с поддержкой --uninstall, RUSTYFILES_CONFIG_DIR и устойчивого автозапуска. Утилита локально использует хук WH_MOUSE_LL и SendInput, не обращается к сети и не имеет собственного окна для стилизации через look.json. Включение автозапуска добавляет запись в HKCU Run через junction current; --uninstall останавливает запущенную копию и удаляет эту запись, сохраняя config.toml.",
+          "usage": "Нажмите «Открыть», чтобы запустить Mouse Desktop в области уведомлений. Зажмите кнопку колеса и потяните влево или вправо для переключения рабочих столов. Клик правой кнопкой по значку в трее позволяет отключить жесты, открыть или перезагрузить config.toml, включить автозапуск или выйти. Настройки хранятся в %RUSTYFILES_CONFIG_DIR%\\mouse-desktop\\config.toml (или %APPDATA%\\mouse-desktop\\config.toml при автономном запуске) и остаются после удаления. Дополнительные аргументы запуска вроде --theme и --lang игнорируются."
+        }
+      },
+      "screenshots": []
+    },
+    {
+      "id": "cmfbuds",
+      "name": "CMF Buds",
+      "version": "0.1.3",
+      "license": "MIT",
+      "source": "https://github.com/D1verlin/cmfbuds",
+      "by": "community",
+      "author": "D1verlin",
+      "experimental": true,
+      "uninstall": "--uninstall",
+      "files": {
+        "x64": {
+          "url": "https://github.com/D1verlin/cmfbuds/releases/download/v0.1.3/cmfbuds-0.1.3-x64.zip",
+          "sha256": "9a90f1a22a85c5844a7d0a048d418526fd6b763bc08b9ee0451cb3fe26ca7c0b",
+          "size": 575706
+        },
+        "arm64": {
+          "url": "https://github.com/D1verlin/cmfbuds/releases/download/v0.1.3/cmfbuds-0.1.3-arm64.zip",
+          "sha256": "6c414a547996258af9bd293977224564785b1df91a5a05709aa4f29e89a89736",
+          "size": 556665
+        }
+      },
+      "icon": "https://raw.githubusercontent.com/D1verlin/cmfbuds/9e90c6add14fb240f76028ef8f20657dc1871ff8/docs/icon-v2.svg",
+      "summary": "Battery levels and noise control for CMF Buds Pro 2 and Nothing Ear right in the rustyfiles Dock.",
+      "description": "See the battery of your left earbud, right earbud and charging case right in the rustyfiles Dock (on any screen edge, or on the Windows taskbar when the Dock is off), with low-battery highlighting at 20% or below. Open the flyout to switch between ANC (High, Mid, Low, Adaptive), Transparent and Off, and toggle Low Latency, In-Ear Detection and Ultra Bass (levels 1–5).\n\nThe panel follows rustyfiles' theme, accent colour, font, text size, material (Solid, Blur and HyperGlass via rf-glass) and language (19 languages) while it runs, and hides automatically when a fullscreen app or a Dock panel opens over it. Everything talks directly to your paired earbuds over local Bluetooth: nothing is sent over the network. Settings stay in %APPDATA%\\cmfbuds\\settings.toml; starting with Windows and the global ANC hotkey are off by default, and startup entries are removed on uninstall.",
+      "usage": "Press Open to show the battery widget in the Dock. Left-click it (or press Open again) to open the controls flyout; click the gear icon in the header (or launch with --settings) to open the built-in Settings tab for device selection, Dock side, Solid/Blur/Glass backdrop, starting with Windows and an optional global ANC hotkey. Right-clicking the widget also opens quick toggles. Press Esc or click the widget again to close. Removing the add-on stops it and clears the startup entry while keeping your settings in %APPDATA%\\cmfbuds.",
+      "locales": {
+        "ru-RU": {
+          "summary": "Заряд батареи и управление шумоподавлением для CMF Buds Pro 2 и Nothing Ear прямо в rustyfiles Dock.",
+          "description": "Показывает заряд левого, правого наушника и кейса прямо в rustyfiles Dock (на любом крае экрана или на панели задач Windows, если док выключен) с подсветкой низкого заряда ниже 20%. По клику открывает панель для управления шумоподавлением (Активное с уровнями Выс./Сред./Низ./Адапт., Прозрачность, Выкл) и режимами: Низкая задержка, Автопауза в ушах и Ultra Bass (1–5).\n\nПанель в реальном времени следует теме, акценту, шрифту, масштабу текста, материалу (Сплошной, Блюр и HyperGlass через rf-glass) и языку rustyfiles (19 языков) и прячется под полноэкранными окнами или панелями дока. Вся связь идёт локально по Bluetooth, без сетевых запросов. Настройки хранятся в %APPDATA%\\cmfbuds\\settings.toml; автозапуск и глобальный хоткей ANC выключены по умолчанию, а при удалении автозапуск очищается.",
+          "usage": "Нажмите «Открыть», чтобы виджет появился в доке. ЛКМ по виджету открывает панель управления; кнопка-шестерёнка в шапке (или запуск с --settings) открывает вкладку «Настройки» — выбор устройства, сторона дока, режим фона (Сплошной / Блюр / Стекло), автозапуск с Windows и настраиваемый хоткей ANC. Закрыть панель можно повторным кликом по виджету или клавишей Esc. При удалении процесс останавливается, автозапуск очищается, а настройки остаются в %APPDATA%\\cmfbuds."
+        }
+      },
+      "screenshots": [
+        "https://raw.githubusercontent.com/D1verlin/cmfbuds/9e90c6add14fb240f76028ef8f20657dc1871ff8/docs/flyout-dark.png",
+        "https://raw.githubusercontent.com/D1verlin/cmfbuds/9e90c6add14fb240f76028ef8f20657dc1871ff8/docs/flyout-light.png"
+      ]
+    },
+    {
+      "id": "lucid-text",
+      "name": "LUCID-TEXT",
+      "version": "0.18.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "SimplementJohn",
+      "experimental": true,
+      "source": "https://github.com/SimplementJohn/LUCID-TEXT",
+      "files": {
+        "x64": {
+          "url": "https://github.com/SimplementJohn/LUCID-TEXT/releases/download/v0.18.0/lucid-text-0.18.0-addon-x64.zip",
+          "sha256": "80ccb3deee10c04661dda5d885ae58c7f097ce3b515657d9148668ca5d837cec",
+          "size": 24216851
+        },
+        "arm64": {
+          "url": "https://github.com/SimplementJohn/LUCID-TEXT/releases/download/v0.18.0/lucid-text-0.18.0-addon-arm64.zip",
+          "sha256": "e00044bb7c66a9d070b8fe915c334ab3b5b26c91b3aeb80fe1dc65f2743540b0",
+          "size": 22873297
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://raw.githubusercontent.com/SimplementJohn/LUCID-TEXT/v0.18.0/crates/app/assets/icon/lucid-text-256.png",
+      "summary": "A very fast text editor and .drawio, .pdf and .docx viewer, also for Markdown, JSON and pictures",
+      "description": "LUCID-TEXT is a small text editor with tabs, code colours, several carets, and search and replace with regular expressions. It shows Markdown beside the text, JSON as a table, and draw.io, SVG, Word (.docx), PDF and picture files as what they are; Word, PDF and picture files are only read, and a GIF plays. Ctrl+F searches wherever there are words, and Ctrl+P prints on Windows, always on white. Texts save themselves and a text without a place is kept as a draft; both can be turned off. It takes rustyfiles' theme, colours, accent, font, text size, language and window material and follows them while it runs. Mica, Mica Alt, Acrylic and HyperGlass show behind the bars, HyperGlass with rustyfiles' own glass and its settings, and the text always has a solid ground. For HyperGlass it reads the screen behind its window; that picture stays in memory. It opens no connection by itself: no telemetry, no account, and as an add-on no update check. A link you click opens in your browser. It changes nothing in the registry. The program is not signed and still young.",
+      "usage": "Install it and press Open, then open files with Ctrl+O or drop them on the window. Ctrl+Shift+M shows the preview. Ctrl+, opens the settings, where each kind of file has its own way to open. View > Theme has other themes than rustyfiles' look, and the globe at the bottom right has the languages. Settings, recent files, kept tabs and drafts are in %APPDATA%\\Lucid Text, as plain text, and stay when you remove it. A LUCID-TEXT installed on its own shares them. Remove closes an open window first and asks about what is not saved.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/SimplementJohn/LUCID-TEXT/v0.18.0/docs/images/hero.webp",
+        "https://raw.githubusercontent.com/SimplementJohn/LUCID-TEXT/v0.18.0/docs/images/glass.webp",
+        "https://raw.githubusercontent.com/SimplementJohn/LUCID-TEXT/v0.18.0/docs/images/themes.webp",
+        "https://raw.githubusercontent.com/SimplementJohn/LUCID-TEXT/v0.18.0/docs/images/docx.webp"
+      ]
+    },
+    {
+      "id": "rustymeter",
+      "name": "RustyMeter",
+      "version": "0.2.4",
+      "license": "MIT",
+      "by": "community",
+      "author": "ELJoOker2004",
+      "source": "https://github.com/ELJoOker2004/rustymeter",
+      "experimental": true,
+      "files": {
+        "x64": {
+          "url": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.4/rustymeter-0.2.4-x64.zip",
+          "sha256": "d936cf0b90bff4595d26c160aa717e5a8cbd192e69e4e02578f316a23f2605d8",
+          "size": 4275286
+        }
+      },
+      "uninstall": "--uninstall",
+      "summary": "Arrange clocks, weather, media controls and system graphs on your desktop.",
+      "description": "Choose from ten widgets, including the four Mond widgets. Customize each one in the live editor or import supported Rainmeter skins as editable copies. Rainmeter is optional. The screenshots use fonts from a local Mond installation. Without them the same clock uses Windows fonts.\n\nWeather sends your city search and the selected location's coordinates to Open-Meteo. The imported illustro search opens Google when you press Enter. The Welcome links open Rainmeter sites in your browser. Starting at sign-in is off by default.",
+      "usage": "Press Open, then Arrange to move and resize widgets. In Position, use Show on to mirror a widget on all displays or just the ones you choose. Use Settings & layouts to manage sign-in or restore Rainmeter. Remove stops RustyMeter and clears its startup entry. It restores a saved Rainmeter shortcut if the destination is free and keeps layouts in %APPDATA%\\RustyMeter.",
+      "icon": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.4/moon.ico",
+      "screenshots": [
+        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.4/docs/editor-dark.png",
+        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.4/docs/editor-light.png",
+        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.4/docs/displays.png"
+      ]
+    },
+    {
+      "id": "rustyicons",
+      "name": "Rusty Icons",
+      "version": "0.7.1",
+      "license": "MIT",
+      "source": "https://github.com/MrRealORG/rustyicons",
+      "by": "community",
+      "author": "MrRealORG",
+      "experimental": true,
+      "uninstall": "--uninstall",
+      "files": {
+        "x64": {
+          "url": "https://github.com/MrRealORG/rustyicons/releases/download/v0.7.1/rustyicons-0.7.1-x64.zip",
+          "sha256": "a659fb8122c63135bb778af1da66f0318075b05e43e56881112543372c02f08e",
+          "size": 6481759
+        }
+      },
+      "icon": "https://raw.githubusercontent.com/MrRealORG/rustyicons/v0.7.1/logo.svg",
+      "summary": "Choose which icons to change in rustyfiles and Windows Explorer.",
+      "description": "Browse icon packs or use your own images. The gallery loads previews from Pling. Refresh contacts GNOME Look and KDE Look. Apply downloads a selected online pack from the store or its file hosts and mirrors, including DigitalOcean Spaces, GitHub, GitLab and OpenCode. Your images stay on this PC. Apply installs the RustyIcons theme in rustyfiles. In Explorer it can change desktop.ini and folder attributes for six personal folders and up to 64 other folders you choose. It can also change your icons for This PC, Network and the Recycle Bin. HyperGlass processes the desktop locally and may hide the window from screen captures.",
+      "usage": "Choose what to change under All icons. To include other Explorer folders, select Folder and use Folders → Choose folders. Click Apply on a pack. In rustyfiles, open Appearance → File and folder icons and choose RustyIcons. If the old icons still show, switch to Windows and back. Use + to create or import a pack. Restore and removal undo Explorer changes and remove the generated theme. Choose Windows to switch back in rustyfiles. Your library, cached packs, backups and WebView2 data remain in %LOCALAPPDATA%\\RustyIcons.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/MrRealORG/rustyicons/v0.7.1/Explore.png",
+        "https://raw.githubusercontent.com/MrRealORG/rustyicons/v0.7.1/Guide.png"
+      ]
     }
   ]
 }

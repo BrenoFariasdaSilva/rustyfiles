@@ -232,8 +232,7 @@ fn bar(p: &Palette, frac: Option<f32>, color: Hsla, w: Option<f32>) -> Div {
 }
 
 fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: &'static str, on_click: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), tip)
         .size(px(22.))
         .flex_shrink_0()
         .flex()
@@ -253,8 +252,8 @@ fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: &'static str
 }
 
 fn text_button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, primary: bool, on_click: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    div()
-        .id(id)
+    let label: SharedString = label.into();
+    rf_ui::a11y::button(div().id(id), label.clone())
         .h(px(22.))
         .px_2()
         .flex_shrink_0()
@@ -265,7 +264,7 @@ fn text_button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedStr
         .cursor_pointer()
         .when(primary, |d| d.bg(p.accent).text_color(p.accent_text).hover(|s| s.opacity(0.9)))
         .when(!primary, |d| d.text_color(p.text).border_1().border_color(p.border).hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)))
-        .child(label.into())
+        .child(label)
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             on_click(window, cx)
@@ -422,8 +421,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
     // (its tooltip names the Status Center it opens, except under a failure: there it is the whole reason, as the strip
     // cuts it, and an SFTP cut's "Not copied" lists the items left on the server)
     let main = |tip: String| {
-        h_flex()
-            .id("transfer-strip-main")
+        rf_ui::a11y::button(h_flex().id("transfer-strip-main"), tip.clone())
             .h_full()
             .flex_1()
             .min_w_0()
@@ -510,8 +508,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
     };
     let chip = {
         let ops = ops.clone();
-        div()
-            .id("strip-more")
+        rf_ui::a11y::button(div().id("strip-more"), t!("Durum Merkezi"))
             .h(px(18.))
             .min_w(px(26.))
             .px_1p5()
@@ -570,8 +567,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, window: AnyWind
     if stack.more > 0 {
         let ops = ops.clone();
         col = col.child(
-            div()
-                .id("cards-more")
+            rf_ui::a11y::button(div().id("cards-more"), t!("Durum Merkezi"))
                 .h(px(22.))
                 .px_2()
                 .flex()

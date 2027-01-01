@@ -820,8 +820,8 @@ impl KeyLayer {
         // Windows, until Alt is released. Without this the next Tab of the same hold was ours: by then Windows' own switcher is the
         // window in front, the stand-down is over, and our switcher opened behind Windows' and took the keys from it (reported on
         // Windows 10, 2026-12-18: "on the second press rustyfiles' Alt+Tab appears behind Windows'").
-        // (not for a stale beat: the interface was stuck for a moment, no other switcher opened, and ours comes back with the beat)
-        if stand_down && !self.shared.stale() && input.key == Key::Tab && k.flags & LLKHF_ALTDOWN != 0 && !input.injected {
+        // A stale heartbeat also passes the first Tab to Windows. Keep that choice until Alt is released.
+        if stand_down && input.key == Key::Tab && k.flags & LLKHF_ALTDOWN != 0 && !input.injected {
             self.given_up = true;
         }
         // A press while the chord is not ours to run: it passes. If a chord was open, it ends here.
@@ -1288,14 +1288,19 @@ mod tests {
     }
 
     #[test]
-    fn the_layer_comes_back_when_the_heartbeat_does() {
+    fn after_a_stale_heartbeat_the_switcher_returns_on_the_next_alt_hold() {
         let mut r = rig();
         r.clock.set(10_000 + STALE_AFTER_MS + 1);
         r.alt_down();
         assert!(!r.tab_down());
         r.tab_up();
         r.shared.beat(false);
-        assert!(r.tab_down(), "Alt+Tab is ours again");
+        assert!(!r.tab_down(), "Windows still owns this Alt hold");
+        r.tab_up();
+        assert!(r.posted().is_empty());
+        r.alt_up();
+        r.alt_down();
+        assert!(r.tab_down(), "Alt+Tab is ours again on the next hold");
     }
 
     #[test]

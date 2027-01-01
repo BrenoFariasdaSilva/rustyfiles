@@ -70,29 +70,67 @@ impl Matcher {
     }
 
     pub fn is_match(&self, name: &str) -> bool {
+        // `All`, and an `ext:` word that already says no, need no folded name.
+        let m = match self {
+            Matcher::All => return true,
+            Matcher::Ext(m, f) => {
+                if !f.ext_ok(name) {
+                    return false;
+                }
+                &**m
+            }
+            _ => self,
+        };
+        if matches!(m, Matcher::All) {
+            return true;
+        }
+        if name.is_ascii() {
+            return m.match_ascii(name);
+        }
+        // A name that is not plain ASCII is folded once, into a buffer kept per thread, and every
+        // part of a `;` list is matched against that one folding: before, each part folded the
+        // name again into a new `Vec<char>`. The buffer is borrowed only here, at the top:
+        // `match_folded` walks the parts on the slice and nothing in it (the substring and glob
+        // checks, `ext_ok`) calls back into `is_match`, so the borrow is never re-entered, and
+        // each search thread folds into its own buffer.
+        thread_local! {
+            static FOLDED: std::cell::RefCell<Vec<char>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        FOLDED.with(|folded| {
+            let mut folded = folded.borrow_mut();
+            rf_core::entry::fold_search_chars_into(name, &mut folded);
+            m.match_folded(name, &folded)
+        })
+    }
+
+    /// An ASCII `name` against the raw bytes, as before: no folding, nothing made for the name.
+    fn match_ascii(&self, name: &str) -> bool {
         match self {
             Matcher::All => true,
-            Matcher::Substr { chars, ascii } => {
-                if name.is_ascii() {
-                    return match ascii {
-                        Some(p) => contains_ascii_lower(name.as_bytes(), p),
-                        None => false,
-                    };
-                }
-                let n = fold(name);
-                n.len() >= chars.len() && n.windows(chars.len()).any(|w| w == chars.as_slice())
+            Matcher::Substr { ascii, .. } => match ascii {
+                Some(p) => contains_ascii_lower(name.as_bytes(), p),
+                None => false,
+            },
+            Matcher::Glob { ascii, .. } => match ascii {
+                Some(p) => glob_match_ascii(p, name.as_bytes()),
+                None => false,
+            },
+            Matcher::Any(parts) => parts.iter().any(|p| p.match_ascii(name)),
+            Matcher::Ext(m, f) => f.ext_ok(name) && m.match_ascii(name),
+        }
+    }
+
+    /// A name that is not plain ASCII, folded once by [`is_match`](Self::is_match): the parts of a
+    /// `;` list and what an `ext:` word left beside it are all matched against the same slice.
+    fn match_folded(&self, name: &str, folded: &[char]) -> bool {
+        match self {
+            Matcher::All => true,
+            Matcher::Substr { chars, .. } => {
+                folded.len() >= chars.len() && folded.windows(chars.len()).any(|w| w == chars.as_slice())
             }
-            Matcher::Glob { chars, ascii } => {
-                if name.is_ascii() {
-                    return match ascii {
-                        Some(p) => glob_match_ascii(p, name.as_bytes()),
-                        None => false,
-                    };
-                }
-                glob_match(chars, &fold(name))
-            }
-            Matcher::Any(parts) => parts.iter().any(|p| p.is_match(name)),
-            Matcher::Ext(m, f) => f.ext_ok(name) && m.is_match(name),
+            Matcher::Glob { chars, .. } => glob_match(chars, folded),
+            Matcher::Any(parts) => parts.iter().any(|p| p.match_folded(name, folded)),
+            Matcher::Ext(m, f) => f.ext_ok(name) && m.match_folded(name, folded),
         }
     }
 }
@@ -209,6 +247,10 @@ mod tests {
         assert!(Matcher::new("*.pdf; *.docx").is_match("a.docx"));
         assert!(Matcher::new("*;*.txt").is_match("README"));
         assert!(Matcher::new("*.pdf;").is_match("a.pdf"));
+        // the same list over names that are not plain ASCII, and beside an `ext:` word
+        assert!(m.is_match("Şarkı.pdf") && m.is_match("Öğrenci.docx") && !m.is_match("Şarkı.txt"));
+        let beside_ext = Matcher::new("*.pdf;*.docx ext:pdf");
+        assert!(beside_ext.is_match("Şarkı.pdf") && !beside_ext.is_match("Öğrenci.docx"));
         // a `;` with no pattern beside it is still text to find, as in the folder filter
         assert!(Matcher::new("a;b").is_match("a;b.txt") && !Matcher::new("a;b").is_match("a.txt"));
     }

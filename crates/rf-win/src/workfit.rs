@@ -74,8 +74,9 @@ unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
 }
 
-/// The windows [`front_window`] has moved, the newest last: each is moved once, so a program that insists on its place is left alone.
-static MOVED: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+/// The windows [`fit_once`] has moved, the newest last, and whether each was in front then: moved once behind and once in front at
+/// most, so a program that insists on its place is left alone.
+static MOVED: std::sync::Mutex<Vec<(isize, bool)>> = std::sync::Mutex::new(Vec::new());
 
 /// Fits the window in front into its monitor's work area, once, when it is an ordinary maximized window that reaches past it.
 ///
@@ -84,9 +85,28 @@ static MOVED: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
 /// strip behind the Dock stays blank until the window is restored and maximized again. Called twice a second by the Dock's
 /// system thread; for any other window it is two or three quick queries.
 pub fn front_window() {
+    // SAFETY: a plain query.
+    fit_once(unsafe { GetForegroundWindow() }, true);
+}
+
+/// The same for the windows behind the one in front: a program that opened while another window was in use kept the blank strip until
+/// it was clicked (issue 8273, seen with Advance Steel). Every few seconds is enough for them.
+pub fn windows_behind() {
+    unsafe extern "system" fn each(hwnd: HWND, front: LPARAM) -> BOOL {
+        if hwnd.0 as isize != front.0 {
+            fit_once(hwnd, false);
+        }
+        true.into()
+    }
+    // SAFETY: the callback runs on this thread, during the call.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(GetForegroundWindow().0 as isize));
+    }
+}
+
+fn fit_once(hwnd: HWND, in_front: bool) {
     // SAFETY: plain queries, and one SetWindowPos queued to the window's own thread.
     unsafe {
-        let hwnd = GetForegroundWindow();
         if hwnd.is_invalid() || !IsZoomed(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
             return;
         }
@@ -102,13 +122,13 @@ pub fn front_window() {
             return;
         }
         let mut moved = MOVED.lock().unwrap_or_else(|p| p.into_inner());
-        if moved.contains(&(hwnd.0 as isize)) {
+        if moved.contains(&(hwnd.0 as isize, in_front)) {
             return;
         }
         if moved.len() >= 32 {
             moved.remove(0);
         }
-        moved.push(hwnd.0 as isize);
+        moved.push((hwnd.0 as isize, in_front));
         drop(moved);
         log::info!("a maximized window reached past the work area: fitted once");
         let _ = SetWindowPos(hwnd, None, l, t, rr - l, b - t, SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);

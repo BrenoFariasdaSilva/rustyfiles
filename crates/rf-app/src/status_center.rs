@@ -2995,8 +2995,7 @@ pub fn render_button(ops: &Entity<Ops>, anchored: bool, p: &Palette, cx: &App) -
     // the ring around the icon: the overall progress, a turning arc before the first report, the failed look in red
     let animate = crate::settings::animations();
     let ring_color = if unseen { p.danger } else { p.accent };
-    div()
-        .id("status-center")
+    rf_ui::a11y::toggle_button(div().id("status-center"), t!("Durum Merkezi"), open)
         // no tooltip while the flyout is open: it would sit on top of the flyout
         .when(!open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Durum Merkezi"), cx)))
         .relative()
@@ -3135,8 +3134,7 @@ pub fn render_flyout(ops: &Entity<Ops>, p: &Palette, top: Pixels, cx: &App) -> O
                             .items_center()
                             .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Durum Merkezi")))
                             .child(
-                                div()
-                                    .id("sc-clear")
+                                rf_ui::a11y::button(div().id("sc-clear"), t!("Tamamlananları temizle")).aria_disabled(!any_finished)
                                     .px_2()
                                     .py_1()
                                     .rounded(theme::RADIUS_SM)
@@ -3221,6 +3219,10 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                     let expanded = ops.read(cx).is_expanded(op_id);
                     div()
                         .id(("op-title", op.id as usize))
+                        .when(has_names, {
+                            let title = op.title.clone();
+                            move |d| rf_ui::a11y::toggle_button(d, title, expanded)
+                        })
                         .text_sm()
                         .when(!expanded, |d| d.line_clamp(2).text_ellipsis())
                         .when(has_names, |d| d.cursor_pointer())
@@ -3267,8 +3269,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                         }))
                         .children(op.action.as_ref().filter(|_| !running || op.live).map(|(label, run)| {
                             let run = run.clone();
-                            div()
-                                .id(("op-act", op.id as usize))
+                            rf_ui::a11y::button(div().id(("op-act", op.id as usize)), label.clone())
                                 .flex_shrink_0()
                                 .h(px(24.))
                                 .flex()
@@ -3286,8 +3287,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
         )
         .when(running && !op.cloud_transfer, |d| {
             d.child(
-                div()
-                    .id(("op-pause", op.id as usize))
+                rf_ui::a11y::button(div().id(("op-pause", op.id as usize)), if is_paused { t!("Devam et") } else { t!("Duraklat") })
                     .size(px(24.))
                     .flex_shrink_0()
                     .flex()
@@ -3305,8 +3305,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
             )
         })
         .child(
-            div()
-                .id(("op-x", op.id as usize))
+            rf_ui::a11y::button(div().id(("op-x", op.id as usize)), if running { t!("İptal") } else { t!("Kapat") })
                 .size(px(24.))
                 .flex_shrink_0()
                 .flex()
@@ -4312,8 +4311,7 @@ fn panel(ops: &Entity<Ops>, p: &Palette, cx: &App) -> Div {
                 .items_center()
                 .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Durum Merkezi")))
                 .child(
-                    div()
-                        .id("sc-clear")
+                    rf_ui::a11y::button(div().id("sc-clear"), t!("Tamamlananları temizle")).aria_disabled(!any_finished)
                         .px_2()
                         .py_1()
                         .rounded(theme::RADIUS_SM)
@@ -4369,8 +4367,7 @@ fn update_row(p: &Palette) -> Option<AnyElement> {
                     )
                     .when(ready, |d| {
                         d.child(
-                            div()
-                                .id("sc-update-restart")
+                            rf_ui::a11y::button(div().id("sc-update-restart"), if store { t!("Microsoft Store'da aç") } else { t!("Yeniden başlat") })
                                 .px_3()
                                 .py_1()
                                 .rounded(theme::RADIUS_SM)
@@ -4450,8 +4447,7 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
                             .child(div().text_xs().text_color(p.text_secondary).child(line)),
                     )
                     .child(
-                        div()
-                            .id("update-toast-restart")
+                        rf_ui::a11y::button(div().id("update-toast-restart"), t!("Yeniden başlat"))
                             .ml_2()
                             .px_3()
                             .py_1p5()
@@ -4468,8 +4464,7 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
                             }),
                     )
                     .child(
-                        div()
-                            .id("update-toast-later")
+                        rf_ui::a11y::button(div().id("update-toast-later"), t!("Sonra"))
                             .px_3()
                             .py_1p5()
                             .rounded(theme::RADIUS_SM)

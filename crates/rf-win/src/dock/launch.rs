@@ -383,10 +383,36 @@ pub(crate) fn restore_target_async(h: HWND) -> (HWND, bool, bool) {
     (target, true, accepted)
 }
 
-/// The visible window to give focus to after restoring `h`: for a Delphi `TApplication` window (which is 0x0), its last active
-/// visible owned form; for any other window, `h` itself.
+/// A certificate warning can open while another app has the keyboard. Clicking the Dock then gave
+/// the keyboard to the disabled window behind it. The warning may never have been active.
+fn enabled_dialog(owner: HWND) -> Option<HWND> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{GW_ENABLEDPOPUP, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, WS_EX_NOACTIVATE};
+
+    // SAFETY: these queries borrow no window data. A popup can close between calls.
+    unsafe {
+        if IsWindowEnabled(owner).as_bool() {
+            return None;
+        }
+        let dialog = GetWindow(owner, GW_ENABLEDPOPUP).ok()?;
+        if dialog == owner || !IsWindowVisible(dialog).as_bool() || !IsWindowEnabled(dialog).as_bool() || IsIconic(dialog).as_bool()
+            || GetWindowLongPtrW(dialog, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0 || crate::tasklist::cloaked(dialog)
+        {
+            return None;
+        }
+        let (mut app, mut popup) = (0, 0);
+        if GetWindowThreadProcessId(owner, Some(&mut app)) == 0 || GetWindowThreadProcessId(dialog, Some(&mut popup)) == 0
+            || app != popup || GetWindow(dialog, GW_OWNER).ok()? != owner || IsWindowEnabled(owner).as_bool()
+        {
+            return None;
+        }
+        Some(dialog)
+    }
+}
+
+/// Give a disabled window's dialog the keyboard. A Delphi TApplication keeps its own choice of form.
 pub(crate) fn focus_target(h: HWND) -> HWND {
-    let Some(app) = delphi_app_window(h) else { return h };
+    let Some(app) = delphi_app_window(h) else { return enabled_dialog(h).unwrap_or(h) };
     let popup = unsafe { GetLastActivePopup(app) };
     if !popup.is_invalid() && popup != app && unsafe { IsWindowVisible(popup).as_bool() } { popup } else { h }
 }
@@ -587,8 +613,13 @@ pub fn minimize(hwnd: isize) {
         }
         return;
     }
-    unsafe {
-        let _ = ShowWindowAsync(h, SW_MINIMIZE);
+    // A window of a program that runs as administrator refuses this from us (error 5) and stayed in front without a word (issue 8507).
+    // The command its own title bar button sends is the second way.
+    if !unsafe { ShowWindowAsync(h, SW_MINIMIZE).as_bool() } {
+        let refused = windows::core::Error::from_thread();
+        if let Err(e) = unsafe { PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)) } {
+            log::warn!("dock: a window cannot be minimized: {refused}; as a command: {e}");
+        }
     }
 }
 
@@ -743,6 +774,36 @@ mod name_tests {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn clicking_a_disabled_window_focuses_its_visible_dialog_even_if_it_never_had_focus() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, WS_EX_NOACTIVATE, WS_POPUP};
+        use windows::core::w;
+
+        struct Pair(HWND);
+        impl Drop for Pair {
+            fn drop(&mut self) {
+                // SAFETY: destroying the owner on this thread also destroys its popup.
+                unsafe { let _ = DestroyWindow(self.0); }
+            }
+        }
+
+        // SAFETY: both windows belong to this test. Neither takes the keyboard.
+        unsafe {
+            let make = |style, owner| CreateWindowExW(style, w!("STATIC"), w!(""), WS_POPUP, -3000, -3000, 16, 16, owner, None, None, None).unwrap();
+            for (style, takes_focus) in [(Default::default(), true), (WS_EX_NOACTIVATE, false)] {
+                let owner = Pair(make(Default::default(), None));
+                let popup = make(style, Some(owner.0));
+                let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
+                assert_eq!(focus_target(owner.0), owner.0, "the main window still takes input");
+                let _ = EnableWindow(owner.0, false);
+                assert_eq!(focus_target(owner.0), if takes_focus { popup } else { owner.0 });
+                let _ = ShowWindow(popup, SW_HIDE);
+                assert_eq!(focus_target(owner.0), owner.0, "a hidden popup stays hidden");
+            }
+        }
+    }
 
     #[test]
     fn a_restored_window_under_another_is_raised_and_then_switched_to() {

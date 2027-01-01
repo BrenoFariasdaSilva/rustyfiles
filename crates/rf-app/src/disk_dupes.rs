@@ -414,8 +414,8 @@ pub(crate) fn may_tick(ticks: &[bool], i: usize) -> bool {
 }
 
 fn btn(id: &'static str, p: &Palette, label: impl Into<SharedString>, primary: bool, enabled: bool) -> Stateful<Div> {
-    div()
-        .id(id)
+    let label: SharedString = label.into();
+    rf_ui::a11y::menu_button(div().id(id), label.clone(), enabled)
         .h(px(30.))
         .px_3()
         .flex()
@@ -427,7 +427,7 @@ fn btn(id: &'static str, p: &Palette, label: impl Into<SharedString>, primary: b
         .when(!primary, |d| d.bg(p.hover).border_1().border_color(p.border).text_color(p.text))
         .when(enabled, |d| d.cursor_pointer().tab_index(0).active(|s| s.opacity(0.8)).when(!primary, |d| d.hover(|s| s.bg(p.pressed))))
         .when(!enabled, |d| d.opacity(0.5))
-        .child(label.into())
+        .child(label)
 }
 
 impl Render for DupesView {
@@ -585,8 +585,7 @@ impl DupesView {
                             1 => Some(t!("+1 sabit bağlantı").to_string()),
                             n => Some(t!("+{n} sabit bağlantı").replace("{n}", &n.to_string())),
                         };
-                        h_flex()
-                            .id(("dup-file", i))
+                        rf_ui::a11y::checkbox(h_flex().id(("dup-file", i)), name.clone(), on)
                             .w_full()
                             .h(px(ROW_H))
                             .px_2()

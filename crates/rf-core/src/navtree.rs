@@ -740,18 +740,28 @@ impl NavTree {
     /// which offered administrator rights and then failed anyway. Closed "by the user", like `collapse_drive`, so that the follow
     /// rule does not open them again while the operation runs.
     pub fn collapse_under(&mut self, roots: &[PathBuf], now_ms: u64) -> bool {
-        fn key(p: &Path) -> String {
-            let s = p.to_string_lossy();
-            let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-            s.trim_end_matches('\\').to_lowercase()
+        // The nodes already carry the key `norm` makes of their path, so the roots are read the
+        // same way once, instead of remaking a lower-case key of every open folder's path and
+        // comparing it with every root. A root `norm` leaves empty (an empty path, or "/" on
+        // Linux) closes nothing, as before: read as a prefix it would close the whole tree.
+        let roots: Vec<String> = roots.iter().map(|r| norm(r)).filter(|r| !r.is_empty()).collect();
+        if roots.is_empty() {
+            return false;
         }
-        let roots: Vec<String> = roots.iter().map(|r| key(r)).filter(|r| !r.is_empty()).collect();
-        let under = |p: &Path| {
-            let p = key(p);
-            roots.iter().any(|r| p == *r || (p.starts_with(r.as_str()) && p.as_bytes().get(r.len()) == Some(&b'\\')))
+        // Deleting a large selection brings as many roots as folders: past a few, the roots go
+        // in a set and each open folder asks after its own ancestors (the parts of its key that
+        // end at a separator, and the key itself) instead of after every root. A drive root
+        // keeps its separator (`c:\`), so that spelling of the ancestor is asked after too.
+        let indexed: Option<HashSet<&str>> = (roots.len() > 16).then(|| roots.iter().map(String::as_str).collect());
+        let under = |key: &str| match &indexed {
+            Some(set) => set.contains(key) || key.match_indices('\\').any(|(i, _)| i > 0 && (set.contains(&key[..i]) || (i == 2 && set.contains(&key[..=i])))),
+            None => roots.iter().any(|r| is_under(r, key)),
         };
         let open: Vec<NodeId> = (0..self.nodes.len() as NodeId)
-            .filter(|&id| self.live(id) && self.nodes[id as usize].expanded && under(&self.nodes[id as usize].path))
+            .filter(|&id| {
+                let n = &self.nodes[id as usize];
+                n.live && n.expanded && under(&n.key)
+            })
             .collect();
         if open.is_empty() {
             return false;
@@ -1655,6 +1665,81 @@ mod tests {
         assert!(watched.iter().any(|p| p.as_os_str() == r"C:\New folder2"), "a folder whose name only begins the same stays open");
         assert!(watched.iter().any(|p| p.as_os_str() == r"C:\keep"), "{watched:?}");
         assert!(!t.collapse_under(&[PathBuf::from(r"C:\New folder")], 6), "nothing left open there");
+    }
+
+    #[test]
+    fn closing_folders_to_be_deleted_reads_forward_slashes_and_a_drive_root() {
+        let mut t = tree();
+        let c = id_of(&t, r"C:\");
+        let r = t.toggle(c, 0).remove(0);
+        t.apply_listing(&r, Ok(items(&["New folder", "keep"])), 0);
+        for p in [r"C:\New folder", r"C:\keep"] {
+            let id = id_of(&t, p);
+            let r = t.toggle(id, 0).remove(0);
+            t.apply_listing(&r, Ok(items(&["inner"])), 0);
+        }
+        let (new, keep, inner) = (id_of(&t, r"C:\New folder"), id_of(&t, r"C:\keep"), id_of(&t, r"C:\New folder\inner"));
+        let r = t.toggle(inner, 0).remove(0);
+        t.apply_listing(&r, Ok(items(&["deep"])), 0);
+        let open = |t: &NavTree, id: NodeId| t.nodes[id as usize].expanded;
+        assert!(!t.collapse_under(&[PathBuf::new()], 5), "an empty root closes nothing");
+        assert!(!t.collapse_under(&[PathBuf::from("C:/kee")], 5), "a name that only begins the same is not the folder");
+        assert!(open(&t, new) && open(&t, inner) && open(&t, keep));
+        // forward slashes name the same folder, and what is open below it closes with it
+        assert!(t.collapse_under(&[PathBuf::from("C:/New folder/")], 6));
+        assert!(!open(&t, new) && !open(&t, inner) && open(&t, c) && open(&t, keep));
+        // a large selection: the drive itself among many roots closes what is left open on it
+        let mut roots: Vec<PathBuf> = (0..20).map(|i| PathBuf::from(format!(r"C:\gone{i}"))).collect();
+        roots.push(PathBuf::from("C:"));
+        assert!(t.collapse_under(&roots, 7));
+        assert!(!open(&t, c) && !open(&t, keep), "the drive root and the folder under it");
+    }
+
+    #[test]
+    fn closing_a_share_to_be_deleted_reads_its_verbatim_spelling() {
+        let mut t = NavTree::new();
+        t.set_roots(vec![root(r"\\?\UNC\server\share", "share", RootKind::Network)], 0);
+        let share = id_of(&t, r"\\?\UNC\server\share");
+        let r = t.toggle(share, 0).remove(0);
+        t.apply_listing(&r, Ok(items(&["folder"])), 0);
+        let folder = id_of(&t, r"\\?\UNC\server\share\folder");
+        let r = t.toggle(folder, 0).remove(0);
+        t.apply_listing(&r, Ok(items(&["inner"])), 0);
+        assert!(t.collapse_under(&[PathBuf::from(r"\\?\UNC\SERVER\share")], 5));
+        assert!(!t.nodes[share as usize].expanded && !t.nodes[folder as usize].expanded);
+    }
+
+    /// Linux has "Work" and "work" side by side: deleting one closes its open branch, not the
+    /// other's, and what is open below it closes with it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn closing_folders_to_be_deleted_keeps_linux_letter_case_apart() {
+        let mut t = NavTree::new();
+        t.set_roots(vec![root("/", "Computer", RootKind::Fixed), root("/home/ali", "ali", RootKind::Profile)], 0);
+        let ali = id_of(&t, "/home/ali");
+        let r = t.toggle(ali, 0).remove(0);
+        t.apply_listing(&r, Ok(items(&["Work", "work"])), 0);
+        for p in ["/home/ali/Work", "/home/ali/work"] {
+            let id = id_of(&t, p);
+            let r = t.toggle(id, 0).remove(0);
+            t.apply_listing(&r, Ok(items(&["sub"])), 0);
+            let sub = id_of(&t, &format!("{p}/sub"));
+            let r = t.toggle(sub, 0).remove(0);
+            t.apply_listing(&r, Ok(items(&["deep"])), 0);
+        }
+        let (work, lower) = (id_of(&t, "/home/ali/Work"), id_of(&t, "/home/ali/work"));
+        let (work_sub, lower_sub) = (id_of(&t, "/home/ali/Work/sub"), id_of(&t, "/home/ali/work/sub"));
+        let open = |t: &NavTree, id: NodeId| t.nodes[id as usize].expanded;
+        assert!(!t.collapse_under(&[PathBuf::new(), PathBuf::from("/")], 5), "an empty root closes nothing, not the whole tree");
+        assert!(!t.collapse_under(&[PathBuf::from("/home/ali/WORK")], 5), "another case is another folder on Linux");
+        assert!(open(&t, work) && open(&t, work_sub) && open(&t, lower) && open(&t, lower_sub));
+        assert!(t.collapse_under(&[PathBuf::from("/home/ali/Work")], 6));
+        assert!(!open(&t, work) && !open(&t, work_sub) && open(&t, lower) && open(&t, lower_sub));
+        // many roots at once read the same way
+        let mut roots: Vec<PathBuf> = (0..20).map(|i| PathBuf::from(format!("/gone{i}"))).collect();
+        roots.push(PathBuf::from("/home/ali/work"));
+        assert!(t.collapse_under(&roots, 7));
+        assert!(!open(&t, lower) && !open(&t, lower_sub));
     }
 
     #[test]

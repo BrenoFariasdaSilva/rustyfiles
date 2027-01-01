@@ -90,10 +90,49 @@ pub fn icon_bgra_chain(srcs: &[IconSource], px: u32) -> anyhow::Result<Bgra> {
     Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no icon source")))
 }
 
-/// The shell's icon for `p` at about `size` px. The shell answers E_PENDING ("not ready yet") when another thread is just extracting
-/// the same icon (the dock asks for many at once, and a program's icon can be asked for at two sizes); the answer is there a moment
-/// later, so a few short waits are worth more than a missing icon.
+/// The biggest frame many programs have. Asked for more, the shell centres that frame in the bigger picture and draws a thin box
+/// around it.
+const SMALL_FRAME_PX: u32 = 48;
+
+/// Whether `img` is a small icon the shell centred in a bigger picture: a thin translucent line along the edges, nothing inside it,
+/// and the icon in the middle [`SMALL_FRAME_PX`]. Scaled down as a whole, such a picture leaves the icon a fifth of its size.
+/// (Measured on Windows 11 at 54, 96, 128 and 256 px: the line is 1 to 5 px wide, its alpha 13 to 77, its corners can be missing.) Pure.
+fn small_icon_in_a_box(img: &Bgra) -> bool {
+    let side = img.width;
+    if side != img.height || side <= SMALL_FRAME_PX || img.data.len() != (side * side * 4) as usize {
+        return false;
+    }
+    let line = side.div_ceil(SMALL_FRAME_PX);
+    let from = (side - SMALL_FRAME_PX) / 2;
+    let middle = from..side - from;
+    let (mut outermost, mut translucent) = (0u32, 0u32);
+    for (i, p) in img.data.as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = (i as u32 % side, i as u32 / side);
+        let edge = x.min(y).min(side - 1 - x).min(side - 1 - y);
+        if edge == 0 {
+            outermost += 1;
+            translucent += u32::from((1..128).contains(&p[3]));
+        } else if edge >= line && p[3] != 0 && !(middle.contains(&x) && middle.contains(&y)) {
+            return false;
+        }
+    }
+    translucent * 10 >= outermost * 9
+}
+
+/// The shell's icon for `p` at about `size` px. A program without a frame that big gives its small one, as big as it is and without
+/// the box the shell draws around it (see [`small_icon_in_a_box`]): the caller scales it to the size it needs.
 fn shell_icon(p: &Path, size: u32) -> anyhow::Result<Bgra> {
+    let img = ask_shell(p, size)?;
+    if !small_icon_in_a_box(&img) {
+        return Ok(img);
+    }
+    Ok(ask_shell(p, SMALL_FRAME_PX).unwrap_or(img))
+}
+
+/// The shell's icon for `p` at about `size` px, as the shell gives it. The shell answers E_PENDING ("not ready yet") when another
+/// thread is just extracting the same icon (the dock asks for many at once, and a program's icon can be asked for at two sizes); the
+/// answer is there a moment later, so a few short waits are worth more than a missing icon.
+fn ask_shell(p: &Path, size: u32) -> anyhow::Result<Bgra> {
     const E_PENDING: i32 = 0x8000_000Au32 as i32;
     let mut tries = 0;
     loop {
@@ -365,6 +404,56 @@ mod tests {
         assert_eq!(request_size(56), 64);
         assert_eq!(request_size(84), 96);
         assert_eq!(request_size(500), 256);
+    }
+
+    /// A `side` px picture with a line of `alpha` along its edges and an opaque square of `icon` px in the middle.
+    fn boxed(side: u32, alpha: u8, icon: u32) -> Bgra {
+        let mut b = solid(side, side, [0; 4]);
+        let from = (side - icon) / 2;
+        for (i, p) in b.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % side, i as u32 / side);
+            if x == 0 || y == 0 || x == side - 1 || y == side - 1 {
+                *p = [168, 168, 168, alpha];
+            } else if (from..from + icon).contains(&x) && (from..from + icon).contains(&y) {
+                *p = [66, 174, 0, 255];
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn a_small_icon_the_shell_put_in_a_box_is_recognised() {
+        for side in [54, 64, 96, 128, 256] {
+            assert!(small_icon_in_a_box(&boxed(side, 47, 48)), "a 48 px icon in a {side} px box");
+        }
+        let mut no_corners = boxed(256, 38, 48);
+        for (x, y) in [(0, 0), (255, 0), (0, 255), (255, 255)] {
+            no_corners.data[((y * 256 + x) * 4 + 3) as usize] = 0;
+        }
+        assert!(small_icon_in_a_box(&no_corners), "the shell leaves the corners of the 256 px box out");
+    }
+
+    #[test]
+    fn an_icon_drawn_at_full_size_is_not_taken_for_a_boxed_one() {
+        assert!(!small_icon_in_a_box(&solid(256, 256, [66, 174, 0, 255])), "an icon that fills the picture");
+        assert!(!small_icon_in_a_box(&boxed(256, 0, 48)), "a small drawing without a box is the icon's own look");
+        assert!(!small_icon_in_a_box(&boxed(256, 255, 48)), "an opaque border is part of the icon");
+        assert!(!small_icon_in_a_box(&boxed(256, 47, 200)), "a big drawing with a thin border");
+        assert!(!small_icon_in_a_box(&boxed(48, 47, 20)), "48 px is what the shell is asked for instead");
+        assert!(!small_icon_in_a_box(&Bgra { width: 256, height: 256, data: Vec::new() }), "a picture without its pixels");
+    }
+
+    /// The shell itself: an icon file with only a 48 px frame, asked for at a size above it.
+    #[test]
+    fn an_icon_without_a_big_frame_fills_the_size_it_is_drawn_at() {
+        let ico = std::env::temp_dir().join(format!("rustyfiles-only-48-px-{}.ico", std::process::id()));
+        image::RgbaImage::from_pixel(48, 48, image::Rgba([0, 174, 66, 255])).save(&ico).unwrap();
+        let b = icon_bgra(&IconSource::Shell(ico.to_string_lossy().into_owned()), 54);
+        let _ = std::fs::remove_file(&ico);
+        let b = b.unwrap();
+        for (x, y) in [(2, 27), (51, 27), (27, 2), (27, 51), (27, 27)] {
+            assert_eq!(at(&b, x, y)[3], 255, "the icon reaches {x},{y}");
+        }
     }
 
     #[test]

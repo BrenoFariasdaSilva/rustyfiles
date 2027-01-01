@@ -15,6 +15,7 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::look::decode::DecodedSource;
 use rf_win::thumbs::Bgra;
 
+use super::animation::Player;
 use super::zoom;
 use crate::look::viewer::{Loaded, MoreItem, Prepared, Probe, ThemeChoice, Viewer};
 use crate::look::config::LookSettings;
@@ -29,8 +30,10 @@ pub const EXTENSIONS: &[&str] = &[
 ];
 
 /// Tam görüntünün en uzun kenarı (GPU doku sınırının altında).
-const MAX_SIDE: u32 = 8192;
+pub(super) const MAX_SIDE: u32 = 8192;
 const RAW_PREVIEW_SIDE: u32 = 2560;
+/// How often a playing film asks whether its window can be seen, and so how soon it goes on once it can.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub struct ImageViewer {
@@ -208,13 +211,17 @@ struct RawPreview {
 pub struct ImageView {
     path: PathBuf,
     active: Rc<Cell<bool>>,
+    /// The window it is drawn in (0 until it is).
+    hwnd: isize,
     /// Asıl boyut (döndürülmüş); yakınlaştırma buna göre.
     dims: Option<(f32, f32)>,
     thumb: Option<Arc<RenderImage>>,
-    /// Each frame's delay (ms); the pixels live once, in `frames`.
-    delays: Vec<u32>,
-    frames: Vec<Arc<RenderImage>>,
-    frame: usize,
+    /// The picture on screen; of an animation, the frame it is at (the others are the player's).
+    frame: Option<Arc<RenderImage>>,
+    player: Option<Player>,
+    /// The turn and the inversion the player makes its frames with.
+    player_look: (u8, bool),
+    play_task: Option<Task<()>>,
     has_alpha: bool,
     exif: Vec<(String, String)>,
     state: State,
@@ -225,10 +232,10 @@ pub struct ImageView {
     label_until: Option<Instant>,
     label_task: Option<Task<()>>,
     inverted: bool,
-    frames_inverted: bool,
+    frame_inverted: bool,
     /// Clockwise quarter turns asked for (issue 4305). Only the view turns: the file stays as it is.
     turned: u8,
-    /// The turn that `dims`, `thumb` and `frames` have now; it follows `turned` once the turned pixels are ready.
+    /// The turn that `dims`, `thumb` and `frame` have now; it follows `turned` once the turned pixels are ready.
     shown_turned: u8,
     redraw_task: Option<Task<()>>,
     redraw_generation: u64,
@@ -261,9 +268,9 @@ struct Ready {
     height: u32,
     exif: Vec<(String, String)>,
     has_alpha: bool,
-    delays: Vec<u32>,
-    frames: Vec<Arc<RenderImage>>,
-    /// The turn its size and frames already have (see `ImageView::turned`).
+    frame: Option<Arc<RenderImage>>,
+    player: Option<Player>,
+    /// The turn its size and frame already have (see `ImageView::turned`).
     turned: u8,
 }
 
@@ -271,7 +278,7 @@ impl Ready {
     fn turn(mut self, quarters: u8) -> Self {
         if quarters % 4 != 0 {
             (self.width, self.height) = turned_size((self.width, self.height), quarters);
-            self.frames = self.frames.iter().filter_map(|f| render_image_owned(turn_pixels(pixels_of(f)?, quarters))).collect();
+            self.frame = self.frame.and_then(|f| render_image_owned(turn_pixels(pixels_of(&f)?, quarters)));
             self.turned = (self.turned + quarters) % 4;
         }
         self
@@ -279,14 +286,37 @@ impl Ready {
 }
 
 fn ready(d: rf_win::look::decode::Decoded) -> Ready {
-    // A GIF can open on an opaque canvas and clear it before the next frame.
-    let has_alpha = d.frames.iter().any(|(b, _)| b.data.chunks_exact(4).any(|p| p[3] < 255));
-    let delays = d.frames.iter().map(|(_, ms)| *ms).collect();
-    let frames = d.frames.into_iter().filter_map(|(b, _)| render_image_owned(b)).collect();
-    Ready { source: d.source, width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames, turned: 0 }
+    let frame = d.frames.into_iter().next().map(|(b, _)| b);
+    let has_alpha = frame.as_ref().is_some_and(|b| see_through(&b.data));
+    Ready { source: d.source, width: d.width, height: d.height, exif: d.exif, has_alpha, frame: frame.and_then(render_image_owned), player: None, turned: 0 }
 }
 
-fn invert_pixels(data: &mut [u8]) {
+pub(super) fn see_through(data: &[u8]) -> bool {
+    data.chunks_exact(4).any(|p| p[3] < 255)
+}
+
+/// How long a frame of an animation stays on screen, by the time its file gives it (ms).
+///
+/// WHY. Many old GIFs give no time, or 10 ms, and were made for browsers, which show such a frame for 100 ms. Taken at its word the
+/// film races.
+pub(super) fn shown_for(ms: u32) -> u32 {
+    if ms <= 10 { 100 } else { ms.max(20) }
+}
+
+/// An animation as soon as its first frames are there; `None` when the file is no animation.
+fn ready_to_play(path: &Path) -> Option<Ready> {
+    let player = Player::start(path, 0, false)?;
+    let (image, has_alpha) = player.shown()?;
+    let (width, height) = size_of(&image);
+    Some(Ready { source: DecodedSource::Image, width, height, exif: Vec::new(), has_alpha, frame: Some(image), player: Some(player), turned: 0 })
+}
+
+fn size_of(img: &RenderImage) -> (u32, u32) {
+    let s = img.size(0);
+    (s.width.0 as u32, s.height.0 as u32)
+}
+
+pub(super) fn invert_pixels(data: &mut [u8]) {
     for px in data.chunks_exact_mut(4) {
         px[0] = 255 - px[0];
         px[1] = 255 - px[1];
@@ -295,7 +325,7 @@ fn invert_pixels(data: &mut [u8]) {
 }
 
 /// The picture turned clockwise by this many quarter turns.
-fn turn_pixels(b: Bgra, quarters: u8) -> Bgra {
+pub(super) fn turn_pixels(b: Bgra, quarters: u8) -> Bgra {
     use image::imageops::{rotate90, rotate180, rotate270};
     let turn = match quarters % 4 {
         1 => rotate90,
@@ -379,11 +409,13 @@ impl ImageView {
         let mut v = Self {
             path: path.clone(),
             active,
+            hwnd: 0,
             dims: dims.map(|(w, h)| (w as f32, h as f32)),
             thumb: None,
-            delays: Vec::new(),
-            frames: Vec::new(),
-            frame: 0,
+            frame: None,
+            player: None,
+            player_look: (0, false),
+            play_task: None,
             has_alpha: false,
             exif: Vec::new(),
             state: State::Loading,
@@ -393,7 +425,7 @@ impl ImageView {
             label_until: None,
             label_task: None,
             inverted: false,
-            frames_inverted: false,
+            frame_inverted: false,
             turned: 0,
             shown_turned: 0,
             redraw_task: None,
@@ -405,7 +437,8 @@ impl ImageView {
         };
         // pencere kapanınca ya da başka dosyaya geçilince GPU dokuları bırakılır
         cx.on_release(|v: &mut Self, cx| {
-            for img in v.frames.drain(..).chain(v.thumb.take()) {
+            let film = v.player.take().map(Player::stop).unwrap_or_default();
+            for img in film.into_iter().chain(v.frame.take()).chain(v.thumb.take()) {
                 cx.drop_image(img, None);
             }
         })
@@ -454,7 +487,7 @@ impl ImageView {
         self._tasks.push(cx.spawn(async move |this, cx| {
             if let Some(t) = thumb.await {
                 let _ = this.update(cx, |v, cx| {
-                    if v.active.get() && v.frames.is_empty() {
+                    if v.active.get() && v.frame.is_none() {
                         let t = turn_pixels(t, v.shown_turned);
                         v.dims.get_or_insert((t.width as f32, t.height as f32));
                         v.thumb = render_image_owned(t);
@@ -465,7 +498,12 @@ impl ImageView {
         }));
         let path = self.path.clone();
         let decode = if raw { decode_picture } else { decode_full };
-        let full = cx.background_spawn(async move { decode(&path, MAX_SIDE).map(ready) });
+        let full = cx.background_spawn(async move {
+            match ready_to_play(&path) {
+                Some(film) => Ok(film),
+                None => decode(&path, MAX_SIDE).map(ready),
+            }
+        });
         self._tasks.push(cx.spawn(async move |this, cx| {
             let r = match full.await {
                 Ok(d) => Ok(Self::turn_like_view(&this, d, cx).await),
@@ -498,23 +536,26 @@ impl ImageView {
                     _ => {}
                 }
                 crate::look::trace::mark(if preview.is_some() { "raw embedded preview" } else { "tam resim" });
+                // The full picture keeps the framing set on the thumbnail (#8512).
+                if self.thumb.is_some() {
+                    if let (Some(zoom), Some((width, _))) = (self.zoom, self.dims) {
+                        self.zoom = Some(zoom::keep_shown_width(zoom, width, d.width as f32));
+                    }
+                }
                 self.dims = Some((d.width as f32, d.height as f32));
                 self.shown_turned = d.turned;
                 self.exif = d.exif;
                 self.has_alpha = d.has_alpha;
-                self.delays = d.delays;
-                for img in std::mem::replace(&mut self.frames, d.frames) {
-                    cx.drop_image(img, None);
+                self.show_frame(d.frame, cx);
+                self.frame_inverted = false;
+                if let Some(player) = d.player {
+                    self.play(player, (0, false), cx);
                 }
-                self.frames_inverted = false;
-                self.refresh_frames(cx);
+                self.refresh_frame(cx);
                 if let Some(t) = self.thumb.take() {
                     cx.drop_image(t, None);
                 }
                 self.state = State::Ready;
-                if self.frames.len() > 1 {
-                    self.animate(cx);
-                }
             }
             Err(e) => {
                 log::warn!("look image {}: {e:#}", self.path.display());
@@ -558,12 +599,8 @@ impl ImageView {
                 }
                 match result {
                     Ok(mut detail) => {
-                        let frame_size = |f: &Arc<RenderImage>| {
-                            let size = f.size(0);
-                            (size.width.0 as u32, size.height.0 as u32)
-                        };
-                        if v.frames.first().zip(detail.frames.first()).is_some_and(|(preview, image)| {
-                            detail_improves(turned_size(frame_size(preview), v.shown_turned), turned_size(frame_size(image), detail.turned))
+                        if v.frame.as_ref().zip(detail.frame.as_ref()).is_some_and(|(preview, image)| {
+                            detail_improves(turned_size(size_of(preview), v.shown_turned), turned_size(size_of(image), detail.turned))
                         }) {
                             if detail.turned != v.shown_turned {
                                 v.zoom = None;
@@ -604,35 +641,96 @@ impl ImageView {
         false
     }
 
-    fn animate(&mut self, cx: &mut Context<Self>) {
-        let delays: Vec<u32> = self.delays.clone();
-        self._tasks.push(cx.spawn(async move |this, cx| {
-            let mut i = 0usize;
+    /// Puts a picture on screen in the place of the one there.
+    fn show_frame(&mut self, image: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.frame, image);
+        // (a frame the player still has stays with the GPU: it comes round again)
+        if let Some(old) = old.filter(|f| !self.player.as_ref().is_some_and(|p| p.keeps(f))) {
+            cx.drop_image(old, None);
+        }
+    }
+
+    /// Plays the film from where `player` is; `look` is the turn and the inversion its frames have.
+    fn play(&mut self, player: Player, look: (u8, bool), cx: &mut Context<Self>) {
+        self.stop_film(cx);
+        self.player = Some(player);
+        self.player_look = look;
+        self.play_task = Some(cx.spawn(async move |this, cx| {
+            let mut wait = Duration::ZERO;
+            let (mut seen, mut looked) = (true, Instant::now());
             loop {
-                cx.background_executor().timer(Duration::from_millis(delays[i % delays.len()].max(20) as u64)).await;
-                i += 1;
-                if this
-                    .update(cx, |v, cx| {
-                        v.frame = i % v.frames.len().max(1);
+                cx.background_executor().timer(wait).await;
+                let next = this.update(cx, |v, cx| {
+                    // Nobody sees a minimized or covered window: the film rests at its frame, and with it the decoder, which waits
+                    // for a frame to be shown.
+                    if looked.elapsed() >= LOOK_EVERY {
+                        looked = Instant::now();
+                        seen = v.hwnd == 0 || rf_win::window::in_sight(v.hwnd);
+                    }
+                    if !seen {
+                        return Some(LOOK_EVERY);
+                    }
+                    let step = v.player.as_ref()?.step(Instant::now());
+                    if let Some((image, clear)) = step.shown {
+                        // A GIF can open on an opaque canvas and clear it before the next frame.
+                        v.has_alpha |= clear;
+                        v.show_frame(Some(image), cx);
                         cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
+                    }
+                    for img in step.gone {
+                        cx.drop_image(img, None);
+                    }
+                    step.wait
+                });
+                match next {
+                    Ok(Some(next)) => wait = next,
+                    _ => break,
                 }
             }
         }));
     }
 
+    fn stop_film(&mut self, cx: &mut Context<Self>) {
+        self.play_task = None;
+        for img in self.player.take().map(Player::stop).unwrap_or_default() {
+            cx.drop_image(img, None);
+        }
+    }
+
+    /// Starts the film again with the turn and the colours asked for: every frame is made anew, so it begins at its first. The frame
+    /// on screen stands (`refresh_frame` turns it) until then.
+    fn replay(&mut self, cx: &mut Context<Self>) {
+        let look = (self.turned, self.inverted);
+        self.stop_film(cx);
+        self.player_look = look;
+        let path = self.path.clone();
+        let start = cx.background_spawn(async move { Player::start(&path, look.0, look.1) });
+        self.play_task = Some(cx.spawn(async move |this, cx| {
+            let Some(player) = start.await else { return };
+            // (`play` puts its own task in the place of this one)
+            let _ = this.update(cx, |v, cx| {
+                let Some((image, _)) = player.shown().filter(|_| v.active.get()) else { return };
+                // the turned copy of the old frame may still be on its way: this one takes its place
+                v.redraw_generation = v.redraw_generation.wrapping_add(1);
+                v.redraw_task = None;
+                v.set_shown_turn(turns_left(v.shown_turned, look.0));
+                v.frame_inverted = look.1;
+                v.show_frame(Some(image), cx);
+                v.play(player, look, cx);
+                cx.notify();
+            });
+        }));
+    }
+
     fn toggle_invert(&mut self, cx: &mut Context<Self>) {
         self.inverted = !self.inverted;
-        self.refresh_frames(cx);
+        self.refresh_frame(cx);
         cx.notify();
     }
 
     fn turn(&mut self, quarters: u8, cx: &mut Context<Self>) {
         self.turned = (self.turned + quarters) % 4;
-        if self.frames.is_empty() {
+        if self.frame.is_none() {
             // still loading: the small picture turns at once, and the full one comes in turned (`turn_like_view`)
             let quarters = turns_left(self.shown_turned, self.turned);
             if let Some(t) = self.thumb.take() {
@@ -641,7 +739,7 @@ impl ImageView {
             }
             self.set_shown_turn(quarters);
         } else {
-            self.refresh_frames(cx);
+            self.refresh_frame(cx);
         }
         cx.notify();
     }
@@ -656,37 +754,37 @@ impl ImageView {
         }
     }
 
-    /// Brings the frames to the colours and the turn asked for, off the UI thread.
-    fn refresh_frames(&mut self, cx: &mut Context<Self>) {
+    /// Brings the picture on screen to the colours and the turn asked for, off the UI thread; a film goes on with them.
+    fn refresh_frame(&mut self, cx: &mut Context<Self>) {
         self.redraw_generation = self.redraw_generation.wrapping_add(1);
         self.redraw_task = None;
+        // (a film has its task while its player is still being made, too)
+        if self.play_task.is_some() && self.player_look != (self.turned, self.inverted) {
+            self.replay(cx);
+        }
         let quarters = turns_left(self.shown_turned, self.turned);
-        let invert = self.inverted != self.frames_inverted;
-        if (!invert && quarters == 0) || self.frames.is_empty() {
+        let invert = self.inverted != self.frame_inverted;
+        if !invert && quarters == 0 {
             return;
         }
-        let frames = self.frames.clone();
+        let Some(frame) = self.frame.clone() else { return };
         let generation = self.redraw_generation;
         let inverted = self.inverted;
         let work = cx.background_spawn(async move {
-            frames.iter().map(|f| {
-                let mut b = turn_pixels(pixels_of(f)?, quarters);
-                if invert {
-                    invert_pixels(&mut b.data);
-                }
-                render_image_owned(b)
-            }).collect::<Option<Vec<_>>>()
+            let mut b = turn_pixels(pixels_of(&frame)?, quarters);
+            if invert {
+                invert_pixels(&mut b.data);
+            }
+            render_image_owned(b)
         });
         self.redraw_task = Some(cx.spawn(async move |this, cx| {
             let redrawn = work.await;
             let _ = this.update(cx, |v, cx| {
                 if v.active.get() && v.redraw_generation == generation {
                     v.redraw_task = None;
-                    if let Some(redrawn) = redrawn {
-                        for img in std::mem::replace(&mut v.frames, redrawn) {
-                            cx.drop_image(img, None);
-                        }
-                        v.frames_inverted = inverted;
+                    if redrawn.is_some() {
+                        v.show_frame(redrawn, cx);
+                        v.frame_inverted = inverted;
                         v.set_shown_turn(quarters);
                         cx.notify();
                     }
@@ -696,9 +794,9 @@ impl ImageView {
     }
 
     fn png_bytes(&self) -> Option<Vec<u8>> {
-        let f = self.frames.get(self.frame.min(self.frames.len().saturating_sub(1)))?;
+        let f = self.frame.as_ref()?;
         // (a turn or an inversion that is still being drawn is in the copy already)
-        encode_png(turn_pixels(pixels_of(f)?, turns_left(self.shown_turned, self.turned)), self.inverted != self.frames_inverted)
+        encode_png(turn_pixels(pixels_of(f)?, turns_left(self.shown_turned, self.turned)), self.inverted != self.frame_inverted)
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
@@ -754,6 +852,7 @@ fn area_of(window: &Window) -> (f32, f32) {
 
 impl Render for ImageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.hwnd = crate::look::window::hwnd_of(window);
         let light = cx.global::<LookSettings>().look_image_theme == LookImageTheme::Light;
         let (bg, fg) = if light { (rgb(0xf3f3f3), rgb(0x1a1a1a)) } else { (rgb(0x1c1c1c), rgb(0xf0f0f0)) };
         let area = area_of(window);
@@ -762,7 +861,7 @@ impl Render for ImageView {
             self.offset = zoom::clamp_offset(self.offset, shown, area);
         }
         let (ox, oy) = self.offset;
-        let image = self.frames.get(self.frame).cloned().or_else(|| self.thumb.clone());
+        let image = self.frame.clone().or_else(|| self.thumb.clone());
         let label = self.label_until.filter(|t| Instant::now() < *t).and(layout).map(|(z, ..)| crate::i18n::pct(z * 100.0));
 
         let mut root = div()
@@ -938,23 +1037,6 @@ mod tests {
         assert_eq!(turn_of_key("r", &Modifiers { alt: true, ..ctrl }), None);
         assert_eq!(turn_of_key("r", &Modifiers::default()), None);
         assert_eq!(turn_of_key("c", &ctrl), None);
-    }
-
-    #[test]
-    fn transparency_after_an_opaque_first_frame_needs_the_checkerboard() {
-        let frame = |alpha| Bgra { width: 1, height: 1, data: vec![0, 0, 255, alpha] };
-        for alpha in [255, 0, 128] {
-            let image = super::ready(rf_win::look::decode::Decoded {
-                source: super::DecodedSource::Image,
-                frames: vec![(frame(255), 30), (frame(alpha), 70)],
-                orientation: 1,
-                exif: Vec::new(),
-                width: 1,
-                height: 1,
-            });
-            assert_eq!(image.has_alpha, alpha < 255);
-            assert_eq!(image.delays, [30, 70]);
-        }
     }
 
     #[test]

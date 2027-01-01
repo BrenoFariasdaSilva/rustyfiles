@@ -283,8 +283,9 @@ impl FolderView {
                 if self.selected.len() == 1 {
                     menu.items.push(Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(&me, |v, w, cx| v.begin_rename(w, cx))).hint("F2"));
                 }
-                // (Shift held at the click deletes for good, as Shift+Del does: Discord 2026-12-25)
-                menu.items.push(Item::action(t!("Sil"), icon(L::Trash), act(&me, |v, w, cx| v.delete_selected(w.modifiers().shift, w, cx))).hint("Del"));
+                // (Shift held at the click deletes for good, as Shift+Del does: Discord 2026-12-25. The keyboard is asked too: the menu
+                // is a window of its own, and the main window behind it may not have heard of a Shift pressed after it opened)
+                menu.items.push(Item::action(t!("Sil"), icon(L::Trash), act(&me, |v, w, cx| v.delete_selected(shift_down() || w.modifiers().shift, w, cx))).hint("Del"));
             }
             if background || self.selected_is_single_dir() {
                 menu.items.push(Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(&me, move |v, w, cx| {
@@ -366,7 +367,8 @@ impl FolderView {
             fluent_menu::show_context_at_once(menu, pos, act(&me, move |v, w, cx| v.show_native_menu(background, w, cx)), window, cx)
         };
         let kind = if background { "folder background" } else if self.selected_are_dirs() { "folders" } else { "files" };
-        menu_view.update(cx, |m, _| m.expect_rows(kind));
+        let file_type = if kind == "files" { file_type_of(&items) } else { String::new() };
+        menu_view.update(cx, |m, _| m.expect_rows(kind, file_type));
         if !background {
             self.prepare_again_after(&menu_view, items.clone(), cx);
         }
@@ -440,6 +442,13 @@ impl FolderView {
         if send_to {
             let st_weak = menu_weak.clone();
             let st_drives = drives.clone();
+            // in the Explorer look the drives wear Windows' own icons, as in the sidebar (issue 8822): asked for now, drawn if they are
+            // there when the submenu is filled (a share that is gone must not hold it; the next menu has them)
+            let prefs = cx.global::<crate::settings::Settings>();
+            let st_images = (prefs.windows_file_explorer_theme || prefs.menu_windows_icons).then(|| self.images.clone());
+            if let Some(images) = &st_images {
+                drive_icons(drives.clone(), Some(images), cx);
+            }
             let st_items = send_items.clone();
             let st_names = send_names.clone();
             cx.spawn(async move |_, cx| {
@@ -452,7 +461,7 @@ impl FolderView {
                 let targets = rx.await.unwrap_or_default();
                 let _ = cx.update(|cx| {
                     if let Some(m) = st_weak.upgrade() {
-                        let pending = send_to_items(targets, st_drives, st_items);
+                        let pending = send_to_items(targets, drive_icons(st_drives, st_images.as_ref(), cx), st_items);
                         m.update(cx, |m, cx| m.set_pending("sendto", pending, cx));
                     }
                 });
@@ -647,7 +656,7 @@ impl FolderView {
             .key('p'),
             Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), !root, act(me, |v, w, cx| v.rename_selection(w, cx))).keys("F2").key('m'),
             Quick::new(L::Share2, t!("Paylaş"), true, act(me, |v, w, cx| v.share(w, cx))),
-            Quick::new(L::Trash, t!("Sil  (Del)"), !root, act(me, |v, w, cx| v.delete_selected(w.modifiers().shift, w, cx))).keys("Del").key('d'),
+            Quick::new(L::Trash, t!("Sil  (Del)"), !root, act(me, |v, w, cx| v.delete_selected(shift_down() || w.modifiers().shift, w, cx))).keys("Del").key('d'),
             Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))).keys("Alt+Enter").key('r'),
         ];
         // (Share is Windows' share sheet: Linux has none, and the button did nothing there)
@@ -687,7 +696,11 @@ impl FolderView {
                 .first()
                 .and_then(|path| {
                     let parsing = path.to_string_lossy();
-                    self.images.update(cx, |images, cx| images.shell_icon_ui(&parsing, 16, cx))
+                    self.images.update(cx, |images, cx| {
+                        // (on rustyfiles itself the icon chosen in Settings, as the Dock and the taskbar show it, issue 3416)
+                        let ours = rf_win::app_icon::points_at_us(&parsing).then(|| images.chosen_app_icon_ui(16, cx)).flatten();
+                        ours.or_else(|| images.shell_icon_ui(&parsing, 16, cx))
+                    })
                 })
                 .map(MenuIcon::Image)
                 // while that one is on its way, the icon its row shows, which is most often at hand already (issues 3393, 3571: the
@@ -2733,14 +2746,25 @@ fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
             made.extend(more);
             failed = failed.or(e);
         }
+        // (a folder of the Store's apps takes none from an administrator either: the desktop is offered, as Explorer does)
+        let left: Vec<PathBuf> = if failed.is_some() { refused.into_iter().filter(|(l, _)| !made.contains(l)).map(|(_, t)| t).collect() } else { Vec::new() };
         // (Ctrl+Z takes them away, and does not undo the operation before them: see `paste_shortcuts`)
         if !made.is_empty() {
             crate::undo::push(crate::undo::UndoOp::CreatedAll { paths: made });
         }
-        let _ = tx.send(failed);
+        let _ = tx.send((failed, left));
     });
     cx.spawn(async move |cx| {
-        if let Ok(Some(e)) = rx.await {
+        let Ok((Some(e), left)) = rx.await else { return };
+        let desktop = if left.is_empty() { None } else { rf_win::known::known_folders().into_iter().find(|(k, _)| *k == rf_win::known::KnownFolder::Desktop).map(|(_, p)| p) };
+        let Some(desktop) = desktop else { return crate::ops::tell_new_item_failed(e, cx) };
+        log::warn!("shortcut refused, the desktop is offered: {e:#}");
+        let text = t!("Bu klasörde kısayol oluşturulamıyor. Masaüstünde oluşturulsun mu?").to_string();
+        let answer = cx.update(|cx| cx.active_window().and_then(|w| w.update(cx, |_, window, cx| crate::prompt::ask(t!("Kısayol oluştur"), text, window, cx)).ok()));
+        let Some(answer) = answer else { return };
+        if answer.await == Ok(true)
+            && let Err(e) = cx.background_spawn(async move { crate::ops::make_shortcuts(&left, &desktop) }).await
+        {
             crate::ops::tell_new_item_failed(e, cx);
         }
     })
@@ -3475,9 +3499,20 @@ fn send_to_fits(items: &[PathBuf], cx: &App) -> bool {
         && items.iter().all(|p| p.parent() == Some(parent) && !(crate::archive_view::split(p).is_some() && !p.exists()))
 }
 
+/// The drives of "Send to" with the icon each row draws: Windows' own from `images` (the Explorer look) when it is there, else ours.
+fn drive_icons(drives: Vec<(PathBuf, String, L)>, images: Option<&Entity<crate::image_cache::ImageCache>>, cx: &mut App) -> Vec<(PathBuf, String, MenuIcon)> {
+    drives
+        .into_iter()
+        .map(|(root, name, l)| {
+            let own = images.and_then(|im| im.update(cx, |c, cx| c.shell_icon_ui(&root.to_string_lossy(), 16, cx)));
+            (root, name, own.map_or_else(|| icon(l), MenuIcon::Image))
+        })
+        .collect()
+}
+
 /// The "Send to" submenu: the SendTo folder's entries, then the removable and network drives, as Explorer's menu has them. A click
 /// drops the items on the entry (a copy or a link, never a move), on the shell's worker thread.
-fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, items: Vec<PathBuf>) -> Pending {
+fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, MenuIcon)>, items: Vec<PathBuf>) -> Pending {
     let send = |target: PathBuf, items: Vec<PathBuf>| {
         move |_: &mut Window, _: &mut App| {
             let (target, items) = (target.clone(), items.clone());
@@ -3499,7 +3534,7 @@ fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, it
         if !out.is_empty() {
             out.push(Item::Separator);
         }
-        out.extend(drives.into_iter().map(|(root, name, l)| Item::action(name, icon(l), send(root, items.clone()))));
+        out.extend(drives.into_iter().map(|(root, name, picture)| Item::action(name, picture, send(root, items.clone()))));
     }
     if out.is_empty() {
         out.push(Item::action(t!("Boş"), icon(L::Send), |_, _| {}).enabled(false));
@@ -3555,8 +3590,9 @@ fn open_with_row(app: &rf_win::openwith::App, ext: String, items: Vec<PathBuf>, 
         // an item inside an archive is extracted first (issue 2995)
         crate::archive_view::with_real_items(cx, items, move |real| {
             rf_win::sta::run(move |_| {
-                if let Err(e) = rf_win::openwith::invoke(&ext, &id, &real) {
-                    log::warn!("open with {id:?}: {e:#}");
+                match rf_win::openwith::invoke(&ext, &id, &real) {
+                    Ok(()) => real.iter().for_each(|f| rf_win::openrules::note_opened(f)),
+                    Err(e) => log::warn!("open with {id:?}: {e:#}"),
                 }
             });
             Ok(())
@@ -3671,6 +3707,14 @@ fn tidy(items: Vec<ShellItem>) -> Vec<ShellItem> {
 }
 
 /// The item's own names, which programs write into their commands, as the file list's menu takes them out (`variable_names`).
+/// The extension all these files have, in small letters; empty when they differ or have none. For
+/// [`fluent_menu::MenuView::expect_rows`].
+pub(crate) fn file_type_of(items: &[PathBuf]) -> String {
+    let ext = |p: &PathBuf| p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let Some(first) = items.first().map(ext) else { return String::new() };
+    if items.iter().all(|p| ext(p) == first) { first } else { String::new() }
+}
+
 pub(crate) fn names_of_target(target: &ShellTarget) -> Vec<String> {
     match target {
         ShellTarget::One(p) | ShellTarget::Background(p) | ShellTarget::Desktop(p) => variable_names(std::slice::from_ref(p), p.parent().unwrap_or(p)),
@@ -3687,7 +3731,7 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
     if inline && let Some(m) = menu.upgrade() {
         m.update(cx, |m, _| m.hold_back("more"));
     }
-    let _ = menu.update(cx, |m, _| m.expect_rows("sidebar"));
+    let _ = menu.update(cx, |m, _| m.expect_rows("sidebar", String::new()));
     let names = names_of_target(&target);
     let (tx, rx) = oneshot::channel();
     rf_win::sta::run_menu(move |owner| {
@@ -3917,7 +3961,7 @@ impl FolderView {
         } else {
             fluent_menu::show_context(menu, window.mouse_position(), window, cx)
         };
-        menu_view.update(cx, |m, _| m.expect_rows(if background { "device background" } else { "device items" }));
+        menu_view.update(cx, |m, _| m.expect_rows(if background { "device background" } else { "device items" }, String::new()));
         let target = match items.as_slice() {
             [] => ShellTarget::Background(PathBuf::from(&parsing)),
             [one] => ShellTarget::One(one.clone()),

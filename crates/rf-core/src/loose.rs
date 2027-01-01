@@ -95,7 +95,13 @@ impl Loose {
             }
             Text::folded(&folded)
         };
-        let near = [self.pieces(&text), self.typo(&text), self.gaps(&text)].into_iter().flatten().max()?;
+        // Rule 3 scores at most 50 + at_start, rule 1 at least 55 + at_start (four pieces at
+        // most) and rule 2 at least 60 + at_start (two typos at most), so when either of
+        // those matched, rule 3 cannot change the best score and is not run at all.
+        let near = match [self.pieces(&text), self.typo(&text)].into_iter().flatten().max() {
+            Some(best) => best,
+            None => self.gaps(&text)?,
+        };
         // among equals the shorter name: more of it was typed
         Some(near + (40 - text.letters.len() as i32).max(0) / 8)
     }
@@ -190,15 +196,49 @@ impl Loose {
 }
 
 /// A name as its letters (folded, separators left out) and where its words start among them.
+/// Both live on the stack for ordinary names: this is made for every name that passes the
+/// letters-set test, and two heap allocations apiece cost more than the rules below.
 struct Text {
-    letters: Vec<char>,
-    starts: Vec<usize>,
+    letters: Buf<char, 64>,
+    starts: Buf<usize, 16>,
+}
+
+/// A small buffer that only goes to the heap past `N` items.
+struct Buf<T: Copy + Default, const N: usize> {
+    stack: [T; N],
+    len: usize,
+    heap: Vec<T>,
+}
+
+impl<T: Copy + Default, const N: usize> Buf<T, N> {
+    fn new() -> Buf<T, N> {
+        Buf { stack: [T::default(); N], len: 0, heap: Vec::new() }
+    }
+    fn push(&mut self, v: T) {
+        if self.heap.is_empty() && self.len < N {
+            self.stack[self.len] = v;
+            self.len += 1;
+        } else {
+            if self.heap.is_empty() {
+                self.heap.extend_from_slice(&self.stack[..self.len]);
+            }
+            self.heap.push(v);
+            self.len += 1;
+        }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> std::ops::Deref for Buf<T, N> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        if self.heap.is_empty() { &self.stack[..self.len] } else { &self.heap }
+    }
 }
 
 impl Text {
     /// The words of `ProjectReport` too: a capital after a small letter starts one, and so does a number after letters.
     fn ascii(name: &str) -> Text {
-        let mut t = Text { letters: Vec::with_capacity(name.len()), starts: Vec::new() };
+        let mut t = Text { letters: Buf::new(), starts: Buf::new() };
         let mut before = b' ';
         for b in name.bytes() {
             if b.is_ascii_alphanumeric() {
@@ -215,7 +255,7 @@ impl Text {
     /// Where a word of a dense script starts nothing in the name says: the 项目 of `2026年项目报告` stands behind the year and its
     /// 年. So each of its letters may start one, and so does another letter right behind it.
     fn folded(name: &str) -> Text {
-        let mut t = Text { letters: Vec::new(), starts: Vec::new() };
+        let mut t = Text { letters: Buf::new(), starts: Buf::new() };
         let mut inside = false;
         for c in name.chars() {
             if c.is_alphanumeric() {

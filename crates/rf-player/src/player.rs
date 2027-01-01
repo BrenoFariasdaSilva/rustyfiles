@@ -203,6 +203,10 @@ fn map_channels(src: &[f32], from: usize, to: usize) -> Vec<f32> {
     if from == to || from == 0 {
         return src.to_vec();
     }
+    if to == 1 {
+        // one speaker gets what two would, both sides together: it got the left channel alone (#8586)
+        return map_channels(src, from, 2).chunks_exact(2).map(|f| (f[0] + f[1]) * 0.5).collect();
+    }
     let frames = src.len() / from;
     let mut out = Vec::with_capacity(frames * to);
     for f in src.chunks_exact(from) {

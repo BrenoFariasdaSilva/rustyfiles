@@ -94,7 +94,8 @@ pub fn over(scroll: &ScrollHandle, at: Point<Pixels>) -> bool {
 }
 
 /// Hears the wheel for the list; the window draws it before the folder. WHY: while the list is up a key is held, mostly Ctrl, and a
-/// folder takes Ctrl and the wheel for the size of its items wherever the pointer is in it, before anything drawn after it hears of it.
+/// folder takes Ctrl and the wheel for the size of its items, before anything drawn after it hears of it. (Since issue 8698 it leaves
+/// them alone where something like this list lies over it.)
 pub fn wheel(scroll: &ScrollHandle) -> AnyElement {
     let scroll = scroll.clone();
     canvas(

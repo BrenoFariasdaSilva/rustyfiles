@@ -9,6 +9,7 @@
 //! - A program starts with its `Exec=` line, the files put in for its field codes (`%f %F %u %U`).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::ctxmenu::ShellIcon;
@@ -434,7 +435,7 @@ pub fn invoke(ext: &str, id: &str, items: &[PathBuf]) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no program {id:?} for {ext}"))?;
     let dir = items.first().and_then(|p| entry.start_in(p));
     for argv in command_lines(&entry, items) {
-        let argv = if entry.terminal { crate::shell::in_terminal(argv)? } else { argv };
+        let argv = if entry.terminal { in_terminal(argv)? } else { argv };
         let (program, args) = argv.split_first().ok_or_else(|| anyhow::anyhow!("{}: empty Exec line", entry.id))?;
         crate::shell::spawn_detached(Path::new(program), args, dir.as_deref())?;
     }
@@ -537,7 +538,7 @@ pub(crate) fn open_as(mime: &str, path: &Path) -> bool {
     let dir = entry.start_in(path);
     command_lines(&entry, std::slice::from_ref(&path.to_path_buf()))
         .into_iter()
-        .map(|argv| if entry.terminal { crate::shell::in_terminal(argv).unwrap_or_default() } else { argv })
+        .map(|argv| if entry.terminal { in_terminal(argv).unwrap_or_default() } else { argv })
         .all(|argv| argv.split_first().is_some_and(|(program, args)| crate::shell::spawn_detached(Path::new(program), args, dir.as_deref()).is_ok()))
 }
 
@@ -849,43 +850,44 @@ pub(crate) fn name_keys(lang: &str) -> Vec<String> {
 
 /// The command lines that open `items` with `entry`: one when its `Exec` takes a list (`%F`, `%U`), else one per item.
 /// A command with no field code for files gets them at its end.
-pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<String>> {
+/// (The files' names are bytes, not always text: one that is not UTF-8 goes over as it is.)
+pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<OsString>> {
     let words = split_exec(&entry.exec);
     let takes_list = words.iter().any(|w| w == "%F" || w == "%U");
     let takes_one = words.iter().any(|w| w.contains("%f") || w.contains("%u"));
-    let build = |files: &[PathBuf]| -> Vec<String> {
+    let build = |files: &[PathBuf]| -> Vec<OsString> {
         let mut out = Vec::new();
         let mut placed = false;
         for w in &words {
             match w.as_str() {
                 "%F" | "%U" => {
-                    out.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
+                    out.extend(files.iter().map(|f| f.clone().into_os_string()));
                     placed = true;
                 }
                 "%i" => {
                     if !entry.icon.is_empty() {
                         out.push("--icon".into());
-                        out.push(entry.icon.clone());
+                        out.push(entry.icon.clone().into());
                     }
                 }
                 _ => {
-                    let mut s = String::new();
+                    let mut s = OsString::new();
                     let mut chars = w.chars().peekable();
                     while let Some(c) = chars.next() {
                         if c != '%' {
-                            s.push(c);
+                            s.push(c.encode_utf8(&mut [0; 4]));
                             continue;
                         }
                         match chars.next() {
-                            Some('%') => s.push('%'),
+                            Some('%') => s.push("%"),
                             Some('f') | Some('u') => {
                                 if let Some(f) = files.first() {
-                                    s.push_str(&f.to_string_lossy());
+                                    s.push(f);
                                 }
                                 placed = true;
                             }
-                            Some('c') => s.push_str(&entry.name),
-                            Some('k') => s.push_str(&entry.path.to_string_lossy()),
+                            Some('c') => s.push(&entry.name),
+                            Some('k') => s.push(&entry.path),
                             // deprecated (%d %D %n %N %v %m) and unknown codes are dropped
                             _ => {}
                         }
@@ -897,7 +899,7 @@ pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<String>
             }
         }
         if !placed {
-            out.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
+            out.extend(files.iter().map(|f| f.clone().into_os_string()));
         }
         out
     };
@@ -906,6 +908,11 @@ pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<String>
     } else {
         items.iter().map(|i| build(std::slice::from_ref(i))).collect()
     }
+}
+
+/// `argv` as a command line that runs it in the user's terminal, whose own part comes first.
+fn in_terminal(argv: Vec<OsString>) -> anyhow::Result<Vec<OsString>> {
+    Ok(crate::shell::in_terminal(Vec::new())?.into_iter().map(OsString::from).chain(argv).collect())
 }
 
 /// An `Exec` value split into words, read as GLib does: first the escapes every value of a desktop file can have (`\\` is a
@@ -1048,6 +1055,19 @@ mod tests {
     fn a_single_file_code_starts_one_command_per_file() {
         let lines = command_lines(&entry("tool %u"), &files(&["/a.txt", "/b.txt"]));
         assert_eq!(lines, [vec!["tool", "/a.txt"], vec!["tool", "/b.txt"]]);
+    }
+
+    /// An old disk or archive can hold names that are not UTF-8. The program was given another name, one with \u{FFFD} in it, and said
+    /// that there is no such file.
+    #[test]
+    fn a_name_that_is_not_text_reaches_the_program_as_it_is() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let file = PathBuf::from(std::ffi::OsStr::from_bytes(b"/old/caf\xe9.txt"));
+        for exec in ["tool --file %f", "tool --file=%u", "tool --new %F", "tool --new %U", "tool --new"] {
+            let line = command_lines(&entry(exec), std::slice::from_ref(&file)).remove(0);
+            let last = line.last().unwrap().as_bytes();
+            assert!(last.ends_with(b"/old/caf\xe9.txt"), "{exec}: {line:?}");
+        }
     }
 
     #[test]

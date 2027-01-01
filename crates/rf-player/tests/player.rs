@@ -127,6 +127,23 @@ fn the_surrounds_of_five_channels_are_heard_from_the_surrounds() {
     }
 }
 
+/// #8586: a mono output, as a headset in its call mode is, played the left channel alone.
+#[test]
+fn every_channel_is_heard_on_one_speaker() {
+    for (levels, name) in [
+        (&[16384, 0][..], "left"),
+        (&[0, 16384], "right"),
+        (&[0, 0, 16384, 0, 0, 0], "the centre of 5.1"),
+        (&[0, 0, 0, 0, 0, 16384], "the right surround of 5.1"),
+    ] {
+        let heard = played(levels, 1);
+        assert!(heard[0] > 0.05, "{name}: {heard:?}");
+    }
+    // both sides count the same, and two full ones do not go over the top
+    assert_eq!(played(&[16384, 0], 1), played(&[0, 16384], 1));
+    assert!(played(&[i16::MAX, i16::MAX], 1)[0] <= 1.0);
+}
+
 #[test]
 fn seek_shows_right_frame() {
     let mut p = Player::new(open(&data("h264.mp4")).unwrap(), Box::new(NullSink::new(48000, 2)));

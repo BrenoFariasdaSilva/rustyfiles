@@ -1034,16 +1034,23 @@ pub fn donate_answered(s: &mut crate::settings::Settings, donated: bool) {
     s.donate_seen = s.donate_seen.saturating_add(1);
 }
 
-/// Counted at each start of the app that opens a window (not for test copies or a dialog-only start). The very first start of a
-/// new install also asks whether folders open in rustyfiles (`ask_first_start`).
+/// The first window is about to open and this start will be counted once it is up ([`count_start`], after it): until then this
+/// keeps the window's own opening from counting the same start a second time (`count_window_from_none`).
+pub fn start_will_be_counted() {
+    START_COUNTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Counted at each start of the app that opens a window (not for test copies or a dialog-only start), once that window is open, so
+/// nothing of it stands before the window; the first start's question still comes after it (`ask_first_start`). The very first start
+/// of a new install also asks whether folders open in rustyfiles. Bookkeeping only: nothing drawn reads it but the strips, and no
+/// side effect does.
 pub fn count_start(cx: &mut gpui::App) {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() {
         return;
     }
-    START_COUNTED.store(true, std::sync::atomic::Ordering::Relaxed);
     let now = chrono::Utc::now().timestamp_millis();
     let first = cx.global::<crate::settings::Settings>().first_start_ms == 0;
-    crate::settings::update(cx, |s| {
+    crate::settings::update_bookkeeping(cx, |s| {
         if s.first_start_ms == 0 {
             s.first_start_ms = now;
         }
@@ -1054,7 +1061,7 @@ pub fn count_start(cx: &mut gpui::App) {
     }
 }
 
-/// The window of a start that [`count_start`] counted is about to open: its opening is not counted a second time.
+/// The window of a start that [`count_start`] counts once it is open: its opening is not counted a second time.
 static START_COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether a main window that opens while none is open is one more start. Pure.
@@ -1072,7 +1079,7 @@ pub fn count_window_from_none(cx: &mut gpui::App) {
     if !window_counts_as_a_start(test_copy, START_COUNTED.swap(false, std::sync::atomic::Ordering::Relaxed)) {
         return;
     }
-    crate::settings::update(cx, |s| s.starts = s.starts.saturating_add(1));
+    crate::settings::update_bookkeeping(cx, |s| s.starts = s.starts.saturating_add(1));
 }
 
 /// Whether the first start asks to take over folders: not for a portable copy (it leaves the registry alone), not when another

@@ -1229,8 +1229,7 @@ impl SidebarTree {
         let deep = row.depth > TOOLTIP_PAST_LEVEL;
         if row.kind == RowKind::Error {
             let text = if info.not_found { t!("Klasör bulunamadı").to_string() } else { format!("{}: {}", t!("Açılamadı"), info.error.unwrap_or_default()) };
-            return h_flex()
-                .id(("tree-err", id as usize))
+            return rf_ui::a11y::button(h_flex().id(("tree-err", id as usize)), text.clone())
                 .h(px(self.row_h))
                 .w_full()
                 .pl(px((lead + 16. + 4.).max(0.)))
@@ -1357,6 +1356,10 @@ impl SidebarTree {
             .child(
                 div()
                     .id(("tree-chev", id as usize))
+                    .when(can_expand, {
+                        let label = info.label.to_string();
+                        move |d| rf_ui::a11y::toggle_button(d, label, expanded)
+                    })
                     .w(px(16.))
                     .h(px(row_h))
                     .flex_shrink_0()
@@ -1403,8 +1406,7 @@ impl SidebarTree {
             )
             .when_some(eject_letter, |d, letter| {
                 d.child(
-                    div()
-                        .id(("tree-eject", id as usize))
+                    rf_ui::a11y::button(div().id(("tree-eject", id as usize)), crate::i18n::t("Güvenle çıkar"))
                         .flex_shrink_0()
                         .size(px(22.))
                         .flex()
@@ -1746,7 +1748,8 @@ impl Workspace {
                 let view = view.clone();
                 // (the press is the arrow's alone: it neither goes to the folder nor starts a drag of the pin; the wheel still scrolls
                 // the sidebar, issue 7480)
-                d.block_mouse_except_scroll()
+                rf_ui::a11y::toggle_button(d, tip.clone(), open)
+                    .block_mouse_except_scroll()
                     .rounded(theme::RADIUS_SM)
                     .hover(move |s| s.bg(pressed))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

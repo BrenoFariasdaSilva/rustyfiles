@@ -244,8 +244,19 @@ impl TagStore {
 
     /// The tagged paths at or under one of `roots` (what a move of `roots` would carry along).
     pub fn under(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
-        let roots: Vec<String> = roots.iter().map(|r| key(r)).collect();
-        self.items.iter().filter(|(k, _)| roots.iter().any(|r| is_at_or_under(k, r))).map(|(_, v)| v.path.clone()).collect()
+        // One range per root instead of looking at every tagged item for every root: a move of a
+        // whole selection asks this with as many roots as there are tagged items. Sorting the
+        // keys puts the items back in their map order and an item under two roots in it once,
+        // as the scan did; one root's range is already in that order.
+        let mut found = Vec::new();
+        for r in roots {
+            extend_keys_at_or_under(&self.items, &key(r), &mut found);
+        }
+        if roots.len() > 1 {
+            found.sort_unstable();
+            found.dedup();
+        }
+        found.into_iter().map(|k| self.items[k].path.clone()).collect()
     }
 
     /// Keep tags when a file is renamed/moved inside the app. A folder takes what is tagged
@@ -256,7 +267,7 @@ impl TagStore {
         // (the place inside the folder is read off the spelling, segment by segment, so the
         // item keeps its own letter case below the new name)
         let depth = from_key.split('\\').filter(|c| !c.is_empty()).count();
-        let keys: Vec<String> = self.items.keys().filter(|k| is_at_or_under(k, &from_key)).cloned().collect();
+        let keys: Vec<String> = keys_at_or_under(&self.items, &from_key).into_iter().cloned().collect();
         for k in keys {
             let Some(mut v) = self.items.remove(&k) else { continue };
             let spelled = v.path.to_string_lossy();
@@ -352,6 +363,30 @@ impl TagStore {
             std::fs::remove_file(tmp)
         }
     }
+}
+
+/// The keys at or under `root`, in map order, without looking at the others: the item itself,
+/// then the range below it, as `tagged_in` and `forget` already read a folder. The two are read
+/// apart because a neighbour such as `c:\work.txt` sorts between `c:\work` and `c:\work\a.txt`
+/// and is not under it. A root that keeps its separator (a drive root, `c:\`) is the start of
+/// its own range, itself included.
+fn keys_at_or_under<'a>(items: &'a BTreeMap<String, Tagged>, root: &str) -> Vec<&'a String> {
+    let mut keys = Vec::new();
+    extend_keys_at_or_under(items, root, &mut keys);
+    keys
+}
+
+fn extend_keys_at_or_under<'a>(items: &'a BTreeMap<String, Tagged>, root: &str, keys: &mut Vec<&'a String>) {
+    let mut under = root.to_string();
+    if !under.ends_with('\\') {
+        under.push('\\');
+    }
+    if under != root
+        && let Some((k, _)) = items.get_key_value(root)
+    {
+        keys.push(k);
+    }
+    keys.extend(items.range(under.clone()..).take_while(|(k, _)| k.starts_with(&under)).map(|(k, _)| k));
 }
 
 /// Whether the key `k` is the key `root` or lies under it (both as [`key`] makes them).
@@ -571,6 +606,37 @@ mod tests {
         // and back
         s.moved_together(&pairs(&[("2", "1"), ("3", "2"), ("4", "3"), ("b", "a"), ("a", "b")]));
         assert_eq!(["1", "2", "3", "a"].map(|n| tags(&s, n)), [vec![1], vec![2], vec![], vec![1]]);
+    }
+
+    #[test]
+    fn a_neighbour_whose_name_only_begins_the_same_is_not_under_a_folder() {
+        // `Work.txt` and `Work-2` sort between `Work` and what is inside it, so reading the
+        // folder as one range from its own name would take them along on a move.
+        let base = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let work = base.join("Work");
+        let mut s = TagStore::default();
+        s.toggle(
+            &[work.clone(), work.join("a.txt"), work.join("sub").join("deep.txt"), base.join("Work.txt"), base.join("Work-2").join("c.txt"), base.join("Workshop").join("b.txt")],
+            5,
+        );
+        // roots that overlap give each item once, in the order the items are kept in
+        assert_eq!(s.under(&[work.clone(), work.join("sub"), work.join("a.txt")]), [work.clone(), work.join("a.txt"), work.join("sub").join("deep.txt")]);
+        assert_eq!(s.under(&[base.to_path_buf()]).len(), 6, "everything is under the root of the disk");
+        s.moved(&work, &base.join("Jobs"));
+        let mut now: Vec<String> = s.paths_with(5).iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        now.sort();
+        let spelled = |p: PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(
+            now,
+            [
+                spelled(base.join("Jobs")),
+                spelled(base.join("Jobs").join("a.txt")),
+                spelled(base.join("Jobs").join("sub").join("deep.txt")),
+                spelled(base.join("Work-2").join("c.txt")),
+                spelled(base.join("Work.txt")),
+                spelled(base.join("Workshop").join("b.txt")),
+            ]
+        );
     }
 
     #[test]

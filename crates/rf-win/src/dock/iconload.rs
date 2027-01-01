@@ -187,7 +187,6 @@ fn replaced_logo(a: &Bgra, b: &Bgra) -> bool {
 /// Whether two pictures are the same icon: at [`COMPARE_PX`], all but a few pixels are the same drawing. (Measured: one logo from a
 /// program's 32 px frame and from a window's 48 px one differed on 3 % of the pixels; a mini program's logo and its runtime's icon on
 /// 95 %.) Pure.
-#[cfg(test)]
 fn same_picture(a: &Bgra, b: &Bgra) -> bool {
     let (a, b) = (super::resample::square(a, COMPARE_PX), super::resample::square(b, COMPARE_PX));
     let mut differing = 0usize;
@@ -279,6 +278,15 @@ pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
             // The shell first: a shortcut in Start can have an icon of its own, which the program's file does not know. The file is
             // read when the shell fails or does not answer in time.
             match shell(Used::Shell) {
+                // The shell passes over a program's frames between 48 and 256 px (Bambu Studio has one of 154): the program's own frame
+                // is the sharper one, if it is the icon the shell shows.
+                Ok((small, _)) if small.width.max(small.height) < need
+                    && let Some(own) = direct_exe_path(id).and_then(|exe| extract_icon_file(&exe, 0, need))
+                    && own.width > small.width
+                    && same_picture(&small, &own) =>
+                {
+                    Ok((own, Used::ProgramFrame))
+                }
                 Ok(hit) => Ok(hit),
                 Err(e) => {
                     if let Some(exe) = direct_exe_path(id)

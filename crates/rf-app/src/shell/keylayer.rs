@@ -104,6 +104,14 @@ pub fn combos_wanted(win_key: bool, mode: Option<ShellMode>) -> bool {
     win_key && mode == Some(ShellMode::Shell)
 }
 
+/// The mode the registered hotkeys go by: with no Explorer they are ours only in a session where rustyfiles is the shell (`ours`: the
+/// guard started this host as one). WHY (issue 8455): beside Explorer the mode is `Shell` too for the moment Explorer takes to start
+/// again. The chords were registered in that moment, Explorer could not register its own when it came back, and they were given up a
+/// moment later: Win+D, Win+Shift+S and the like then answered nowhere until Explorer was started once more with rustyfiles closed.
+fn hotkeys_mode(mode: Option<ShellMode>, ours: bool) -> Option<ShellMode> {
+    mode.filter(|m| ours || *m != ShellMode::Shell)
+}
+
 /// The chords of the Windows key that are also held as registered hotkeys while no Explorer is the shell, with the key of each. WHY: the
 /// keyboard hook sees no key pressed over a program running as administrator, and with no Explorer nothing answers most of them there.
 /// When the hook does see the chord it swallows the key, and Windows never matches the hotkey, so the two never both answer. Windows
@@ -1024,7 +1032,8 @@ fn apply(cx: &mut App, role: Role) {
     // (the same chord as a registered hotkey: the hook does not see keys pressed over a program running as administrator, and beside
     // Explorer with desktop cover and hidden taskbar Explorer leaves Win+Shift+S unregistered, issue 6350; not while left to other
     // programs, design 6.11)
-    let snip_backup = cx.try_global::<Settings>().is_some_and(|s| snip_backup_wanted(role, win, mode, s));
+    let hotkeys = hotkeys_mode(mode, super::started_as_shell());
+    let snip_backup = cx.try_global::<Settings>().is_some_and(|s| snip_backup_wanted(role, win, hotkeys, s));
     crate::snip::set_backup_hotkey(snip_backup, cx);
     // (Alt+` left to the program in front: issue 4712)
     let grave_left = cx.try_global::<Settings>().is_some_and(|s| s.dock_switcher_leave_grave);
@@ -1032,7 +1041,7 @@ fn apply(cx: &mut App, role: Role) {
     // (a window manager's workspaces on Win+1 .. Win+0: discussion 1622)
     let leave_digits = cx.try_global::<Settings>().is_some_and(|s| s.dock_leave_digits);
     let answers = cx.global::<KeysHost>().shared.is_some() && !cx.global::<KeysHost>().log_only;
-    let dock_shell = combos && dock_enabled && answers;
+    let dock_shell = combos_wanted(win, hotkeys) && role == Role::Dock && dock_enabled && answers;
     hold_backup_chords(&backup_chords(dock_shell, win_search, own_cc, own_notes, digits_wanted(role, win, dock_enabled, leave_digits), !win_v_left), cx);
     let host = cx.global_mut::<KeysHost>();
     let Some(shared) = &host.shared else { return };
@@ -1738,6 +1747,18 @@ mod tests {
         for banned in ["SetWindowsHookEx", "SendInput", "RegisterHotKey", "SetWindowPos", "ShowWindow", "PostMessage", "SendMessage"] {
             assert!(!code.contains(banned), "{banned}");
         }
+    }
+
+    /// Issue 8455: Explorer starting again beside us must find its own hotkeys free.
+    #[test]
+    fn no_hotkey_is_taken_while_explorer_starts_again() {
+        use super::{combos_wanted, hotkeys_mode};
+        use rf_win::shellhost::ShellMode::{Beside, Shell};
+        assert_eq!(hotkeys_mode(Some(Shell), false), None, "no Explorer for a moment, but the session is its");
+        assert_eq!(hotkeys_mode(Some(Shell), true), Some(Shell));
+        assert_eq!((hotkeys_mode(Some(Beside), false), hotkeys_mode(Some(Beside), true)), (Some(Beside), Some(Beside)));
+        assert!(!combos_wanted(true, hotkeys_mode(Some(Shell), false)));
+        assert!(!snip_backup_wanted(super::Role::Dock, true, hotkeys_mode(Some(Shell), false), &Settings::default()));
     }
 
     #[test]

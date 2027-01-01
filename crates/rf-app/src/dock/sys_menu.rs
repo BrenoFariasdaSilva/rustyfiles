@@ -616,6 +616,11 @@ impl MenuView {
                 self.finish_chosen(cx);
             }
             Act::Open(file) => {
+                // (the Control Panel is a window of Explorer's: it was held see-through for most of a second, until it was clear that it
+                // shows no folder, issue 2864)
+                if file == "control.exe" {
+                    rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
+                }
                 Self::open_in_shell(PathBuf::from(file));
                 self.finish_chosen(cx);
             }
@@ -839,8 +844,7 @@ impl Render for MenuView {
                     }
                     let act = row.act;
                     col = col.child(
-                        h_flex()
-                            .id(("sys", i))
+                        rf_ui::a11y::menu_item(h_flex().id(("sys", i)), row.label, true, None, None, self.hot == i)
                             .h(px(ROW_H))
                             .flex_shrink_0()
                             .px(px(10.))
@@ -865,8 +869,7 @@ impl Render for MenuView {
             PowerMenu::Open => {
                 let mut col = v_flex().id("sys-power-list").w_full().flex_1().min_h_0().overflow_y_scroll();
                 col = col.child(
-                    h_flex()
-                        .id("sys-power-back")
+                    rf_ui::a11y::menu_item(h_flex().id("sys-power-back"), t!("Geri"), true, None, None, self.power_hi == 0)
                         .h(px(ROW_H))
                         .flex_shrink_0()
                         .px(px(10.))
@@ -889,8 +892,7 @@ impl Render for MenuView {
                 for (i, &action) in self.power_items.iter().enumerate() {
                     let hi_ix = i + 1;
                     col = col.child(
-                        h_flex()
-                            .id(("sys-power", i))
+                        rf_ui::a11y::menu_item(h_flex().id(("sys-power", i)), power_label(action), true, None, None, self.power_hi == hi_ix)
                             .h(px(ROW_H))
                             .flex_shrink_0()
                             .px(px(10.))
@@ -916,8 +918,7 @@ impl Render for MenuView {
                 let counts = self.yes_counts();
                 let yes_on = self.confirm_yes;
                 let answer = |id: &'static str, label: &'static str, yes: bool, hot: bool, faint: bool, cx: &mut Context<Self>| {
-                    div()
-                        .id(id)
+                    rf_ui::a11y::menu_button(div().id(id), label, !faint)
                         .flex_1()
                         .h(px(34.))
                         .flex()

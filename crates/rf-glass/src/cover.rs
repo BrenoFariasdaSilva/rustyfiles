@@ -271,11 +271,46 @@ pub(super) fn foreground() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
 
+/// Whether the window in front fills its monitor as a game or a film does (a maximised window and our own or Explorer's desktop do not
+/// count). WHY: while any Windows.Graphics.Capture session runs, some full-screen games lose the mouse pointer: it works and is not
+/// drawn (issues 3888, 6511, 8024; the same with OBS, obs-studio issue 10782, whether or not the capture takes the pointer). So a session
+/// that no glass needs must not run on into the start of a game.
+pub(super) fn full_screen_in_front() -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId, IsZoomed};
+    let hwnd = foreground();
+    let Some(window) = window_rect(hwnd) else { return false };
+    let h = HWND(hwnd as *mut c_void);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain reads of the window in front and its monitor; a window that went meanwhile fails.
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == std::process::id() || h == GetShellWindow() || IsZoomed(h).as_bool() {
+            return false;
+        }
+        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONULL), &mut mi).as_bool() && fills(window, rc_of(mi.rcMonitor))
+    }
+}
+
+/// Whether `window` reaches every edge of `monitor`.
+fn fills(window: Rc, monitor: Rc) -> bool {
+    window.l <= monitor.l && window.t <= monitor.t && window.r >= monitor.r && window.b >= monitor.b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const PLAIN: Look = Look { style: 0, ex_style: 0, layered: None, has_region: false, glass: false };
+
+    #[test]
+    fn a_window_fills_its_monitor_only_when_it_reaches_every_edge() {
+        let monitor = Rc::new(-1920, 0, 0, 1080);
+        assert!(fills(monitor, monitor) && fills(Rc::new(-1921, -1, 1, 1081), monitor));
+        assert!(!fills(Rc::new(-1920, 0, 0, 1040), monitor), "the taskbar's room is left");
+        assert!(!fills(Rc::new(0, 0, 1920, 1080), monitor), "another monitor's");
+    }
 
     #[test]
     fn only_certainly_opaque_windows_count() {

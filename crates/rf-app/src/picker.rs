@@ -228,8 +228,7 @@ fn windows_dialog_button(s: &PickSession, p: &Palette, cx: &mut Context<Workspac
     let app = s.req.app.trim().trim_end_matches(".exe").trim_end_matches(".EXE").to_string();
     let tip: SharedString = format!("{} {app}", t!("Bundan sonra Windows'un penceresini kullan:")).into();
     Some(
-        div()
-            .id("pick-windows-dialog")
+        rf_ui::a11y::button(div().id("pick-windows-dialog"), tip.clone())
             .size(px(36.))
             .flex()
             .flex_shrink_0()
@@ -272,8 +271,7 @@ fn start_pin(ws: &Workspace, s: &PickSession, p: &Palette, cx: &mut Context<Work
     };
     let (accent, icon_color) = (p.accent, p.text_secondary);
     Some(
-        div()
-            .id("pick-start-pin")
+        rf_ui::a11y::toggle_button(div().id("pick-start-pin"), tip.clone(), here)
             .size(px(36.))
             .flex()
             .flex_shrink_0()
@@ -1560,8 +1558,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, strip
     let (gap, button_w) = footer_fit(strip_w);
     let tight = button_w < FOOTER_BUTTON_W;
     let button = |id: &'static str, label: SharedString, primary: bool| {
-        div()
-            .id(id)
+        rf_ui::a11y::button(div().id(id), label.clone())
             .h(px(36.))
             .min_w(px(button_w))
             .px_4()
@@ -1601,8 +1598,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, strip
         .key_context(crate::actions::PICK_NAME_CTX)
         .child(uia_place(s, rf_win::picker_uia::PickerPart::Name))
         .children(suggestions(s, p));
-    let quick_jump_btn = div()
-        .id("pick-quick-jump")
+    let quick_jump_btn = rf_ui::a11y::button(div().id("pick-quick-jump"), t!("Quick jump (Ctrl+G)"))
         .size(px(36.))
         .flex()
         .flex_shrink_0()

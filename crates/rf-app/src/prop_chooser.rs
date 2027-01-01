@@ -172,8 +172,7 @@ impl ChooserView {
                     let Some(info) = self.all.get(i) else { continue };
                     let on = chosen.contains(&info.canonical);
                     out.push(
-                        h_flex()
-                            .id(("pc-row", r))
+                        rf_ui::a11y::checkbox(h_flex().id(("pc-row", r)), info.display.clone(), on)
                             .h(px(32.))
                             .px_3()
                             .gap_3()
@@ -278,8 +277,7 @@ impl Render for ChooserView {
                             .border_color(p.divider)
                             .child(div().flex_1().text_xs().text_color(p.text_secondary).children(self.note.clone()))
                             .child(
-                                div()
-                                    .id("pc-done")
+                                rf_ui::a11y::button(div().id("pc-done"), t!("Bitti"))
                                     .min_w(px(96.))
                                     .h(px(32.))
                                     .px_4()

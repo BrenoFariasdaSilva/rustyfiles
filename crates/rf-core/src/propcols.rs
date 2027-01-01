@@ -338,13 +338,14 @@ pub fn group_keys(cells: &[PropCell], kind: PropKind, month_name: &dyn Fn(u32) -
             })
             .collect();
     }
-    // distinct present values in order, each with the rank it takes
+    // The distinct present values in order, each with the rank it takes. Values that show the same text are one: a length is kept in
+    // 100 ns steps and shown in seconds, and two songs of 3:25 made two groups of the same name (issue #8547).
     let mut present: Vec<usize> = (0..cells.len()).filter(|&i| !cells[i].value.is_empty()).collect();
     present.sort_by(|&a, &b| cells[a].value.cmp_present(&cells[b].value));
     let mut out: Vec<_> = cells.iter().map(|c| if c.value.is_empty() { none.clone() } else { (0, String::new()) }).collect();
     let mut rank = 0;
     for (k, &i) in present.iter().enumerate() {
-        if k > 0 && cells[present[k - 1]].value.cmp_present(&cells[i].value) != Ordering::Equal {
+        if k > 0 && cells[present[k - 1]].text != cells[i].text && cells[present[k - 1]].value.cmp_present(&cells[i].value) != Ordering::Equal {
             rank += 1;
         }
         out[i].0 = rank;
@@ -808,6 +809,27 @@ mod tests {
         labels.sort();
         labels.dedup();
         assert_eq!(labels, vec!["A".to_string(), "B".to_string()]);
+    }
+
+    #[test]
+    fn files_that_show_the_same_length_are_in_one_group() {
+        // a length is kept in 100 ns steps and shown in seconds: two songs of 3:25 stood in two groups called "00:03:25" (#8547)
+        let song = |ms: i64| {
+            let s = ms / 1000;
+            cell(&format!("00:{:02}:{:02}", s / 60, s % 60), PropValue::Int(ms * 10_000))
+        };
+        let album = [song(205_120), song(187_000), song(205_760), PropCell::empty()];
+        let g = group_keys(&album, PropKind::Number, &|_| unreachable!());
+        assert_eq!(g[0], g[2]);
+        assert_eq!(g[0].1, "00:03:25");
+        assert!(g[1].0 < g[0].0, "the shorter song's group comes first");
+        assert_eq!(g[3].0, u32::MAX);
+        // cut into ranges, no two groups share a length either
+        let many: Vec<PropCell> = (0..200).map(|i| song(180_000 + i * 300)).collect();
+        let g = group_keys(&many, PropKind::Number, &|_| unreachable!());
+        for (a, b) in many.iter().zip(&g).zip(many.iter().zip(&g).skip(1)) {
+            assert!(a.0.text != b.0.text || a.1 == b.1, "{} is in {:?} and in {:?}", a.0.text, a.1, b.1);
+        }
     }
 
     #[test]

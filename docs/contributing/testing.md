@@ -90,6 +90,7 @@ Set only the controls needed for the run. Many flags check presence, so a value 
 | `RUSTYFILES_FAKE_UPDATE=1` or `important`, `RUSTYFILES_WHATS_NEW_VERSION` | Simulate an [update](../../crates/rf-app/src/installer.rs) or select a version for [What's new](../../crates/rf-app/src/whats_new.rs) in a test configuration. |
 | `RUSTYFILES_RENDERER` | Compare `auto`, `gpu` and `cpu`. `RUSTYFILES_FAST_START` accepts `1` or `0` to pin the startup choice. |
 | `RUSTYFILES_GLASS=1`, `RUSTYFILES_NO_BACKDROP=1` | Request glass for a run or simulate missing system backdrops. Try them separately. |
+| `RUSTYFILES_NO_D3D11=1` | Simulate a graphics card that cannot draw HyperGlass (no Direct3D 11). |
 | `RUST_LOG`, `RUSTYFILES_TRACE_START`, `RUSTYFILES_TRACE_LIVE`, `RUSTYFILES_TRACE_STALL`, `RUSTYFILES_GPU_LOG`, `RUSTYFILES_GLASS_STATS` | [Time startup, lists and stalls or sample GPU use](performance-and-memory.md). |
 | `RUSTYFILES_TRACE_HANDOVER=1`, `RUSTYFILES_TRACE_OPEN=1` | Trace [handover](../../crates/rf-win/src/handover.rs) or [desktop open](../../crates/rf-app/src/shell/desktop/open.rs) in both processes. |
 | `RUSTYFILES_PREVIEW_TRACE=1`, `RUSTYFILES_LOOK_TRACE=1`, `RUSTYFILES_NO_PREFETCH=1` | Write `preview-trace.log` in the test config, time DirectLook on stderr or disable JPEG preview prefetch. |

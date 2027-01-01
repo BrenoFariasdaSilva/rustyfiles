@@ -280,19 +280,20 @@ mod tests {
 
     #[test]
     fn what_is_in_the_open_folder_comes_first_and_once() {
-        use super::super::{search, search_here, place_below};
+        use super::super::{Ranking, search, search_here, place_below};
         use crate::settings::WebSearch;
         let folder = Path::new(r"C:\Demo\Open");
+        let unused = Ranking::default();
         let mut open = here(folder, &["old budget.txt", "Budget.txt", "notes.txt"]);
-        assert_eq!(search_here("budget", &open, false).iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Budget.txt", "old budget.txt"], "the nearest name first");
-        assert_eq!(search_here("*.txt", &open, false).len(), 3);
+        assert_eq!(search_here("budget", &open, false, &unused).iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Budget.txt", "old budget.txt"], "the nearest name first");
+        assert_eq!(search_here("*.txt", &open, false, &unused).len(), 3);
         let found = search("budget", WebSearch::Google, false, false, false, None, Some(&open)).items;
         assert_eq!(found.iter().map(|i| i.section).take(2).collect::<Vec<_>>(), [Section::Here, Section::Here]);
         assert_eq!(found.last().map(|i| i.section), Some(Section::Web));
         assert!(search("budget", WebSearch::Google, false, false, false, None, None).items.iter().all(|i| i.section != Section::Here), "only when it is asked for");
         // (what the folder does not show is not offered from its listing)
         open.visible = Arc::new(vec![2]);
-        assert!(search_here("budget", &open, false).is_empty());
+        assert!(search_here("budget", &open, false, &unused).is_empty());
         assert_eq!(place_below(folder, Path::new(r"c:\demo\open\A\B\x.txt")).as_deref(), Some(r"A\B"));
         assert!(place_below(folder, &folder.join("x.txt")).is_none() && place_below(folder, folder).is_none());
     }

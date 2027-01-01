@@ -2329,6 +2329,7 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
             let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
             publish_env(scale, cx);
         }
+        SystemEvent::WallpaperSet => crate::shell::cover::wallpaper_set(cx),
         SystemEvent::Fullscreen(on) => {
             // Windows says a full-screen program is in front again while a panel or a menu of the dock is open over it (the click
             // that opened the tray handed the game the foreground back): the dock stays for a moment, and the look at the moment's end

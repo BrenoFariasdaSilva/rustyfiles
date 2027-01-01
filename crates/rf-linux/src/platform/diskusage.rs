@@ -3,7 +3,7 @@
 //! The same tree as rf-win's: a compact struct-of-arrays where every directory's entries get one
 //! contiguous run of ids, reserved when the directory is listed, so a parent's id is always below
 //! its children's and one backwards pass totals every folder. The folder is listed by a few
-//! low-priority threads with `read_dir` and `lstat`.
+//! low-priority threads with `readdir` and `fstatat`.
 //!
 //! What it counts follows the folder sizes column (`foldersize`): symbolic links are neither
 //! counted nor followed (Windows leaves its reparse points out the same way), unreadable folders
@@ -15,7 +15,7 @@
 //! - The size on disk is what the file system says the file holds (`st_blocks`), so sparse and
 //!   compressed files count what they really take.
 
-use std::ffi::OsStr;
+use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -138,30 +138,49 @@ impl Build<'_> {
         if self.cancel.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        let Ok(read) = std::fs::read_dir(dir) else {
+        // `readdir` lends each name out of its own buffer, where `read_dir`'s
+        // `file_name()` allocates a string per entry that is dropped once the name
+        // is copied into the pool below; only a folder keeps a copy, in its path.
+        let Ok(cdir) = CString::new(dir.as_os_str().as_bytes()) else {
             self.skipped.fetch_add(1, Ordering::Relaxed);
             return Vec::new();
         };
+        let handle = unsafe { libc::opendir(cdir.as_ptr()) };
+        if handle.is_null() {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            return Vec::new();
+        }
+        let fd = unsafe { libc::dirfd(handle) };
         let (mut names, mut lens, mut sizes, mut allocs, mut flags, mut subs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut bytes = 0u64;
-        for entry in read.flatten() {
-            // (an entry deleted since the listing has no metadata: it is simply not there)
-            let Ok(md) = entry.metadata() else { continue };
-            let kind = md.file_type();
-            if kind.is_symlink() {
+        loop {
+            let ent = unsafe { libc::readdir(handle) };
+            if ent.is_null() {
+                break;
+            }
+            // the name is only read until the next `readdir` call, below
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+            if name == b"." || name == b".." {
                 continue;
             }
-            let is_dir = kind.is_dir();
-            if is_dir && md.dev() != self.dev {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // (an entry deleted since the listing has no metadata: it is simply not there)
+            if unsafe { libc::fstatat(fd, (*ent).d_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                continue;
+            }
+            if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                continue;
+            }
+            let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+            if is_dir && st.st_dev != self.dev {
                 // another file system mounted here
                 continue;
             }
-            let name = entry.file_name();
-            let name = &name.as_bytes()[..name.len().min(u16::MAX as usize)];
-            let (size, alloc) = if is_dir { (0, 0) } else { (md.len(), md.blocks().saturating_mul(512)) };
+            let (size, alloc) = if is_dir { (0, 0) } else { (st.st_size as u64, (st.st_blocks as u64).saturating_mul(512)) };
             if is_dir {
-                subs.push((flags.len() as u32, entry.path()));
+                subs.push((flags.len() as u32, dir.join(OsStr::from_bytes(name))));
             }
+            let name = &name[..name.len().min(u16::MAX as usize)];
             lens.push(name.len() as u16);
             names.extend_from_slice(name);
             sizes.push(size);
@@ -169,6 +188,7 @@ impl Build<'_> {
             flags.push(if is_dir { DIR } else { 0 });
             bytes += size;
         }
+        unsafe { libc::closedir(handle) };
         if lens.is_empty() {
             return Vec::new();
         }

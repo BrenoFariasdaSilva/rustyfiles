@@ -266,9 +266,13 @@ fn forget_shared_icons() {
 /// 2026-12-08: 90 ms against Arke's 76). These are big, so only the latest `SHARED_THUMBS_BYTES` are kept, the oldest going first;
 /// each window still keeps its own within its budget.
 struct SharedThumbs {
-    map: HashMap<u64, (Arc<RenderImage>, usize, Option<PictureSource>)>,
-    order: std::collections::VecDeque<u64>,
+    /// The last number is which sharing of the picture is current: `order` holds one entry per
+    /// sharing, so a picture shared again leaves its old entry behind as a stale one (its number
+    /// no longer matches) instead of the whole queue being scanned to take that entry out.
+    map: HashMap<u64, (Arc<RenderImage>, usize, Option<PictureSource>, u64)>,
+    order: std::collections::VecDeque<(u64, u64)>,
     bytes: usize,
+    next: u64,
 }
 static SHARED_THUMBS: Mutex<Option<SharedThumbs>> = Mutex::new(None);
 
@@ -281,7 +285,7 @@ pub(crate) fn drop_shared_thumbs() {
 const SHARED_THUMBS_BYTES: usize = 48 << 20;
 
 fn shared_thumb(key: u64) -> Option<(Arc<RenderImage>, usize, Option<PictureSource>)> {
-    SHARED_THUMBS.lock().ok()?.as_ref()?.map.get(&key).cloned()
+    SHARED_THUMBS.lock().ok()?.as_ref()?.map.get(&key).map(|(img, bytes, source, _)| (img.clone(), *bytes, *source))
 }
 
 fn share_thumb(key: u64, img: &Arc<RenderImage>, bytes: usize, source: Option<PictureSource>) {
@@ -289,18 +293,29 @@ fn share_thumb(key: u64, img: &Arc<RenderImage>, bytes: usize, source: Option<Pi
         return;
     }
     let Ok(mut g) = SHARED_THUMBS.lock() else { return };
-    let t = g.get_or_insert_with(|| SharedThumbs { map: HashMap::new(), order: std::collections::VecDeque::new(), bytes: 0 });
-    if let Some((_, old, _)) = t.map.insert(key, (img.clone(), bytes, source)) {
+    let t = g.get_or_insert_with(|| SharedThumbs { map: HashMap::new(), order: std::collections::VecDeque::new(), bytes: 0, next: 0 });
+    let seq = t.next;
+    t.next += 1;
+    if let Some((_, old, _, _)) = t.map.insert(key, (img.clone(), bytes, source, seq)) {
         t.bytes -= old.min(t.bytes);
-        t.order.retain(|k| *k != key);
     }
-    t.order.push_back(key);
+    t.order.push_back((key, seq));
     t.bytes += bytes;
     while t.bytes > SHARED_THUMBS_BYTES {
-        let Some(k) = t.order.pop_front() else { break };
-        if let Some((_, b, _)) = t.map.remove(&k) {
+        let Some((k, seq)) = t.order.pop_front() else { break };
+        // a stale entry (the picture was shared again since) frees nothing: its bytes were
+        // already taken off when the newer sharing replaced it
+        if t.map.get(&k).is_some_and(|(_, _, _, current)| *current == seq)
+            && let Some((_, b, _, _)) = t.map.remove(&k)
+        {
             t.bytes -= b.min(t.bytes);
         }
+    }
+    // stale entries are dropped in one pass once they outnumber the pictures kept, so the
+    // queue stays within twice the map and that pass is paid for by the sharings that left them
+    if t.order.len() > 2 * t.map.len() {
+        let map = &t.map;
+        t.order.retain(|(k, seq)| map.get(k).is_some_and(|(_, _, _, current)| current == seq));
     }
 }
 
@@ -650,13 +665,13 @@ impl ImageCache {
         made
     }
 
-    /// Drops least recently used thumbnails until under budget (cheap check; the sort only
+    /// Drops least recently used thumbnails until under budget (cheap check; the plan only
     /// runs when over budget, and then frees a batch down to 90 % to avoid doing it per frame).
     fn evict_over_budget(&mut self) {
         if self.thumb_cost > self.budget {
             // (which ones go is `rf_core::thumbcache::eviction_victims`, tested on its own)
             let items: Vec<(u64, u64, usize)> = self.thumb_use.iter().map(|(k, (t, b))| (*k, *t, *b)).collect();
-            for key in rf_core::thumbcache::eviction_victims(&items, self.thumb_cost, self.budget) {
+            for key in rf_core::thumbcache::eviction_victims(items, self.thumb_cost, self.budget) {
                 if let Some((_, bytes)) = self.thumb_use.remove(&key) {
                     self.thumb_cost -= cost(bytes).min(self.thumb_cost);
                 }
@@ -949,6 +964,23 @@ impl ImageCache {
         false
     }
 
+    /// Whether a local folder is drawn with the plain folder picture: no icon of its own, no theme or pack picture for folders. While
+    /// its `desktop.ini` is being read the answer is no, and the redraw after it asks again.
+    pub fn plain_folder(&mut self, path: &Path, modified_ms: i64, attrs: u32, cx: &mut Context<Self>) -> bool {
+        let pack = matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop) && !crate::settings::icon_theme_pack().is_empty();
+        if pack || crate::themes::folder_icon_file(false).is_some() {
+            return false;
+        }
+        if !folder_has_own_icon(attrs) {
+            return true;
+        }
+        if self.folder_check_async(path.to_path_buf(), modified_ms, attrs, cx) {
+            return false;
+        }
+        let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        FOLDER_CHECK_DONE.get().is_some_and(|done| done.lock().unwrap().contains_key(&(path.to_path_buf(), modified_ms, attrs, generation)))
+    }
+
     /// Queue one pack lookup. Names and pack are moved to the worker; only a hashable key and an atomic
     /// appearance flag are built here.
     pub fn pack_picture_for_names(&mut self, pack: &str, names: &[&'static str], px: u32, cx: &mut Context<Self>) -> PackPicture {
@@ -1133,7 +1165,19 @@ impl ImageCache {
     /// The icon a sync program gives a mark of its own (`rf_win::syncstatus`; OneDrive's "Shared") at `px`. Few and small: kept for good.
     pub fn sync_mark(&mut self, mark: &rf_core::syncstate::SyncMark, px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let (path, index) = mark.icon.clone()?;
-        let key = key_of(&[&"sync-mark", &path, &index, &px]);
+        self.icon_in_file(path, index, px, cx)
+    }
+
+    /// The icon chosen in Settings > "App icon", `px` big in the interface's pixels. `None` when none is chosen, and when its file
+    /// cannot be read.
+    pub fn chosen_app_icon_ui(&mut self, px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let file = cx.try_global::<crate::settings::Settings>()?.app_icon.as_deref().map(str::trim).filter(|f| !f.is_empty())?.into();
+        self.icon_in_file(file, 0, ui_px(px), cx)
+    }
+
+    /// Icon `index` of an icon file or a program at `px`, read on a worker (`None` until it has come, or when there is none).
+    fn icon_in_file(&mut self, path: PathBuf, index: i32, px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let key = key_of(&[&"icon-in-file", &path, &index, &px]);
         match self.map.get(&key) {
             Some(Slot::Ready(im, _)) => return Some(im.clone()),
             Some(_) => return None,

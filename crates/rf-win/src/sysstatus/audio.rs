@@ -456,12 +456,24 @@ fn run(flow: Flow, rx: Receiver<Msg>, tx: Sender<Msg>, hub: Hub<AudioSnapshot>, 
             }
         }
         // the writes the user is waiting for (also after a device change: a write that came meanwhile is not lost)
+        let (volume, mute) = (volume_q.take(), mute_q.take());
+        // An endpoint that answers nothing any more (the audio service started again, a long sleep) never comes back by itself, and
+        // Windows need not tell of a device change: it is attached anew before the write (issue 8140).
+        if (volume.is_some() || mute.is_some())
+            && let Some(Err(e)) = ep.as_ref().map(|e| unsafe { e.volume.GetMasterVolumeLevelScalar() })
+        {
+            log::warn!("audio: the device stopped answering, attached again: {e}");
+            drop(ep.take());
+            ep = Endpoint::attach(flow, &en, &tx);
+            snap = build(flow, &en, ep.as_ref());
+            hub.publish(snap.clone());
+        }
         if let (Some(ep), true) = (ep.as_ref(), snap.available) {
             let mut changed = false;
-            if let Some(v) = volume_q.take() {
+            if let Some(v) = volume {
                 unsafe {
                     if let Err(e) = ep.volume.SetMasterVolumeLevelScalar(v, &OWN_CONTEXT) {
-                        log::debug!("audio: cannot set the volume: {e}");
+                        log::warn!("audio: cannot set the volume: {e}");
                     }
                     if flow == Flow::Output
                         && let Some(m) = mute_with(v, muted_at_zero)
@@ -474,12 +486,12 @@ fn run(flow: Flow, rx: Receiver<Msg>, tx: Sender<Msg>, hub: Hub<AudioSnapshot>, 
                 }
                 changed = true;
             }
-            if let Some(m) = mute_q.take() {
+            if let Some(m) = mute {
                 // (the user's own word on the mute)
                 muted_at_zero = false;
                 unsafe {
                     if let Err(e) = ep.volume.SetMute(m, &OWN_CONTEXT) {
-                        log::debug!("audio: cannot set the mute: {e}");
+                        log::warn!("audio: cannot set the mute: {e}");
                     }
                 }
                 changed = true;
@@ -496,9 +508,6 @@ fn run(flow: Flow, rx: Receiver<Msg>, tx: Sender<Msg>, hub: Hub<AudioSnapshot>, 
             if feedback && should_play_feedback(flow, &snap) {
                 crate::sound::default_beep();
             }
-        } else {
-            volume_q.take();
-            mute_q.take();
         }
     }
     unsafe {

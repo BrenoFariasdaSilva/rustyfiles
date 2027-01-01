@@ -56,7 +56,7 @@ pub fn is_editable(path: &Path) -> bool {
     if volume::split_number(&name).is_some() {
         return false;
     }
-    matches!(kind_of(path), Some(Kind::Zip | Kind::SevenZ | Kind::Tar | Kind::TarGz | Kind::TarZst | Kind::TarXz | Kind::TarBz2))
+    matches!(super::named_kind(path), Some(Kind::Zip | Kind::SevenZ | Kind::Tar | Kind::TarGz | Kind::TarZst | Kind::TarXz | Kind::TarBz2))
 }
 
 /// Canonical form of an inner path: `/` separated, no empty / `.` components, no edge slashes.
@@ -316,17 +316,19 @@ fn add_waited(
     let mut taken: HashSet<String> = targets.folded.keys().cloned().collect();
 
     // Resolve top-level collisions, then move everything under `inner`.
-    let mut tops: Vec<(String, String)> = Vec::new(); // (old top, new top)
+    // (a map, not a list to scan: adding many top-level items looked each one up in all the ones before it)
+    let mut tops: HashMap<String, String> = HashMap::new(); // old top -> new top
     let mut renamed = 0u64;
     let mut replaced_files: HashSet<String> = HashSet::new();
     let mut skipped: HashSet<String> = HashSet::new();
     // the added folders that go into one that is there: where each of their folders goes
     let mut merged: HashMap<String, String> = HashMap::new();
     for it in &items {
-        let top = it.name.split('/').next().unwrap_or("").to_string();
-        if tops.iter().any(|(o, _)| *o == top) || skipped.contains(&top) {
+        let top = it.name.split('/').next().unwrap_or("");
+        if tops.contains_key(top) || skipped.contains(top) {
             continue;
         }
+        let top = top.to_string();
         let is_dir = it.is_dir && !it.name.contains('/');
         let mut new = top.clone();
         if let Some(target) = targets.get(&top) {
@@ -337,14 +339,14 @@ fn add_waited(
                 }
                 crate::Taken::Replace if is_dir && target.is_dir => {
                     merged.insert(top.clone(), target.path.clone());
-                    tops.push((top, new));
+                    tops.insert(top, new);
                     continue;
                 }
                 // (a file where a folder is, or the other way round: both stay, as on a disk)
                 crate::Taken::Replace if is_dir != target.is_dir => {}
                 crate::Taken::Replace => {
                     replaced_files.insert(target.path.clone());
-                    tops.push((top, new));
+                    tops.insert(top, new);
                     continue;
                 }
                 crate::Taken::As(name) if !name.is_empty() && valid_name(&name).is_ok() => new = name,
@@ -362,7 +364,7 @@ fn add_waited(
             renamed += 1;
         }
         taken.insert(new.to_lowercase());
-        tops.push((top, new));
+        tops.insert(top, new);
     }
     items.retain(|it| !skipped.contains(it.name.split('/').next().unwrap_or("")));
     if items.is_empty() {
@@ -405,15 +407,16 @@ fn add_waited(
             return true;
         }
         let (top, rest) = match it.name.split_once('/') {
-            Some((t, r)) => (t.to_string(), Some(r.to_string())),
-            None => (it.name.clone(), None),
+            Some((t, r)) => (t, Some(r)),
+            None => (it.name.as_str(), None),
         };
-        let new = &tops.iter().find(|(o, _)| *o == top).expect("top registered above").1;
-        let name = match rest {
-            Some(r) => format!("{new}/{r}"),
-            None => new.clone(),
+        let new = tops.get(top).expect("top registered above");
+        it.name = match (inner.is_empty(), rest) {
+            (true, Some(rest)) => format!("{new}/{rest}"),
+            (true, None) => new.clone(),
+            (false, Some(rest)) => format!("{inner}/{new}/{rest}"),
+            (false, None) => format!("{inner}/{new}"),
         };
-        it.name = join(&inner, &name);
         true
     });
     if items.is_empty() {

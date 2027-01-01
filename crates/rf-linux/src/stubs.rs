@@ -11,6 +11,7 @@ pub mod app_icon {
     use std::path::PathBuf;
     pub fn candidates() -> Vec<PathBuf> { Vec::new() }
     pub fn apply(_wanted: Option<&str>) -> usize { 0 }
+    pub fn points_at_us(_target: &str) -> bool { false }
     pub fn apply_to_windows(_wanted: Option<&str>) -> usize { 0 }
 }
 
@@ -395,6 +396,7 @@ pub mod default_fm {
     }
     pub fn add_archives(_exe: &str, _classes: &str) -> bool { false }
     pub fn set_app_icon(_icon: Option<&str>, _classes: &str) -> bool { false }
+    pub fn set_menu_icon(_icon: Option<&str>, _classes: &str) -> bool { false }
     pub fn forwarded_recently(_arg: &str) -> bool { false }
     pub fn note_forward(_arg: &str) {}
     pub fn other_folder_handler(_classes: &str) -> Option<OtherHandler> { None }
@@ -469,7 +471,7 @@ pub mod dnd {
     pub fn drag_asked() {}
     pub fn our_drag_running() -> bool { false }
     pub fn drag_out(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
-    pub fn drag_out_with_picture(_owner: isize, _ui_thread: u32, _paths: &[PathBuf], _picture: Option<(crate::thumbs::Bgra, (i32, i32))>) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
+    pub fn drag_out_with_picture(_owner: isize, _ui_thread: u32, _paths: &[PathBuf], _picture: Option<(crate::thumbs::Bgra, (i32, i32))>, _copy_only: bool) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn drag_out_copy_only(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn mark_copy_only(_items: &[PathBuf], _for_how_long: std::time::Duration) {}
     pub fn drag_out_deferred(
@@ -1745,8 +1747,8 @@ pub mod convert {
             let bytes = rf_convert::encode_animation(&frames, format, options)?;
             return Ok(rf_convert::write_new(dir, &name, &bytes)?);
         }
-        let decoded = image::ImageReader::open(source)?.with_guessed_format()?.decode()?;
-        let rgba = decoded.to_rgba8();
+        // (upright: the note that says how the camera was held is not kept, or says "not turned", see `prepare_exif`)
+        let rgba = crate::thumbnails::open_oriented(source)?;
         let bytes = rf_convert::encode_picture_with(
             Picture { width: rgba.width(), height: rgba.height(), rgba: rgba.as_raw() },
             format,
@@ -1845,6 +1847,26 @@ pub mod convert {
             let back = image::open(&out).unwrap();
             assert_eq!((back.width(), back.height()), (40, 20));
             assert!(src.exists(), "the original stays");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// A phone keeps a photo as its sensor saw it, with a note how it was held.
+        #[test]
+        fn a_photo_taken_upright_is_not_converted_to_one_on_its_side() {
+            use image::ImageEncoder as _;
+            let d = scratch("turned");
+            let src = d.join("phone.jpg");
+            // (orientation 6: the red left half of the sensor's picture is the top of the photo)
+            let stored = image::RgbImage::from_fn(40, 20, |x, _| image::Rgb(if x < 20 { [255, 0, 0] } else { [0, 0, 255] }));
+            let mut jpeg = image::codecs::jpeg::JpegEncoder::new_with_quality(std::fs::File::create(&src).unwrap(), 95);
+            jpeg.set_exif_metadata(b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec()).unwrap();
+            jpeg.write_image(&stored, 40, 20, image::ExtendedColorType::Rgb8).unwrap();
+            for format in [PictureFormat::Png, PictureFormat::Jpeg, PictureFormat::Bmp] {
+                let out = picture(&src, format, &PictureOptions::default()).unwrap();
+                let made = crate::thumbnails::open_oriented(&out).unwrap();
+                assert_eq!(made.dimensions(), (20, 40), "{}", out.display());
+                assert!(made.get_pixel(10, 5)[0] > 200 && made.get_pixel(10, 35)[2] > 200, "red above, blue below: {}", out.display());
+            }
             let _ = std::fs::remove_dir_all(&d);
         }
 

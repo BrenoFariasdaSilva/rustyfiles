@@ -143,7 +143,7 @@ impl TrayFinder for Win32Finder {
 /// The first `Shell_TrayWnd` in z-order, without asking who owns it: the very call programs make (`FindWindow` by class, which stops
 /// at the first match inside the window manager instead of walking every top-level window and copying its class name; the tick asks
 /// every 250 ms).
-fn first_tray_hwnd() -> Option<isize> {
+pub(crate) fn first_tray_hwnd() -> Option<isize> {
     let h = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
     Some(h.0 as isize)
 }
@@ -262,6 +262,7 @@ impl Broadcast for Win32Broadcast {
             }
             let told = tell_message_only_windows(self.taskbar_created);
             log::info!("tray host: TaskbarCreated also sent to {told} message-only windows");
+            crate::dock::toolbar::tell_all_buttons_are_there();
         }
     }
 }
@@ -654,31 +655,47 @@ thread_local! {
     static EXPLORER_BAND: Cell<isize> = const { Cell::new(0) };
 }
 
-// A cross-process toolbar is a shared shell atom belonging to our tray host.
-// Ignore other encodings. Copy at most seven records from the mapped page before
-// the call returns. Only the sending app frees this block.
+/// Whether `value`, as a program sent it, can name a block of shared memory of ours. On Windows 11 it is an atom whose name holds the
+/// process it is for (`atom_owner`); an older Windows sends the handle itself, duplicated into our process, and only the atom was
+/// taken (Spotify's buttons never came on Windows 10, 1.3.6-beta.4; not measured there). Pure.
+fn names_our_block(value: isize, atom_owner: Option<u32>, pid: u32) -> bool {
+    match atom_owner {
+        Some(owner) => owner == pid,
+        None => value > 0 && value <= i32::MAX as isize && value % 4 == 0,
+    }
+}
+
+// A cross-process toolbar is a shared shell block belonging to our tray host (`names_our_block`).
+// Copy at most seven records from the mapped page before the call returns. Only the sending app
+// frees this block. What can't be read is written in the log: a program shows no sign of it.
 fn thumbnail_buttons(msg: u32, wp: WPARAM, lp: LPARAM) {
     use crate::dock::toolbar;
     use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_MAPPED, PAGE_READONLY, PAGE_READWRITE};
     use windows::Win32::UI::Shell::{SHLockShared, SHUnlockShared};
-    if !toolbar::enabled() || !matches!(msg, toolbar::ADD | toolbar::UPDATE) || !(0xc000..=0xffff).contains(&lp.0) {
+    if !toolbar::enabled() || !matches!(msg, toolbar::ADD | toolbar::UPDATE) {
         return;
     }
-    let mut name = [0u16; 64];
-    let len = unsafe { GlobalGetAtomNameW(lp.0 as u16, &mut name) } as usize;
     let pid = std::process::id();
-    if len != 32 || shared_atom_owner_pid(&String::from_utf16_lossy(&name[..len])) != Some(pid) { return; }
+    let atom_owner = if (0xc000..=0xffff).contains(&lp.0) {
+        let mut name = [0u16; 64];
+        let len = unsafe { GlobalGetAtomNameW(lp.0 as u16, &mut name) } as usize;
+        (len == 32).then(|| shared_atom_owner_pid(&String::from_utf16_lossy(&name[..len]))).flatten()
+    } else {
+        None
+    };
+    let unread = |why: &str| log::info!("taskband: the preview buttons of window {:#x} were not read, {why} ({:#x})", wp.0, lp.0);
+    if !names_our_block(lp.0, atom_owner, pid) { return unread("not a block of ours"); }
     let mut bytes = [0u8; toolbar::CAPACITY];
     unsafe {
         let p = SHLockShared(HANDLE(lp.0 as _), pid);
-        if p.is_null() { return; }
+        if p.is_null() { return unread("the block can't be opened"); }
         let mut info = MEMORY_BASIC_INFORMATION::default();
         let ok = VirtualQuery(Some(p), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) != 0
             && info.Type == MEM_MAPPED && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
             && (p as usize).saturating_sub(info.BaseAddress as usize).saturating_add(bytes.len()) <= info.RegionSize;
         if ok { std::ptr::copy_nonoverlapping(p.cast::<u8>(), bytes.as_mut_ptr(), bytes.len()); }
         let _ = SHUnlockShared(p);
-        if !ok { return; }
+        if !ok { return unread("the block has another shape"); }
     }
     toolbar::receive(wp.0 as isize, msg == toolbar::ADD, &bytes, read_icon);
 }
@@ -1142,6 +1159,18 @@ mod gdi_tests {
                 let _ = DeleteObject(HGDIOBJ(hbm_color.0));
             }
             icon
+        }
+    }
+
+    #[test]
+    fn a_block_of_preview_buttons_comes_as_an_atom_or_as_a_handle() {
+        // Windows 11: an atom that says whose it is
+        assert!(names_our_block(0xc123, Some(7), 7));
+        assert!(!names_our_block(0xc123, Some(8), 7), "another program's");
+        // an older Windows: a handle in our process, always a multiple of four
+        assert!(names_our_block(0x4f8, None, 7));
+        for no in [0, -1, -4, 0x4f9, i32::MAX as isize + 5] {
+            assert!(!names_our_block(no, None, 7), "{no}");
         }
     }
 

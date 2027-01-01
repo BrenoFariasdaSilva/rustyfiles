@@ -2,8 +2,8 @@
 //!
 //! THE EVENTS, none of them trusted to say WHAT changed (they only say "look again"):
 //! 1. `WM_SETTINGCHANGE` with `wParam == SPI_SETDESKWALLPAPER (0x14)` on a top-level window. Standard, UNVERIFIED on this build. This
-//!    needs a window, which this module does not have: the desktop windows call [`Follower::poke`] with
-//!    [`Cause::SettingChange`] when [`is_wallpaper_setting_change`] says so.
+//!    needs a window, which this module does not have: the Dock's system window hears it (`SystemEvent::WallpaperSet`) and the
+//!    desktop calls [`Follower::poke`] with [`Cause::SettingChange`].
 //! 2. `RegNotifyChangeKeyValue` on `Control Panel\Desktop`, `Explorer\Wallpapers` and `Explorer\VirtualDesktops` (a picture set, a
 //!    slideshow tick, a switch of virtual desktop): [`SystemWatch`].
 //! 3. A file watch on the Themes folder (`%APPDATA%\Microsoft\Windows\Themes`): the transcoded copy is rewritten IN PLACE, so the path
@@ -141,7 +141,9 @@ fn run(rx: Receiver<Cause>, reader: Arc<dyn WallpaperReader>, stamper: Arc<dyn S
         let now = reader.read();
         missing = now.pictures().into_iter().flatten().filter(|p| stamper.stamp(p).is_none()).collect();
         missing.dedup();
-        if let Some(changed) = tracker.update(now.clone(), stamper.as_ref()) {
+        let changed = tracker.update(now.clone(), stamper.as_ref());
+        log::info!("wallpaper: read again, {}", if changed.is_some() { "changed" } else { "the same as before" });
+        if let Some(changed) = changed {
             on_change(now, changed);
         }
     }

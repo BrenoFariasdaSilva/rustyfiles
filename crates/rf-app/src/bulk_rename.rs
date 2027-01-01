@@ -11,6 +11,7 @@
 use crate::t;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rf_ui::input::{InputEvent, InputState, NextField, PreviousField};
 use rf_ui::{Icon, IconName as L, tokens::icon};
@@ -99,7 +100,9 @@ pub struct BulkRename {
     /// The width of the longest name ([`longest_name`]).
     name_w: f32,
     items: Vec<RenameItem>,
-    siblings: Vec<String>,
+    /// Lowercase sibling names for the collision check, built once when they are read and
+    /// shared with every recompute (a keystroke used to clone and re-lowercase them all).
+    siblings: Arc<HashSet<String>>,
     tab: Tab,
     find: Entity<InputState>,
     replace: Entity<InputState>,
@@ -212,7 +215,7 @@ impl BulkRename {
         let names: Vec<String> =
             paths.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let items: Vec<RenameItem> = names.iter().map(|n| RenameItem::new(n.clone(), false, 0)).collect();
-        let siblings: Vec<String> = Vec::new();
+        let siblings: Arc<HashSet<String>> = Arc::default();
         let (paths2, dir2, names2) = (paths.clone(), dir.clone(), names.clone());
         let meta = cx.background_spawn(async move {
             let items: Vec<RenameItem> = paths2
@@ -227,14 +230,18 @@ impl BulkRename {
                 })
                 .collect();
             let batch: HashSet<String> = names2.iter().map(|n| n.to_lowercase()).collect();
-            let siblings: Vec<String> = std::fs::read_dir(&dir2)
-                .map(|rd| {
-                    rd.flatten()
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .filter(|n| !batch.contains(&n.to_lowercase()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let siblings: Arc<HashSet<String>> = Arc::new(
+                std::fs::read_dir(&dir2)
+                    .map(|rd| {
+                        rd.flatten()
+                            .filter_map(|e| {
+                                let k = e.file_name().to_string_lossy().to_lowercase();
+                                (!batch.contains(&k)).then_some(k)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            );
             (items, siblings)
         });
         cx.spawn(async move |this, cx| {
@@ -572,8 +579,7 @@ fn targets_first(moves: Vec<rename::Step>, orig: &std::collections::HashMap<Stri
 }
 
 fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
-    h_flex()
-        .id(id)
+    rf_ui::a11y::checkbox(h_flex().id(id), label, on)
         .gap_2()
         .items_center()
         .cursor_pointer()
@@ -594,8 +600,7 @@ fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Sta
 }
 
 fn chip(id: impl Into<ElementId>, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::toggle_button(div().id(id), label, on)
         .px_3()
         .py_1()
         .rounded(theme::RADIUS_SM)
@@ -607,8 +612,7 @@ fn chip(id: impl Into<ElementId>, label: &'static str, on: bool, p: &Palette) ->
 }
 
 fn button(id: &'static str, label: &'static str, primary: bool, enabled: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), label)
         .h(px(32.))
         .px_4()
         .flex()
@@ -656,8 +660,7 @@ impl Render for BulkRename {
                     .child(div().text_xs().text_color(p.text_secondary).child(crate::i18n::items(self.names.len()))),
             )
             .child(
-                div()
-                    .id("br-close")
+                rf_ui::a11y::button(div().id("br-close"), t!("Kapat"))
                     .size(px(28.))
                     .flex()
                     .items_center()
@@ -917,6 +920,7 @@ impl Render for BulkRename {
             format!("{} {}", crate::i18n::items(changed), t!("değişecek"))
         };
 
+        let about = format!("{}\n{status}", crate::i18n::items(self.names.len()));
         let footer = h_flex()
             .px_4()
             .py_3()
@@ -950,7 +954,7 @@ impl Render for BulkRename {
                 .children(self.errors.iter().take(6).map(|e| div().child(crate::i18n::td(e))))
         });
 
-        v_flex()
+        rf_ui::a11y::dialog(v_flex().id("bulk-rename"), t!("Toplu yeniden adlandır"), Some(about.into()))
             .overflow_hidden()
             .map(|d| match self.surface {
                 // (the window has the size, the round corners and the shadow)

@@ -330,6 +330,9 @@ pub fn main() {
                     let told = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::LookClosed.encode());
                     // rustyfiles is gone and nothing else needs DirectLook (issue 440): it leaves too
                     if !told && !stays && let Some(tx) = AGAIN.get() {
+                        // (Enter opens the file on the shell thread and closes this window at once: leaving before that is done kept
+                        // the file out of the recent items)
+                        let _ = rf_win::sta::call(std::time::Duration::from_secs(5), || ());
                         let _ = tx.unbounded_send(Msg::Quit);
                     }
                 });

@@ -11,6 +11,8 @@
 //! |---|---|---|
 //! | `args` | the command line | table |
 //! | `geometry` | window pixels <-> canvas pixels, the scale-down rule | table, 100 / 150 % |
+//! | `glass_icon` | a folder of glass over the wallpaper (a setting) | colours, sizes, edges |
+//! | `glass_inside` | what lies in a glass folder, and where a folder's shortcut leads | order, shortcuts |
 //! | `tile` | where the picture and the label sit in a cell | table |
 //! | `select` | click / Ctrl / Shift / rubber band, the arrows over a sparse grid | table |
 //! | `typeahead` | type-to-select | table |
@@ -35,6 +37,8 @@ pub mod choices;
 pub mod drag_picture;
 pub mod drop;
 pub mod geometry;
+mod glass_icon;
+mod glass_inside;
 pub mod label;
 mod label_halo;
 pub mod label_shadow;

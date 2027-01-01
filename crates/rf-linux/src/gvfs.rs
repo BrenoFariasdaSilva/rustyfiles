@@ -600,10 +600,17 @@ fn local_path(uri: &str, limit: Duration) -> Option<PathBuf> {
     out.lines().find_map(|l| l.trim().strip_prefix("local path: ")).map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
+/// `gio` with `args`, answering in English whatever language the desktop is in: its "local path" is "Lokaler Pfad" on a German one,
+/// and no network place opened there. (UTF-8, or a folder's "ü" would be a "?". `LANGUAGE` goes too: some systems ask it first.)
+fn gio(args: &[&str]) -> Command {
+    let mut gio = Command::new("gio");
+    gio.args(args).env("LC_ALL", "C.UTF-8").env_remove("LANGUAGE");
+    gio
+}
+
 /// Runs `gio` with `args`, stdin closed, and returns its output; its error text when it fails or takes over `limit`.
 fn run_gio(args: &[&str], limit: Duration) -> Result<String, String> {
-    let mut child = Command::new("gio")
-        .args(args)
+    let mut child = gio(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -808,6 +815,13 @@ mod tests {
         assert_eq!(why_not("gio: smb://nohost.invalid/x/: Failed to mount Windows share: Invalid argument", Some(false)), "server name not resolved");
         assert_eq!(why_not("", None), "could not connect");
         assert_eq!(why_not(NO_GIO, Some(true)), NO_GIO, "not the 'No such file or directory' of a missing share");
+    }
+
+    #[test]
+    fn gio_answers_in_english_on_a_desktop_in_another_language() {
+        let gio = gio(&["info", "smb://nas/docs"]);
+        let set: Vec<_> = gio.get_envs().map(|(k, v)| (k.to_str().unwrap(), v.map(|v| v.to_str().unwrap()))).collect();
+        assert_eq!(set, [("LANGUAGE", None), ("LC_ALL", Some("C.UTF-8"))]);
     }
 
     #[test]

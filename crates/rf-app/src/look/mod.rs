@@ -323,7 +323,7 @@ impl LookManager {
         if let Some(p) = Self::current_path(cx) {
             rf_win::sta::run(move |_| {
                 crate::open_rules_page::follow_file();
-                if let Err(e) = rf_win::openrules::open(&p) {
+                if let Err(e) = rf_win::openrules::open_and_note(&p) {
                     log::warn!("look run: {e:#}");
                 }
             });

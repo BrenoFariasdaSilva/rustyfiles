@@ -132,8 +132,13 @@ fn embedded_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode,
 
 // WIC can change channel values even when converting the Windows standard
 // sRGB profile to EXIF sRGB. Match the whole profile, never its display name.
-fn already_srgb(profile: &IWICColorContext) -> bool {
+pub(crate) fn is_windows_srgb_profile(bytes: &[u8]) -> bool {
     use sha2::{Digest, Sha256};
+    bytes.len() == 3144
+        && format!("{:x}", Sha256::digest(bytes)) == "2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e"
+}
+
+fn already_srgb(profile: &IWICColorContext) -> bool {
     unsafe {
         if profile.GetType() == Ok(windows::Win32::Graphics::Imaging::WICColorContextExifColorSpace) {
             return profile.GetExifColorSpace() == Ok(1);
@@ -141,7 +146,7 @@ fn already_srgb(profile: &IWICColorContext) -> bool {
         let mut bytes = [0; 3144];
         let mut len = 0;
         profile.GetProfileBytes(&mut bytes, &mut len).is_ok() && len as usize == bytes.len()
-            && format!("{:x}", Sha256::digest(bytes)) == "2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e"
+            && is_windows_srgb_profile(&bytes)
     }
 }
 

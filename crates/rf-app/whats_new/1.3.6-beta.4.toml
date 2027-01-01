@@ -1,0 +1,57 @@
+# The "What's new" page of 1.3.6-beta.4 (src/whats_new.rs), for someone coming from 1.3.6-beta.3. One file per release, betas included; a
+# new file is listed in `FILES` there. `icon` is a name from the `icon_named` table, `action` (optional) a Settings page from `action_place`.
+version = "1.3.6-beta.4"
+
+[title]
+en = "What's new in 1.3.6 beta 4"
+tr = "1.3.6 beta 4'te neler yeni"
+
+[subtitle]
+en = "Glass folders on the desktop, and 137 pull requests from 50 contributors since beta 3."
+tr = "Masaüstünde cam klasörler ve beta 3'ten bu yana 50 katkıcıdan 137 PR."
+
+[[card]]
+icon = "sparkles"
+[card.title]
+en = "Glass folders on the desktop"
+tr = "Masaüstünde cam klasörler"
+[card.text]
+en = "With \"HyperGlass icons\" in Settings, Appearance, folders on the rustyfiles desktop bend the wallpaper behind them and show what is inside. It is off at first."
+tr = "Ayarlar, Görünüm'deki \"HyperGlass simgeler\" açılınca rustyfiles masaüstündeki klasörler arkalarındaki duvar kâğıdını büküyor ve içindekileri gösteriyor. Başta kapalı."
+
+[[card]]
+icon = "panel-bottom"
+action = "dock"
+[card.title]
+en = "The Dock and games get along better"
+tr = "Dock oyunlarla daha iyi anlaşıyor"
+[card.text]
+en = "Full-screen games that change the resolution keep their size, and the Dock hides behind Minecraft's borderless full screen."
+tr = "Çözünürlüğü değiştiren tam ekran oyunlar boyutunu koruyor; Dock, Minecraft'ın kenarlıksız tam ekranının arkasına saklanıyor."
+
+[[card]]
+icon = "eye"
+[card.title]
+en = "DirectLook: animations and true colours"
+tr = "DirectLook: animasyonlar ve doğru renkler"
+[card.text]
+en = "Animated pictures start at once and play at their own speed. PNGs with a colour profile and CMYK Photoshop files have the right colours."
+tr = "Hareketli resimler hemen başlıyor ve kendi hızında oynuyor. Renk profili olan PNG'ler ve CMYK Photoshop dosyaları doğru renkte."
+
+[[card]]
+icon = "archive"
+[card.title]
+en = "Converted documents keep more"
+tr = "Dönüştürülen belgelerde daha az kayıp"
+[card.text]
+en = "Word, ODT, web and Markdown files keep their lists, links, tables and pictures in many more cases."
+tr = "Word, ODT, web ve Markdown dosyaları listelerini, bağlantılarını, tablolarını ve resimlerini çok daha fazla durumda koruyor."
+
+[[card]]
+icon = "keyboard"
+[card.title]
+en = "Better with a screen reader"
+tr = "Ekran okuyucuyla daha iyi"
+[card.text]
+en = "Settings, menus, tabs, the sidebar, the Dock and Start tell screen readers what they are, and dialogs say what they ask."
+tr = "Ayarlar, menüler, sekmeler, kenar çubuğu, Dock ve Başlat ekran okuyuculara ne olduklarını söylüyor; iletişim kutuları da ne sorduklarını."

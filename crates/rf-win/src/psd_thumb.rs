@@ -123,10 +123,15 @@ pub fn whole(b: &[u8]) -> Option<RgbaImage> {
     let (w, h) = (hd.width as usize, hd.height as usize);
     // past the colour mode data, the image resources, and the layers and masks
     let mut rest = &b[26..];
-    for wide in [false, false, hd.psb] {
+    let mut profile = None;
+    for (part, wide) in [false, false, hd.psb].into_iter().enumerate() {
         let len = if wide { u64::from_be_bytes(*rest.first_chunk()?) } else { u32::from_be_bytes(*rest.first_chunk()?) as u64 };
         let from = if wide { 8 } else { 4 };
-        rest = rest.get(from..)?.get(usize::try_from(len).ok()?..)?;
+        let (body, after) = rest.get(from..)?.split_at_checked(usize::try_from(len).ok()?)?;
+        if part == 1 && hd.mode == 4 {
+            profile = resources(body).profile.filter(|icc| &icc[16..20] == b"CMYK");
+        }
+        rest = after;
     }
     let compression = be16(rest.first_chunk::<2>()?);
     let data = &rest[2..];
@@ -159,6 +164,14 @@ pub fn whole(b: &[u8]) -> Option<RgbaImage> {
                 px[p] = v[0];
             }
         }
+    }
+    // the print colours, as in [`merged`] (issue 8377): 255 is no ink in the file, 0 for Windows
+    if let Some(icc) = profile {
+        out.iter_mut().for_each(|v| *v = 255 - *v);
+        if let Some(rgba) = crate::pane_picture::profile_to_srgb(&icc, hd.width, hd.height, &out, 8) {
+            return RgbaImage::from_raw(hd.width, hd.height, rgba);
+        }
+        out.iter_mut().for_each(|v| *v = 255 - *v);
     }
     for px in out.chunks_exact_mut(4) {
         if planes == 1 {
@@ -728,13 +741,15 @@ mod tests {
             for part in [0u8, 255, 255, 255, 255, 255, 255, 255] {
                 v.extend(std::iter::repeat_n(part, depth as usize / 8));
             }
-            let img = decode(&v).unwrap();
-            let (cyan, paper) = (img.get_pixel(0, 0).0, img.get_pixel(1, 0).0);
-            if tagged {
-                assert!(cyan[0] < 90 && (120..=200).contains(&cyan[1]) && cyan[2] > 180 && cyan[2] < 250, "{depth}: {cyan:?}");
-                assert!(paper[..3].iter().all(|c| *c > 235), "{depth}: {paper:?}");
-            } else {
-                assert_eq!((cyan, paper), ([0, 255, 255, 255], [255; 4]));
+            // (the thumbnail's way, then the full-size one)
+            for img in [decode(&v).unwrap(), whole(&v).unwrap()] {
+                let (cyan, paper) = (img.get_pixel(0, 0).0, img.get_pixel(1, 0).0);
+                if tagged {
+                    assert!(cyan[0] < 90 && (120..=200).contains(&cyan[1]) && cyan[2] > 180 && cyan[2] < 250, "{depth}: {cyan:?}");
+                    assert!(paper[..3].iter().all(|c| *c > 235), "{depth}: {paper:?}");
+                } else {
+                    assert_eq!((cyan, paper), ([0, 255, 255, 255], [255; 4]));
+                }
             }
         }
     }

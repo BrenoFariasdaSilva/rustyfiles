@@ -287,6 +287,30 @@ fn next_data(from: &std::fs::File, at: u64) -> std::io::Result<Option<(u64, u64)
     }
 }
 
+/// Gives `to` the `user.` extended attributes of `from`: the tags and the comment of other file managers, the address a browser notes on a
+/// download. A move to another drive lost them. What the file system there cannot keep is left out; the copy is whole without it.
+fn copy_user_xattrs(from: &std::fs::File, to: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    let (from, to) = (from.as_raw_fd(), to.as_raw_fd());
+    // SAFETY: plain calls on files that stay open. The names are C strings, and each buffer is given with its own length (0 asks for it).
+    let names = filled(|p, len| unsafe { libc::flistxattr(from, p.cast(), len) });
+    for name in names.split_inclusive(|b| *b == 0).filter(|n| n.starts_with(b"user.")) {
+        let Ok(name) = std::ffi::CStr::from_bytes_with_nul(name) else { continue };
+        let value = filled(|p, len| unsafe { libc::fgetxattr(from, name.as_ptr(), p.cast(), len) });
+        if unsafe { libc::fsetxattr(to, name.as_ptr(), value.as_ptr().cast(), value.len(), 0) } != 0 {
+            log::info!("copy: {name:?} is not kept: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
+/// What `call` writes into a buffer of the length it asks for; nothing when it fails.
+fn filled(call: impl Fn(*mut u8, usize) -> isize) -> Vec<u8> {
+    let mut buf = vec![0u8; usize::try_from(call(std::ptr::null_mut(), 0)).unwrap_or(0)];
+    let n = if buf.is_empty() { 0 } else { usize::try_from(call(buf.as_mut_ptr(), buf.len())).unwrap_or(0) };
+    buf.truncate(n);
+    buf
+}
+
 fn write_part(src: &Path, mut from: std::fs::File, mut to: std::fs::File, md: &std::fs::Metadata, run: &mut Run, verify: Verify) -> std::io::Result<bool> {
     use std::io::{Seek, SeekFrom};
     let mut buf = vec![0u8; 1 << 20];
@@ -347,7 +371,11 @@ fn write_part(src: &Path, mut from: std::fs::File, mut to: std::fs::File, md: &s
             }
         }
     }
-    to.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777))?;
+    // (before the permissions: a read-only file takes none)
+    copy_user_xattrs(&from, &to);
+    // (best effort, as for a folder: a share or a phone that GVfs shows keeps no permissions and refuses them, and no file could be
+    // copied there. The copy is then as closed as it was made)
+    let _ = to.set_permissions(std::fs::Permissions::from_mode(md.mode() & 0o7777));
     if let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
         let _ = to.set_times(std::fs::FileTimes::new().set_accessed(a).set_modified(m));
     }
@@ -489,6 +517,9 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run, mut copied: Option<&mut Vec<
             if !copy_tree(&child, &target, run, copied.as_deref_mut()) {
                 return false;
             }
+        }
+        if !merging && let (Ok(from), Ok(to)) = (std::fs::File::open(src), std::fs::File::open(dst)) {
+            copy_user_xattrs(&from, &to);
         }
         // The folder's date, as its files keep theirs; last, since every item put in changes it. One that was there already has its own.
         if !merging && let (Ok(a), Ok(m)) = (md.accessed(), md.modified()) {
@@ -785,6 +816,10 @@ fn delete_tree(p: &Path, run: &mut Run) -> bool {
         }
     };
     if md.is_dir() {
+        // (nothing can be taken out of a read-only folder, and Go keeps its downloads in such ones: emptying the trash does the same)
+        if md.mode() & 0o700 != 0o700 {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(md.mode() & 0o7777 | 0o700));
+        }
         if let Ok(rd) = std::fs::read_dir(p) {
             for e in rd.flatten() {
                 if !delete_tree(&e.path(), run) {
@@ -882,6 +917,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn xattr(path: &Path, set: Option<&[u8]>) -> Option<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt;
+        let (path, name) = (std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap(), c"user.xdg.comment");
+        let mut buf = [0u8; 256];
+        // SAFETY: both names are C strings, and each buffer is given with its own length.
+        let n = unsafe {
+            if let Some(v) = set
+                && libc::setxattr(path.as_ptr(), name.as_ptr(), v.as_ptr().cast(), v.len(), 0) != 0
+            {
+                return None;
+            }
+            libc::getxattr(path.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+        };
+        (n >= 0).then(|| buf[..n as usize].to_vec())
+    }
+
+    /// The comment and the tags other file managers give a file, and the address a browser notes on a download, are extended attributes.
+    #[test]
+    fn a_copy_keeps_the_comment_of_a_file_and_of_a_folder() {
+        let d = scratch("xattrs");
+        std::fs::create_dir(d.join("out")).unwrap();
+        std::fs::create_dir(d.join("trip")).unwrap();
+        std::fs::write(d.join("trip/photo.jpg"), "x").unwrap();
+        std::fs::write(d.join("trip/locked.txt"), "l").unwrap();
+        // (the temp folder can be on a file system that has none)
+        std::fs::write(d.join("trip/notes.txt"), "n").unwrap();
+        if xattr(&d.join("trip/notes.txt"), Some(b"from the beach")).is_none() || xattr(&d.join("trip"), Some(b"summer")).is_none() {
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        xattr(&d.join("trip/locked.txt"), Some(b"read-only")).unwrap();
+        std::fs::set_permissions(d.join("trip/locked.txt"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(transfer(Transfer::Copy, &[d.join("trip")], &d.join("out"), &tracker()).unwrap());
+        assert_eq!(xattr(&d.join("out/trip/notes.txt"), None).as_deref(), Some(&b"from the beach"[..]));
+        assert_eq!(xattr(&d.join("out/trip/locked.txt"), None).as_deref(), Some(&b"read-only"[..]));
+        assert_eq!(xattr(&d.join("out/trip"), None).as_deref(), Some(&b"summer"[..]));
+        assert_eq!(xattr(&d.join("out/trip/photo.jpg"), None), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Issue 6006: a file of several write-behind windows and a bit more arrives whole.
@@ -1286,6 +1361,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// GVfs refuses a file's permissions on an SMB share and a phone, and every copy to them failed.
+    #[test]
+    fn a_copy_arrives_where_permissions_cannot_be_set() {
+        let d = scratch("no-permissions");
+        let src = d.join("a.txt");
+        std::fs::write(&src, b"hello").unwrap();
+        // (this thread's name: a file that can be written, on a file system that lets no one change permissions)
+        let name = Path::new("/proc/thread-self/comm");
+        let to = std::fs::OpenOptions::new().write(true).open(name).unwrap();
+        assert!(to.set_permissions(std::fs::Permissions::from_mode(0o644)).is_err());
+        let t = tracker();
+        let mut run = Run { tracker: &t, done_items: 0, total_items: 1, done_bytes: 0, total_bytes: 5, last_report: None, errors: Vec::new() };
+        let md = std::fs::metadata(&src).unwrap();
+        assert!(write_part(&src, std::fs::File::open(&src).unwrap(), to, &md, &mut run, Verify::Off).unwrap());
+        assert_eq!(std::fs::read(name).unwrap(), b"hello\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A move to another disk removes the original after the copy, so a write that failed at the end must not pass for one that worked.
     #[test]
     fn only_a_missing_sync_call_is_let_pass() {
@@ -1417,6 +1510,30 @@ mod tests {
         std::fs::write(d.join("x/y/z"), b"1").unwrap();
         assert!(delete_permanent(&[d.join("x")], &tracker()).unwrap());
         assert!(!d.join("x").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Go keeps its downloads in read-only folders. (Root can delete anything, so this says something only as another user.)
+    #[test]
+    fn read_only_folders_are_deleted_and_a_link_in_them_is_not_followed() {
+        let d = scratch("delete-read-only");
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let (module, outside) = (d.join("mod"), d.join("outside"));
+        std::fs::create_dir_all(module.join("sub")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept.txt"), "kept").unwrap();
+        std::fs::write(module.join("sub/a.go"), "a").unwrap();
+        std::os::unix::fs::symlink(&outside, module.join("link")).unwrap();
+        for p in [&module.join("sub"), &module, &outside] {
+            mode(p, 0o555);
+        }
+        let done = delete_permanent(&[module.clone()], &tracker());
+        let left = std::fs::metadata(&outside).unwrap().mode() & 0o777;
+        mode(&outside, 0o755);
+        assert!(done.unwrap());
+        assert!(!exists(&module));
+        assert_eq!(left, 0o555, "a folder the link leads to keeps its permissions");
+        assert!(outside.join("kept.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -6,6 +6,7 @@
 //! [`plan`] turns the result into a swap-safe sequence of renames.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use regex::RegexBuilder;
 
@@ -54,13 +55,20 @@ pub struct RenameSpec {
     pub mode: Mode,
     /// Apply the mode to the whole name (including the extension) instead of the stem only.
     pub include_ext: bool,
-    /// Names of sibling entries that are NOT part of the batch (collision check, case-insensitive).
-    pub existing: Vec<String>,
+    /// Lowercase names of sibling entries that are NOT part of the batch (collision check,
+    /// case-insensitive). Built once where the siblings are read ([`RenameSpec::existing_set`])
+    /// and shared, so a recompute on every keystroke neither clones nor re-lowercases them.
+    pub existing: Arc<HashSet<String>>,
 }
 
 impl RenameSpec {
     pub fn new(mode: Mode) -> Self {
-        Self { mode, include_ext: false, existing: Vec::new() }
+        Self { mode, include_ext: false, existing: Arc::default() }
+    }
+
+    /// The sibling names of [`RenameSpec::existing`], lowercased for the collision check.
+    pub fn existing_set(names: impl IntoIterator<Item = impl AsRef<str>>) -> Arc<HashSet<String>> {
+        Arc::new(names.into_iter().map(|n| n.as_ref().to_lowercase()).collect())
     }
 }
 
@@ -393,22 +401,31 @@ pub fn compute(items: &[RenameItem], spec: &RenameSpec) -> Vec<Result<String, Re
         })
         .collect();
 
-    let mut count: HashMap<String, usize> = HashMap::new();
-    for n in out.iter().flatten() {
-        *count.entry(n.to_lowercase()).or_default() += 1;
+    // One lowercase key per new name, borrowed by the checks below: lowercasing again in each
+    // of them (and every sibling name) was most of a recompute, which runs on every keystroke.
+    let keys: Vec<Option<String>> = out.iter().map(|r| r.as_ref().ok().map(|n| n.to_lowercase())).collect();
+    let mut count: HashMap<&str, usize> = HashMap::with_capacity(keys.len());
+    for k in keys.iter().flatten() {
+        *count.entry(k.as_str()).or_default() += 1;
     }
-    let existing: HashSet<String> = spec.existing.iter().map(|s| s.to_lowercase()).collect();
     // (names that only stay are side by side already: "Makefile" and "makefile" on Linux, where they stopped the whole rename)
-    let moving: HashSet<String> = items.iter().zip(&out).filter_map(|(it, r)| r.as_ref().ok().filter(|n| **n != it.name)).map(|n| n.to_lowercase()).collect();
-    for r in out.iter_mut() {
-        if let Ok(n) = r {
-            let k = n.to_lowercase();
-            if !moving.contains(&k) {
+    let moving: HashSet<&str> = items
+        .iter()
+        .zip(&out)
+        .zip(&keys)
+        .filter_map(|((it, r), k)| match (r, k) {
+            (Ok(n), Some(k)) if *n != it.name => Some(k.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (r, k) in out.iter_mut().zip(&keys) {
+        if let Some(k) = k {
+            if !moving.contains(k.as_str()) {
                 continue;
             }
-            if count.get(&k).copied().unwrap_or(0) > 1 {
+            if count.get(k.as_str()).copied().unwrap_or(0) > 1 {
                 *r = Err(RenameError::Duplicate);
-            } else if existing.contains(&k) {
+            } else if spec.existing.contains(k.as_str()) {
                 *r = Err(RenameError::Exists);
             }
         }
@@ -461,6 +478,7 @@ pub fn tidy_name(name: &str) -> String {
     let mut joined = false;
     for c in name.chars() {
         if c == ' ' && joined && out.ends_with(' ') {
+            joined = false;
             continue;
         }
         joined = matches!(c, ':' | '*' | '?' | '<' | '>') || (c as u32) < 0x20;
@@ -602,7 +620,7 @@ mod tests {
         let run = |names: [Option<&str>; 3], include_ext: bool| {
             let mut spec = RenameSpec::new(Mode::Names(names.iter().map(|n| n.map(str::to_string)).collect()));
             spec.include_ext = include_ext;
-            spec.existing = vec!["Taken.jpg".into()];
+            spec.existing = RenameSpec::existing_set(["Taken.jpg"]);
             compute(&items, &spec)
         };
         assert_eq!(run([Some("beach"), None, Some("v1.3")], false), [Ok("beach.jpg".into()), Ok("b.jpg".into()), Ok("v1.3".into())]);
@@ -659,6 +677,8 @@ mod tests {
         use super::tidy_name;
         assert_eq!(tidy_name("Report: draft 2026?.txt"), "Report - draft 2026.txt");
         assert_eq!(tidy_name("Notes: Q4 \"final\""), "Notes - Q4 'final'");
+        assert_eq!(tidy_name("Notes:  Final.txt"), "Notes -  Final.txt");
+        assert_eq!(tidy_name("this *  that"), "this  that");
         assert_eq!(tidy_name("Episode 1: The Beginning"), "Episode 1 - The Beginning");
         assert_eq!(tidy_name("Episode 1 : The Beginning"), "Episode 1 - The Beginning", "no double spaces around the dash");
         assert_eq!(tidy_name("AC/DC 1\\2 | live"), "AC-DC 1-2 - live");
@@ -682,7 +702,7 @@ mod tests {
         let items: Vec<RenameItem> = ["Makefile", "makefile", "readme", "IMG_1.png"].iter().map(|s| RenameItem::new(*s, false, 0)).collect();
         let find = |find: &str, replace: &str| {
             let mode = Mode::FindReplace { find: find.into(), replace: replace.into(), case_insensitive: false, regex: false };
-            compute(&items, &RenameSpec { existing: vec!["README".into()], ..RenameSpec::new(mode) })
+            compute(&items, &RenameSpec { existing: RenameSpec::existing_set(["README"]), ..RenameSpec::new(mode) })
         };
         assert_eq!(find("IMG_", "Photo "), [Ok("Makefile".into()), Ok("makefile".into()), Ok("readme".into()), Ok("Photo 1.png".into())]);
         // a name that changes into one of them is still refused, and so is the one it would meet
@@ -910,7 +930,7 @@ mod tests {
         assert_eq!(compute(&items(&["a"]), &pat("", 1, 1))[0], Err(RenameError::Empty));
         assert_eq!(validate("a."), Err(RenameError::TrailingDotSpace));
         let mut s = pat("keep", 1, 1);
-        s.existing = vec!["KEEP".into()];
+        s.existing = RenameSpec::existing_set(["KEEP"]);
         assert_eq!(compute(&items(&["a"]), &s)[0], Err(RenameError::Exists));
     }
 

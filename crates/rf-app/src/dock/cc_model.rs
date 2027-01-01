@@ -430,6 +430,12 @@ impl Unfold {
     }
 }
 
+/// Whether the Wi-Fi detail offers Windows' own list of networks: location is off, so there is no list of ours, and Explorer is the
+/// shell (`explorer_shell`), which that list belongs to. The panel adds its row to [`detail_rows`].
+pub fn windows_wifi_list(wifi: &WifiSnapshot, explorer_shell: bool) -> bool {
+    explorer_shell && wifi.power == Power::On && wifi.listing == Listing::Denied
+}
+
 /// How many rows a detail has under its head, for what the sources say now (the view builds the same rows: a line that says why
 /// there is no list, the list, and the way to Windows' page as the last row).
 pub fn detail_rows(d: Detail, audio: Option<&AudioSnapshot>, mic: Option<&AudioSnapshot>, wifi: Option<&WifiSnapshot>, bt: Option<&BluetoothSnapshot>, net: Option<&NetworkSnapshot>) -> usize {
@@ -1664,6 +1670,10 @@ mod tests {
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&wifi(Power::On, &[("a", 1, false), ("b", 2, false), ("c", 3, true)])), None, None), 4);
         let denied = WifiSnapshot { listing: Listing::Denied, ..wifi(Power::On, &[]) };
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&denied), None, None), 4);
+        // Windows' own list is offered only while there is none of ours, and only where Explorer is there to show it
+        assert!(windows_wifi_list(&denied, true) && !windows_wifi_list(&denied, false));
+        assert!(!windows_wifi_list(&wifi(Power::On, &[]), true));
+        assert!(!windows_wifi_list(&WifiSnapshot { power: Power::Off, ..denied.clone() }, true));
         assert_eq!(detail_rows(Detail::Wifi, None, None, None, None, None), 2);
         // Bluetooth: the same shape
         assert_eq!(detail_rows(Detail::Bluetooth, None, None, None, Some(&bt(Power::Off, &[])), None), 2);

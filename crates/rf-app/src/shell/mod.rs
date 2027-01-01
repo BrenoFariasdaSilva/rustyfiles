@@ -86,6 +86,12 @@ pub fn note_host_start(args: &[String]) -> HostInfo {
     HOST.get_or_init(|| info).clone()
 }
 
+/// Whether the guard started this host as the Windows shell (`--mode shell`): no Explorer is expected in this session. With no
+/// Explorer to be seen and this false, Explorer is only starting again (issue 8455).
+pub fn started_as_shell() -> bool {
+    HOST.get().is_some_and(|h| h.requested == Some(ShellMode::Shell))
+}
+
 /// The mode the host runs in NOW: what it found at its start, kept up to date while it runs (`None` before it has started, and in
 /// processes that are not the host).
 pub fn mode() -> Option<ShellMode> {

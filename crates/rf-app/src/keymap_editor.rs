@@ -350,6 +350,28 @@ pub fn row_keys(action: &str, primary: &str, custom: Option<&str>) -> String {
     }
 }
 
+/// The command that Backspace alone runs in the file list, by its action name: Back, or Up to the parent folder with the switch "Go
+/// to the parent folder with Backspace". `None` once the user gave Backspace to a command: it is that command's own shortcut then (issue 6080).
+pub fn backspace_command(s: &crate::settings::Settings) -> Option<&'static str> {
+    (!crate::actions::backspace_is_taken(s)).then_some(if s.backspace_to_parent { "GoUp" } else { "GoBack" })
+}
+
+/// The keys in a command's row in Settings: [`row_keys`], and Backspace for the command it runs (`backspace`, from
+/// [`backspace_command`]). Also beside the user's own keys, as those do not replace it.
+///
+/// WHY (issue 6322): nothing on the page said that Backspace goes back, or that it stops once another command has it. From then on
+/// only that command shows it, and no clash is marked: giving it away is meant (issue 6080), and only taking it back would clear the mark.
+pub fn row_keys_with_backspace(action: &str, primary: &str, custom: Option<&str>, backspace: Option<&str>) -> String {
+    let keys = row_keys(action, primary, custom);
+    if backspace != Some(action) {
+        keys
+    } else if keys.is_empty() || custom.is_some_and(is_cleared) {
+        pretty("backspace")
+    } else {
+        format!("{keys} / {}", pretty("backspace"))
+    }
+}
+
 /// The keys a menu shows beside a command it lists with its built-in keys `built_in` ("Ctrl+Shift+C"): the user's own when Settings ›
 /// Keyboard shortcuts gave the command some (they replace the built-in ones, `actions::bind_defaults`), else `built_in`.
 pub fn menu_keys(built_in: &'static str, cx: &App) -> SharedString {
@@ -594,6 +616,37 @@ mod tests {
             _ => None,
         };
         assert!(super::conflicts(&entries, &custom).is_empty());
+    }
+
+    /// Issue 6322: Backspace goes back, and the page did not say so. The command it runs shows it, whatever other keys that command has,
+    /// until another command has Backspace.
+    #[test]
+    fn the_command_backspace_runs_shows_it_in_its_row() {
+        let mut s = crate::settings::Settings::default();
+        let row = |s: &crate::settings::Settings, action: &str, primary: &str| {
+            super::row_keys_with_backspace(action, primary, s.keybindings.keys_of(action), super::backspace_command(s))
+        };
+        assert_eq!(row(&s, "GoBack", "Alt+←"), "Alt+← / Back / Backspace");
+        assert_eq!(row(&s, "GoUp", "Alt+↑"), "Alt+↑");
+        // the switch gives it to the parent folder
+        s.backspace_to_parent = true;
+        assert_eq!(row(&s, "GoBack", "Alt+←"), "Alt+← / Back");
+        assert_eq!(row(&s, "GoUp", "Alt+↑"), "Alt+↑ / Backspace");
+        s.backspace_to_parent = false;
+        // it goes back also when Back has another shortcut, or none
+        s.keybindings.record("f9", "GoBack");
+        assert_eq!(row(&s, "GoBack", "Alt+←"), "F9 / Backspace");
+        s.keybindings.record(&super::cleared_key("GoBack"), "GoBack");
+        assert_eq!(row(&s, "GoBack", "Alt+←"), "Backspace");
+        s.keybindings.remove("GoBack");
+        // given to another command, it is only that one's, with the switch on or off
+        s.keybindings.record("backspace", "NewTab");
+        for parent in [false, true] {
+            s.backspace_to_parent = parent;
+            assert_eq!(row(&s, "GoBack", "Alt+←"), "Alt+← / Back");
+            assert_eq!(row(&s, "GoUp", "Alt+↑"), "Alt+↑");
+            assert_eq!(row(&s, "NewTab", "Ctrl+T"), "Backspace");
+        }
     }
 
     /// Issue 6080: Delete and Backspace take a shortcut away, so they can be recorded only for a command that has none.
