@@ -721,8 +721,14 @@ pub fn named_dir(archive: &Path, into: &Path) -> PathBuf {
 
 /// [`named_dir`] without the number, whether it is there or not.
 fn own_dir(archive: &Path, into: &Path) -> PathBuf {
+    into.join(own_dir_name(archive))
+}
+
+/// The name of the folder an archive gets when it is extracted to its own folder (`comic.cbz` -> `comic`, `x.part1.rar` -> `x`).
+/// The menus show this name too, so that they name the folder that is made.
+pub fn own_dir_name(archive: &Path) -> String {
     let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    into.join(own_name(split_name(&name).0).unwrap_or_else(|| "Arşiv".into()))
+    own_name(split_name(&name).0).unwrap_or_else(|| "Arşiv".into())
 }
 
 /// An archive's name without its ending as the name of what comes out of it; none when nothing but dots and spaces is left. Such a
@@ -2020,7 +2026,7 @@ fn extract_zip(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, false, dest, &Only::new(opts), collision, progress, cancelled);
+        return own::extract(a, false, Some(archive), dest, &Only::new(opts), collision, progress, cancelled);
     }
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context(crate::tr::tr("Zip dosyası okunamadı"))?;
     let names = names::Names::of_zip(&mut za);
@@ -2177,7 +2183,7 @@ fn extract_7z(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, false, dest, &Only::new(opts), collision, progress, cancelled);
+        return own::extract(a, false, None, dest, &Only::new(opts), collision, progress, cancelled);
     }
     let ar = open_7z_archive(archive, opts)?;
     let encrypted = sz_is_encrypted(&ar);
@@ -4411,7 +4417,7 @@ mod tests {
         let root = tmp("dots");
         let into = root.join("in");
         fs::create_dir_all(&into).unwrap();
-        for (name, folder) in [("...zip", "Arşiv"), (".. .zip", "Arşiv"), ("a. .zip", "a"), ("photos.tar.gz", "photos")] {
+        for (name, folder) in [("...zip", "Arşiv"), (".. .zip", "Arşiv"), ("a. .zip", "a"), ("photos.tar.gz", "photos"), ("comic.cbz", "comic"), ("x.part1.rar", "x"), ("x.7z.001", "x")] {
             assert_eq!(own_dir(&into.join(name), &into), into.join(folder), "{name}");
         }
         assert_eq!(single_name(Path::new("...gz")), "çıktı");

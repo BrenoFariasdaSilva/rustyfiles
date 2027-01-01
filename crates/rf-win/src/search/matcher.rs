@@ -301,6 +301,10 @@ mod tests {
             "sarki ext:mp3",
             "میخواهم ext:txt",
             "احمد ext:pdf,txt",
+            "第1章",
+            "２０２６",
+            "ＡＢＣ",
+            "ａｂｃ*",
         ];
         let names = [
             "",
@@ -333,6 +337,9 @@ mod tests {
             "کتاب\u{200C}ها",
             "\u{200F}report\u{200E} 2026.pdf",
             "cafe\u{0301}.pdf",
+            "第１章.txt",
+            "ＡＢＣ报告.pdf",
+            "report 2026.pdf",
         ];
         for pat in patterns {
             let m = Matcher::new(pat);
@@ -344,5 +351,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fullwidth_digits_and_latin_letters_match_either_way() {
+        for (pat, name) in [
+            ("第1章", "第１章.txt"),
+            ("2026", "报告２０２６.pdf"),
+            ("abc", "ＡＢＣ报告.pdf"),
+            ("ＡＢＣ", "abc.txt"),
+            ("ａｂｃ*", "ABC.txt"),
+            ("２０２６", "report 2026.pdf"),
+        ] {
+            assert!(Matcher::new(pat).is_match(name), "{pat:?} should match {name:?}");
+        }
+        assert!(!Matcher::new("ＡＢＣ").is_match("abd.txt"));
     }
 }

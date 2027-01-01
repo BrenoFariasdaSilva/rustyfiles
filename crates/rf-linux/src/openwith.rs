@@ -840,10 +840,23 @@ pub(crate) fn parse_entry(id: &str, path: &Path, text: &str, lang: &str) -> Opti
 }
 
 /// The keys a program's name is looked for in, best first: "ru_RU.UTF-8" → Name[ru_RU], then Name[ru], then Name.
+/// A variant after `@` is kept, in the desktop entry specification's order: "sr_RS.UTF-8@latin" → Name[sr_RS@latin],
+/// Name[sr_RS], Name[sr@latin], Name[sr], Name. Without it a desktop in Serbian Latin letters got the Cyrillic names.
 pub(crate) fn name_keys(lang: &str) -> Vec<String> {
-    let code = lang.split(['.', '@']).next().unwrap_or("");
+    let (locale, variant) = lang.split_once('@').unwrap_or((lang, ""));
+    let variant = variant.split('.').next().unwrap_or("");
+    let code = locale.split('.').next().unwrap_or("");
     let short = code.split('_').next().unwrap_or("");
-    let mut keys: Vec<String> = [code, short].iter().filter(|c| !c.is_empty()).map(|c| format!("Name[{c}]")).collect();
+    let mut codes = Vec::new();
+    if !variant.is_empty() && !code.is_empty() {
+        codes.push(format!("{code}@{variant}"));
+    }
+    codes.push(code.to_string());
+    if !variant.is_empty() && !short.is_empty() && short != code {
+        codes.push(format!("{short}@{variant}"));
+    }
+    codes.push(short.to_string());
+    let mut keys: Vec<String> = codes.iter().filter(|c| !c.is_empty()).map(|c| format!("Name[{c}]")).collect();
     keys.push("Name".to_string());
     keys
 }
@@ -1174,6 +1187,24 @@ mod tests {
         assert_eq!(of(&[("LC_ALL", ""), ("LANG", "tr_TR.UTF-8")]), "tr_TR.UTF-8");
         assert_eq!(of(&[("LC_MESSAGES", "de_DE.UTF-8"), ("LANG", "tr_TR.UTF-8")]), "de_DE.UTF-8");
         assert_eq!(of(&[]), "");
+    }
+
+    #[test]
+    fn a_language_with_a_script_or_variant_shows_the_name_written_for_it() {
+        let p = Path::new("/x.desktop");
+        let text = "[Desktop Entry]\nType=Application\nName=Files\nName[sr]=Датотеке\nName[sr@latin]=Datoteke\nName[ca]=Fitxers\nName[ca@valencia]=Fitxers (valencià)\nExec=files %U\n";
+        let name = |lang: &str| parse_entry("x.desktop", p, text, lang).unwrap().name;
+        assert_eq!(name("sr_RS.UTF-8@latin"), "Datoteke", "Serbian in Latin letters is not shown in Cyrillic");
+        assert_eq!(name("sr_RS@latin"), "Datoteke");
+        assert_eq!(name("sr@latin"), "Datoteke");
+        assert_eq!(name("ca_ES.UTF-8@valencia"), "Fitxers (valencià)");
+        assert_eq!(name("sr_RS.UTF-8"), "Датотеке", "without the variant the plain language's name stays");
+        assert_eq!(name("ca_ES.UTF-8@euro"), "Fitxers", "a variant the file has no name for falls back to the language");
+        assert_eq!(name("en_US.UTF-8@latin"), "Files");
+        assert_eq!(name_keys("sr_RS.UTF-8@latin"), ["Name[sr_RS@latin]", "Name[sr_RS]", "Name[sr@latin]", "Name[sr]", "Name"]);
+        assert_eq!(name_keys("tr_TR.UTF-8"), ["Name[tr_TR]", "Name[tr]", "Name"]);
+        assert_eq!(name_keys(""), ["Name"]);
+        assert_eq!(name_keys("@latin"), ["Name"], "a variant without a language names nothing");
     }
 
     #[test]

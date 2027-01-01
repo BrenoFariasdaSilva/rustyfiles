@@ -165,7 +165,9 @@ pub fn is_existing_install(first_start_ms: i64, now_ms: i64) -> bool {
 }
 
 /// Pure: the choice at the first main window of a start. `seen` is `Settings::whats_new_seen`, `current` the running version.
-pub fn decide(seen: &str, current: &str, enabled: bool, existing_install: bool, releases: &[Release]) -> Decision {
+/// `has_page` is asked only for an updated copy with the switch on: answering it parses every bundled page (`releases`), and the
+/// common start, the same version as last time, must not pay for that before the first frame.
+pub fn decide(seen: &str, current: &str, enabled: bool, existing_install: bool, has_page: impl FnOnce(Core) -> bool) -> Decision {
     let nothing = Decision { record: None, show: false, since: None };
     let Some(now) = core_of(current) else { return nothing };
     let record = Some(recorded_form(current));
@@ -181,8 +183,7 @@ pub fn decide(seen: &str, current: &str, enabled: bool, existing_install: bool, 
     if !updated {
         return Decision { record, show: false, since: None };
     }
-    let has_page = releases.iter().any(|r| core_of(&r.version) == Some(now));
-    Decision { record, show: enabled && has_page, since }
+    Decision { record, show: enabled && has_page(now), since }
 }
 
 /// The pages to draw, the running version's first: then, newest first, the versions with a page between `since` and it.
@@ -227,7 +228,7 @@ pub fn offer(cx: &mut App) {
         (s.whats_new_seen.clone(), s.show_whats_new, s.first_start_ms)
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let d = decide(&seen, &running_version(), enabled, is_existing_install(first_start_ms, now_ms), releases());
+    let d = decide(&seen, &running_version(), enabled, is_existing_install(first_start_ms, now_ms), |now| releases().iter().any(|r| core_of(&r.version) == Some(now)));
     if let Some(v) = d.record {
         crate::settings::update(cx, |s| s.whats_new_seen = v);
     }
@@ -511,7 +512,7 @@ fn older_release(p: &Palette, index: usize, release: &Release, lang: &str) -> An
 #[cfg(test)]
 mod tests {
     // Explicit imports keep GPUI's test attribute from shadowing #[test].
-    use super::{BTreeMap, FILES, ITEM_MS, NEW_INSTALL_MS, PICTURES, PICTURE_H, PICTURE_MAX_BYTES, PICTURE_W, Release, TOTAL_MS, Text, Decision, action_place, core_of, decide, entrance, icon_named, is_existing_install, pages, releases};
+    use super::{BTreeMap, Core, FILES, ITEM_MS, NEW_INSTALL_MS, PICTURES, PICTURE_H, PICTURE_MAX_BYTES, PICTURE_W, Release, TOTAL_MS, Text, Decision, action_place, core_of, decide, entrance, icon_named, is_existing_install, pages, releases};
 
     fn page(version: &str) -> Release {
         Release {
@@ -520,6 +521,11 @@ mod tests {
             subtitle: Text { en: "s".into(), tr: "s".into(), others: BTreeMap::new() },
             cards: Vec::new(),
         }
+    }
+
+    /// The `has_page` a test hands `decide`: a page in `all` for the version asked about.
+    fn page_for(all: &[Release]) -> impl FnOnce(Core) -> bool + '_ {
+        move |now| all.iter().any(|r| core_of(&r.version) == Some(now))
     }
 
     #[test]
@@ -541,23 +547,23 @@ mod tests {
     // a_new_install_records_its_version_and_shows_nothing
     {
         let all = [page("1.3.3")];
-        let d = decide("", "1.3.3", true, false, &all);
+        let d = decide("", "1.3.3", true, false, page_for(&all));
         assert_eq!(d, Decision { record: Some("1.3.3".into()), show: false, since: None });
     }
     // an_update_shows_the_page_once
     {
         let all = [page("1.3.3")];
-        let d = decide("1.3.2", "1.3.3", true, true, &all);
+        let d = decide("1.3.2", "1.3.3", true, true, page_for(&all));
         assert!(d.show);
         assert_eq!(d.record.as_deref(), Some("1.3.3"));
         assert_eq!(d.since, Some((1, 3, 2, 1, 0)));
         // the next start has the record: nothing
-        assert_eq!(decide("1.3.3", "1.3.3", true, true, &all), Decision { record: None, show: false, since: None });
+        assert_eq!(decide("1.3.3", "1.3.3", true, true, page_for(&all)), Decision { record: None, show: false, since: None });
     }
     // a_copy_from_before_the_page_existed_counts_as_updated
     {
         let all = [page("1.3.3")];
-        let d = decide("", "1.3.3", true, true, &all);
+        let d = decide("", "1.3.3", true, true, page_for(&all));
         assert!(d.show, "empty record, first started long ago");
         assert_eq!(d.since, None, "no known version to list the skipped ones from");
         assert!(is_existing_install(1_000, 1_000 + NEW_INSTALL_MS + 1));
@@ -567,27 +573,27 @@ mod tests {
     // a_version_without_a_page_records_and_shows_nothing
     {
         let all = [page("1.3.3")];
-        let d = decide("1.3.3", "1.3.4", true, true, &all);
+        let d = decide("1.3.3", "1.3.4", true, true, page_for(&all));
         assert_eq!(d, Decision { record: Some("1.3.4".into()), show: false, since: Some((1, 3, 3, 1, 0)) });
     }
     // the_switch_off_records_without_showing
     {
         let all = [page("1.3.3")];
-        let d = decide("1.3.2", "1.3.3", false, true, &all);
+        let d = decide("1.3.2", "1.3.3", false, true, page_for(&all));
         assert!(!d.show);
         assert_eq!(d.record.as_deref(), Some("1.3.3"), "turning it on later does not bring this page back");
     }
     // a_downgrade_or_a_beta_of_the_recorded_version_leaves_the_record_alone
     {
         let all = [page("1.3.3")];
-        assert_eq!(decide("1.3.3", "1.3.2", true, true, &all), Decision { record: None, show: false, since: None });
-        assert_eq!(decide("1.3.3-beta.2", "1.3.3-beta.1", true, true, &all), Decision { record: None, show: false, since: None });
-        assert_eq!(decide("1.3.3", "not a version", true, true, &all), Decision { record: None, show: false, since: None });
+        assert_eq!(decide("1.3.3", "1.3.2", true, true, page_for(&all)), Decision { record: None, show: false, since: None });
+        assert_eq!(decide("1.3.3-beta.2", "1.3.3-beta.1", true, true, page_for(&all)), Decision { record: None, show: false, since: None });
+        assert_eq!(decide("1.3.3", "not a version", true, true, page_for(&all)), Decision { record: None, show: false, since: None });
     }
     // skipped_versions_with_a_page_come_after_the_newest_one
     {
         let all = [page("1.4.0"), page("1.3.5"), page("1.3.3"), page("1.3.1")];
-        let d = decide("1.3.2", "1.4.0", true, true, &all);
+        let d = decide("1.3.2", "1.4.0", true, true, page_for(&all));
         assert!(d.show);
         let shown: Vec<&str> = pages(&all, (1, 4, 0, 1, 0), d.since).iter().map(|r| r.version.as_str()).collect();
         assert_eq!(shown, ["1.4.0", "1.3.5", "1.3.3"], "1.3.1 was seen already");
@@ -600,19 +606,35 @@ mod tests {
     fn every_beta_shows_its_own_page() {
         let all = [page("1.3.4-beta.3"), page("1.3.3")];
         // the old record ("1.3.4", written by beta.1 and beta.2 before betas had pages) counts as before beta.3
-        let d = decide("1.3.4", "1.3.4-beta.3", true, true, &all);
+        let d = decide("1.3.4", "1.3.4-beta.3", true, true, page_for(&all));
         assert!(d.show);
         assert_eq!(d.record.as_deref(), Some("1.3.4-beta.3"));
         // the next start: nothing again
-        assert_eq!(decide("1.3.4-beta.3", "1.3.4-beta.3", true, true, &all), Decision { record: None, show: false, since: None });
+        assert_eq!(decide("1.3.4-beta.3", "1.3.4-beta.3", true, true, page_for(&all)), Decision { record: None, show: false, since: None });
         // the next beta without a page records itself and shows nothing; the release after it lists beta.3 only if skipped
-        let d = decide("1.3.4-beta.3", "1.3.4-beta.4", true, true, &all);
+        let d = decide("1.3.4-beta.3", "1.3.4-beta.4", true, true, page_for(&all));
         assert_eq!(d, Decision { record: Some("1.3.4-beta.4".into()), show: false, since: Some((1, 3, 4, 0, 3)) });
-        let from_beta2 = decide("1.3.4-beta.2", "1.3.4-beta.3", true, true, &all);
+        let from_beta2 = decide("1.3.4-beta.2", "1.3.4-beta.3", true, true, page_for(&all));
         assert!(from_beta2.show);
         let all2 = [page("1.3.4"), page("1.3.4-beta.3")];
         let shown: Vec<&str> = pages(&all2, (1, 3, 4, 1, 0), Some((1, 3, 4, 0, 2))).iter().map(|r| r.version.as_str()).collect();
         assert_eq!(shown, ["1.3.4", "1.3.4-beta.3"], "a beta page skipped on the way is listed under the release's");
+    }
+
+    #[test]
+    fn decide_asks_for_a_page_only_when_it_could_show_one() {
+        // answering parses every bundled page, so a start that shows nothing must not ask
+        let asked = std::cell::Cell::new(0);
+        let ask = |_: Core| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        for (seen, current, enabled, existing) in [("1.3.3", "1.3.3", true, true), ("1.3.3", "1.3.2", true, true), ("", "1.3.3", true, false), ("1.3.2", "1.3.3", false, true), ("1.3.3", "not a version", true, true)] {
+            assert!(!decide(seen, current, enabled, existing, ask).show);
+        }
+        assert_eq!(asked.get(), 0, "same version, downgrade, new install, switch off, no version: none of them parses the pages");
+        assert!(decide("1.3.2", "1.3.3", true, true, ask).show);
+        assert_eq!(asked.get(), 1, "an update with the switch on asks once");
     }
 
     #[test]

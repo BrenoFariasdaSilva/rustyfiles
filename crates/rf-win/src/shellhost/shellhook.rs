@@ -48,6 +48,15 @@ static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Coalesces `WM_ENSURE_TASKMAN` posts so the hook window never queues duplicates.
 static TASKMAN_RECLAIM_QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the media and volume keys that reach the hook are answered: the hook also keeps minimized windows hidden, and is there with
+/// the keys' own switch off.
+static KEYS: AtomicBool = AtomicBool::new(true);
+
+/// Says whether the hook answers the media and volume keys.
+pub fn take_keys(on: bool) {
+    KEYS.store(on, Ordering::Relaxed);
+}
+
 /// How long Explorer is given to come (back) before our task manager window takes its place. Long, because a slow sign-in took
 /// Explorer more than 40 s to have its taskbar; the cost is title bars for that time when Explorer was closed for good.
 const EXPLORER_GRACE: Duration = Duration::from_secs(120);
@@ -201,6 +210,9 @@ impl ShellHook {
             let mut ex = Executor::new();
             let mut out = SystemOutputs;
             while let Ok(code) = cmd_rx.recv() {
+                if !KEYS.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let shell = appcmd::shell_now();
                 let d = appcmd::act(code, shell, &mut ex, Instant::now(), &mut out);
                 log::debug!("shell hook: command {code}, shell {shell:?}: {d:?}");

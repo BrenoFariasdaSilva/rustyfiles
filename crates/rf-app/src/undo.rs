@@ -286,6 +286,33 @@ fn created_dates(paths: &[PathBuf]) -> HashMap<PathBuf, SystemTime> {
     found
 }
 
+/// A move into `dest` whose drive had been away was carried on ("Try again"). Undo knows it since the drive went.
+///
+/// WHY: when the originals go, their created dates are put on the copies. By the dates noted before that, Undo took every moved item for
+/// something else and left it where it was.
+pub(crate) fn carried_on(dest: &Path) {
+    look_again(&HISTORY, dest);
+}
+
+fn look_again(history: &Mutex<History>, dest: &Path) {
+    let into = |made: &Path| made.starts_with(dest);
+    let known = |e: &Entry| match (&e.op, &e.born.0) {
+        (UndoOp::Transferred { kind: Transfer::Move, pairs }, Some(born)) if pairs.iter().any(|(_, made)| into(made)) => Some((pairs.clone(), born.clone())),
+        _ => None,
+    };
+    let moves: Vec<_> = history.lock().undo.iter().filter_map(known).collect();
+    for (pairs, born) in moves {
+        // (one whose original is still there was not moved: it keeps the date it had)
+        let went: Vec<PathBuf> = pairs.into_iter().filter(|(from, made)| into(made) && gone(from)).map(|(_, made)| made).collect();
+        let mut dates = born.get().cloned().unwrap_or_default();
+        dates.extend(created_dates(&went));
+        let dates = Arc::new(OnceLock::from(dates));
+        for e in history.lock().undo.iter_mut().filter(|e| e.born.0.as_ref().is_some_and(|b| Arc::ptr_eq(b, &born))) {
+            e.born = Born(Some(dates.clone()));
+        }
+    }
+}
+
 /// What an Undo or a Redo of a copy or a move did, as (source, result) of the operation itself.
 #[derive(Debug, Default, PartialEq)]
 struct Did {
@@ -629,10 +656,17 @@ fn drop_spent(history: &Mutex<History>, spent: impl Fn(&Entry) -> bool) {
 /// history. The menus still offered to undo the delete, and it failed with "not found". Asked when a window comes to the front and
 /// after the emptying in this process; nothing is asked while the last operation is no delete.
 pub fn forget_emptied(cx: &App) {
-    if !HISTORY.lock().undo.last().is_some_and(|e| matches!(e.op, UndoOp::Recycled { .. })) {
-        return;
+    if let Some(look) = forgetting_emptied(cx) {
+        look.detach();
     }
-    cx.background_spawn(async { drop_spent(&HISTORY, |e| nothing_left(&e.op) && trouble(e.drives.needed(&e.op, Replay::Undo)).is_none()) }).detach();
+}
+
+/// [`forget_emptied`] for a caller that waits until it is done. `None` when there is nothing to ask the disk about.
+pub fn forgetting_emptied(cx: &App) -> Option<Task<()>> {
+    if !HISTORY.lock().undo.last().is_some_and(|e| matches!(e.op, UndoOp::Recycled { .. })) {
+        return None;
+    }
+    Some(cx.background_spawn(async { drop_spent(&HISTORY, |e| nothing_left(&e.op) && trouble(e.drives.needed(&e.op, Replay::Undo)).is_none()) }))
 }
 
 /// Reverses the most recent operation (in the background, through the Status Center).
@@ -1014,6 +1048,39 @@ mod tests {
                 assert!(did.left.len() == count - 1 && !did.left.contains(&pairs[1]), "it is not this operation's any more");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A move that was carried on after its drive had been away put the created dates of the originals on its files. They are still the
+    /// ones Undo knows; one that was not moved, as its original is still there, is compared as before.
+    #[cfg(windows)]
+    #[test]
+    fn undo_knows_the_files_of_a_move_that_was_carried_on() {
+        use std::os::windows::fs::FileTimesExt;
+        let dir = std::env::temp_dir().join(format!("rf-carried-on-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (card, dest) = (dir.join("card"), dir.join("Photos"));
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(card.join("stays.jpg"), "original").unwrap();
+        let pairs: Vec<_> = ["moved.jpg", "stays.jpg"].iter().map(|n| (card.join(n), dest.join(n))).collect();
+        let made: Vec<PathBuf> = pairs.iter().map(|p| p.1.clone()).collect();
+        made.iter().for_each(|p| std::fs::write(p, "copy").unwrap());
+        let op = UndoOp::Transferred { kind: Transfer::Move, pairs };
+        let born = super::Born::of(&op);
+        born.0.as_ref().unwrap().wait();
+        let history = super::Mutex::new(History::default());
+        history.lock().undo.push(super::Entry { op, drives: Default::default(), born });
+        let years_ago = super::SystemTime::UNIX_EPOCH + super::Duration::from_secs(1_400_000_000);
+        for p in &made {
+            std::fs::File::options().write(true).open(p).unwrap().set_times(std::fs::FileTimes::new().set_created(years_ago)).unwrap();
+        }
+        let others = || history.lock().undo[0].born.others(&made);
+        assert_eq!(others(), made);
+        super::look_again(&history, &dir.join("Elsewhere"));
+        assert_eq!(others(), made, "a move to another folder");
+        super::look_again(&history, &dest);
+        assert_eq!(others(), made[1..]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

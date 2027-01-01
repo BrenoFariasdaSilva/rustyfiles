@@ -4058,10 +4058,28 @@ pub fn glass_available() -> bool {
 /// choosing HyperGlass again in Settings.
 static GLASS_CPU_RENDERER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static GLASS_NO_DEVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The card is there but does not keep up with the glass (it is a weak one, or another program keeps it busy), for now. Not asked while
+/// the renderer setting names the graphics card: who chose it wants the glass whatever it costs.
+static GLASS_CARD_SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GLASS_CARD_CHOSEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether HyperGlass can be drawn now (see [`GLASS_CPU_RENDERER`]).
 pub fn glass_gpu() -> bool {
-    !GLASS_CPU_RENDERER.load(Ordering::Relaxed) && !GLASS_NO_DEVICE.load(Ordering::Relaxed)
+    !GLASS_CPU_RENDERER.load(Ordering::Relaxed) && !GLASS_NO_DEVICE.load(Ordering::Relaxed) && !glass_card_slow()
+}
+
+/// Whether HyperGlass rests because the graphics card does not keep up with it (see [`GLASS_CARD_SLOW`]).
+pub fn glass_card_slow() -> bool {
+    GLASS_CARD_SLOW.load(Ordering::Relaxed) && !GLASS_CARD_CHOSEN.load(Ordering::Relaxed)
+}
+
+pub fn set_glass_card_slow(on: bool) {
+    GLASS_CARD_SLOW.store(on, Ordering::Relaxed);
+}
+
+/// The renderer setting names the graphics card.
+pub fn set_glass_card_chosen(on: bool) {
+    GLASS_CARD_CHOSEN.store(on, Ordering::Relaxed);
 }
 
 /// The interface is drawn by the CPU (the renderer setting).

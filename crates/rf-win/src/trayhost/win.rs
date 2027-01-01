@@ -1329,4 +1329,20 @@ impl super::appbar_server::AppBarServer for Win32AppBar {
     fn full_screen(&self) -> bool {
         crate::dock::fullscreen::foreground_is_fullscreen()
     }
+
+    fn monitor(&self, rect: Option<crate::tray_wire::Rect>) -> isize {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromRect};
+        // SAFETY: both only read the values they are given.
+        let mon = match rect {
+            Some(r) => unsafe { MonitorFromRect(&RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, MONITOR_DEFAULTTONEAREST) },
+            None => unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) },
+        };
+        mon.0 as isize
+    }
+
+    fn window_exists(&self, hwnd: isize) -> bool {
+        // SAFETY: a check of a handle; any value is allowed.
+        unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))).as_bool() }
+    }
 }

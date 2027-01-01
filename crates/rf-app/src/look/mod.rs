@@ -151,7 +151,7 @@ impl LookManager {
         let s = cx.global::<LookSettings>().clone();
         let work = rect(rf_win::look::win::work_area_at_cursor());
         // a file in a slow place (a network drive) opens off the UI thread, in the window (two compared files always do)
-        let slow = other.is_none() && rf_win::drives::slow_to_read(&path);
+        let slow = other.is_none() && viewer::opens_slowly(&path);
         let (viewer, prepared): (Box<dyn viewer::Viewer>, _) = match &other {
             Some(o) => viewers::compare::open(&path, o, cx),
             None if slow => (Box::new(window::Opening), window::Opening::prepared(&path)),

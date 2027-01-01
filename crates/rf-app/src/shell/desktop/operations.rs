@@ -611,7 +611,9 @@ impl DesktopView {
         self.rename_sub = None;
         window.focus(&self.focus, cx);
         let typed = r.input.read(cx).value().to_string();
-        match rename_check::check(&r.old, &typed, r.hidden_ext.as_deref()) {
+        // characters Windows does not allow: tidied rather than refused when the setting is on, as in the file list (issue 370)
+        let check = if cx.global::<crate::settings::Settings>().fix_name_characters { rename_check::check_tidied } else { rename_check::check };
+        match check(&r.old, &typed, r.hidden_ext.as_deref()) {
             Check::Unchanged => {}
             Check::Refuse(problem) => {
                 let why = match problem {

@@ -155,13 +155,30 @@ pub fn size_groups(tree: &DiskTree, under: u32, min: u64, cancel: &AtomicBool) -
         .collect()
 }
 
-/// Items grouped by size, sizes that only one item has dropped.
+/// Items grouped by size, sizes that only one item has dropped. Sorted by size first, with the order the items came in
+/// breaking ties, so a group keeps that order: most sizes are one file's alone, and a map would make a `Vec` for every one
+/// of them only to drop it.
 fn group_sizes<T>(items: impl Iterator<Item = (T, u64)>) -> Vec<Vec<(T, u64)>> {
-    let mut by: HashMap<u64, Vec<(T, u64)>> = HashMap::new();
-    for (t, s) in items {
-        by.entry(s).or_default().push((t, s));
+    let mut items: Vec<(usize, T, u64)> = items.enumerate().map(|(i, (t, s))| (i, t, s)).collect();
+    items.sort_unstable_by(|a, b| a.2.cmp(&b.2).then(a.0.cmp(&b.0)));
+    let mut out = Vec::new();
+    let mut cur: Vec<(T, u64)> = Vec::new();
+    let mut cur_size: Option<u64> = None;
+    for (_, t, s) in items {
+        if cur_size != Some(s) {
+            if cur.len() > 1 {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            cur_size = Some(s);
+        }
+        cur.push((t, s));
     }
-    by.into_values().filter(|g| g.len() > 1).collect()
+    if cur.len() > 1 {
+        out.push(cur);
+    }
+    out
 }
 
 /// `group` split by `key`; keys that only one item has are dropped. The items keep their order within a key.

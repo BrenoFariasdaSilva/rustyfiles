@@ -196,6 +196,21 @@ pub(crate) fn wanted(dir: &Path) -> bool {
     seek_penalty(letter) == Some(false)
 }
 
+/// Whether `path` is on a disk that says it has a seek penalty (a hard disk). A network share, or a disk that does not say, is `false`.
+#[cfg(windows)]
+pub(crate) fn spinning(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let Ok(full) = std::path::absolute(path) else { return false };
+    let Some(Component::Prefix(p)) = full.components().next() else { return false };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = p.kind() else { return false };
+    seek_penalty(letter) == Some(true)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn spinning(_path: &Path) -> bool {
+    false
+}
+
 /// Whether the disk under drive `letter` reports a seek penalty (a spinning disk); `None` when it
 /// does not say. A property query needs no access rights.
 #[cfg(windows)]
@@ -251,6 +266,7 @@ mod tests {
     #[test]
     fn a_share_keeps_the_cache() {
         assert!(!wanted(Path::new(r"\\localhost\c$\rf-direct-test")));
+        assert!(!spinning(Path::new(r"\\localhost\c$\rf-direct-test")));
     }
 
     /// Sizes around the chunk and sector edges come out byte for byte, past the cache or not,

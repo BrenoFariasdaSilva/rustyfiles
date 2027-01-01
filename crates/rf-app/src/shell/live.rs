@@ -27,7 +27,7 @@ use rf_win::dock::layout::Rect;
 use rf_win::shellhost::ShellMode;
 use rf_win::shellhost::appcmd::{Shell, shell_now};
 use rf_win::shellhost::minimized::{self, MetricsApi, MinimizedKeeper, SystemMetrics};
-use rf_win::shellhost::shellhook::ShellHook;
+use rf_win::shellhost::shellhook::{self, ShellHook};
 use rf_win::shellhost::workarea::{Done, ShellState, SystemSetter, SystemShell, WorkAreaKeeper};
 
 use crate::settings::Settings;
@@ -171,20 +171,24 @@ fn keys_wanted(part_on: bool, shell: Shell) -> bool {
     part_on && shell == Shell::Nobody
 }
 
-/// Starts or ends the shell-hook window by whether nobody owns the shell window NOW. On a worker thread: the window is made on a thread
+/// Starts or ends the shell-hook window by whether nobody owns the shell window NOW, and says whether its keys are ours
+/// ([`keys_wanted`]). The window is there without the keys too: its thread registers the task manager window, without which Windows
+/// draws every minimized window as a small title bar at the bottom left (issue 4788: with the keys' switch off they all were). On a worker thread: the window is made on a thread
 /// of its own and waited for, and dropping it joins that thread.
 fn sync_keys(cx: &mut App) {
     let part_on = cx.try_global::<Settings>().is_some_and(|s| crate::dock::parts::runs(s, crate::dock::parts::Part::VolumeKeys));
     let spawned = std::thread::Builder::new().name("rf-keys-sync".into()).spawn(move || {
-        let want = keys_wanted(part_on, shell_now());
+        let shell = shell_now();
+        let keys = keys_wanted(part_on, shell);
         let mut g = HOOK.lock().unwrap_or_else(|p| p.into_inner());
-        match (want, g.is_some()) {
+        shellhook::take_keys(keys);
+        match (shell == Shell::Nobody, g.is_some()) {
             (true, false) => match ShellHook::start() {
                 Ok(h) => {
                     *g = Some(h);
-                    log::info!("shell host: no shell window - the media and volume keys are taken");
+                    log::info!("shell host: no shell window - the media and volume keys are {}", if keys { "taken" } else { "left alone, their part is off" });
                 }
-                Err(e) => log::warn!("shell host: the media keys could not be taken: {e:#}"),
+                Err(e) => log::warn!("shell host: the shell hook could not be started: {e:#}"),
             },
             (false, true) => {
                 *g = None;

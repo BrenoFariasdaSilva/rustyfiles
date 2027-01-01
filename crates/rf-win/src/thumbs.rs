@@ -1526,13 +1526,15 @@ pub struct Request {
     /// If `path` turns out to be a folder, its icon is wanted and not the pictures in it (issue 4899). Asked of the worker: whoever
     /// draws a bookmark or a pin has only its path, and looking on the disk what it is could hold up the window.
     pub plain_folder: bool,
+    /// The Recycle Bin's state when the picture was requested. None asks for the shell's current picture.
+    pub recycle_full: Option<bool>,
     /// When it was handed to the pool (for `Response::waited`).
     queued: std::time::Instant,
 }
 
 impl Request {
     pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-        Self { key, path, size, kind, urgent: false, pane_bounds: None, fit: None, keep_icon: false, plain_folder: false, queued: std::time::Instant::now() }
+        Self { key, path, size, kind, urgent: false, pane_bounds: None, fit: None, keep_icon: false, plain_folder: false, recycle_full: None, queued: std::time::Instant::now() }
     }
 }
 
@@ -1775,7 +1777,7 @@ const KEPT_TIFF: u8 = 12;
 
 /// Whether `path` has the name of a video our own engine makes the picture of (`rustdecoder::container::EXTENSIONS`).
 fn is_video_name(path: &Path) -> bool {
-    const EXTS: [&str; 16] = ["mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "m2v", "vob", "mxf"];
+    const EXTS: [&str; 17] = ["mp4", "m4v", "mov", "3gp", "3g2", "lrf", "mkv", "webm", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "m2v", "vob", "mxf"];
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
@@ -1812,6 +1814,17 @@ fn make_or_read_with_cache(
         return get_image(&req.path, req.size, Kind::Icon).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
     }
     let make = || get_image(&req.path, req.size, req.kind).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
+    if let Some(full) = req.recycle_full {
+        // The shell can still show the previous state (issue 887). Like the Dock, ask for the user's
+        // full or empty picture directly, or that old picture stays cached under the new state.
+        if let Some(crate::dock::IconSource::Resource { file, index }) = crate::dock::model::recycle_bin_icon(full)
+            && !crate::folder_custom::icon_on_another_computer(&file, None)
+            && let Some(b) = crate::dock::icons::extract_resource(&file, index, req.size)
+        {
+            return Some(Arc::new(fit_to(b, kept_px(req.size, req.fit))));
+        }
+        return make();
+    }
     // A cloud placeholder's picture is not kept in our files: Windows keeps the provider's picture itself, and the type's icon it
     // falls back to would stay there under the same key once the file is downloaded (a download changes neither its size nor its
     // time).

@@ -499,7 +499,7 @@ fn is_drive_root(dir: &Path) -> bool {
 }
 
 /// A Cloud Files placeholder's reparse tag (IO_REPARSE_TAG_CLOUD and its sixteen provider subtypes `0x9000_X01A`).
-fn is_cloud_tag(tag: u32) -> bool {
+pub(crate) fn is_cloud_tag(tag: u32) -> bool {
     const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
     const SUBTYPE_BITS: u32 = 0x0000_F000;
     tag & !SUBTYPE_BITS == IO_REPARSE_TAG_CLOUD

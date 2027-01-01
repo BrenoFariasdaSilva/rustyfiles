@@ -233,6 +233,11 @@ pub fn rebind(cx: &mut App) {
     cx.set_global(Bound(start..end));
 }
 
+/// Whether this process has bound the file manager's shortcuts ([`rebind`] ran at startup).
+pub(crate) fn is_bound(cx: &App) -> bool {
+    cx.has_global::<Bound>()
+}
+
 /// User overrides from settings.toml `[keybindings]`. Invalid entries are logged and skipped.
 fn bind_user(cx: &mut App) {
     let map = cx.global::<crate::settings::Settings>().keybindings.clone();

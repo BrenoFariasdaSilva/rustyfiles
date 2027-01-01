@@ -403,6 +403,18 @@ fn tip_with_keys(tip: &str, built_in: &str, custom: &dyn Fn(&str) -> Option<Stri
     if is_cleared(&keys) { format!("{words}{after}") } else { format!("{words}  ({}){after}", pretty(&keys)) }
 }
 
+/// A row of Windows' own menu with the keys its command has now: "Yenile\tCtrl+R" says the user's keys, and only "Yenile" once they
+/// were taken away (issue 8890). `built_in` as in [`current_tip`].
+pub fn native_label(label: &str, built_in: &str, cx: &App) -> String {
+    label_with_keys(label, built_in, &|action| custom_keys(action, cx))
+}
+
+fn label_with_keys(label: &str, built_in: &str, custom: &dyn Fn(&str) -> Option<String>) -> String {
+    let keys = command_of(built_in).and_then(|action| custom(&action));
+    let (Some(keys), Some((words, _))) = (keys, label.split_once('\t')) else { return label.to_string() };
+    if is_cleared(&keys) { words.to_string() } else { format!("{words}\t{}", pretty(&keys)) }
+}
+
 /// The action name of the command with these built-in keys: its keys in Settings, or its second ones (the palette's Ctrl+Shift+P).
 fn command_of(built_in: &str) -> Option<String> {
     if built_in.is_empty() {
@@ -548,6 +560,20 @@ mod tests {
         assert_eq!(tip("New tab  (Ctrl+T) · right-click: all tabs", "Ctrl+T", Some(&super::cleared_key("NewTab"))), "New tab · right-click: all tabs");
         // a button without keys
         assert_eq!(tip("Shelf", "", Some("f8")), "Shelf");
+    }
+
+    #[test]
+    fn the_rows_in_windows_own_menu_say_the_users_keys() {
+        let custom = |want: &'static str, keys: &'static str| move |action: &str| (action == want).then(|| keys.to_string());
+        for (label, built_in, action) in [
+            ("Yenile\tCtrl+R", "Ctrl+R", "Refresh"), ("Yeni klasör\tCtrl+Shift+N", "Ctrl+Shift+N", "NewFolder"),
+            ("Yapıştır\tCtrl+V", "Ctrl+V", "PasteItems"), ("Yolu kopyala\tCtrl+Shift+C", "Ctrl+Shift+C", "CopyPath"),
+            ("Toplu yeniden adlandır…\tF2", "F2", "RenameItem"), ("Rafa ekle\tCtrl+Shift+S", "Ctrl+Shift+S", "AddToShelf"),
+        ] {
+            let words = label.split_once('\t').unwrap().0;
+            assert_eq!(super::label_with_keys(label, built_in, &custom(action, "e")), format!("{words}\tE"), "{action}");
+            assert_eq!(super::label_with_keys(label, built_in, &|_| None), label, "the built-in keys as the label has them");
+        }
     }
 
     #[test]

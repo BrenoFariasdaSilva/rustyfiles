@@ -487,8 +487,9 @@ fn fold_unicode(s: &str, push: impl FnMut(char)) {
 /// [`fold_case`] plus the plain-letter spellings a search box accepts: the Turkish letters count
 /// as their plain ones too (ş = s, ğ = g, ü = u, ö = o, ç = c, and the circumflexed â î û), as do
 /// the other accented Latin letters, so "sarki" finds "Şarkı" and "cafe" finds "café" as people type on a
-/// keyboard without them, and the Arabic letters and digits people type for one another ("احمد"
-/// finds "أحمد"). The folder filter keeps the stricter [`fold_case`] ("sek" does not find
+/// keyboard without them, the Arabic letters and digits people type for one another ("احمد"
+/// finds "أحمد"), and fullwidth digits and Latin letters ("2026" finds "２０２６", "abc" finds "ＡＢＣ").
+/// The folder filter keeps the stricter [`fold_case`] ("sek" does not find
 /// "Şeker" there); every search surface folds through here so a name found in one search is found
 /// in the others, Arabic vocalization and NFD names included.
 pub fn fold_search(s: &str) -> String {
@@ -545,6 +546,9 @@ fn plain_letter(c: char) -> char {
         // Arabic and Persian digits: "2026" finds "٢٠٢٦"
         '\u{0660}'..='\u{0669}' => char::from(b'0' + (c as u32 - 0x0660) as u8),
         '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (c as u32 - 0x06F0) as u8),
+        // Fullwidth digits and Latin letters: "2026" finds "２０２６", "abc" finds "ＡＢＣ"
+        '\u{FF10}'..='\u{FF19}' => char::from(b'0' + (c as u32 - 0xFF10) as u8),
+        '\u{FF41}'..='\u{FF5A}' => char::from(b'a' + (c as u32 - 0xFF41) as u8),
         c if c.is_ascii() => c,
         // every other accented Latin letter by the one it is written on, as names sort: "cancion" found no "canción" (#8585)
         c => crate::sort::latin_base(c).unwrap_or(c),
@@ -715,6 +719,35 @@ mod fold_tests {
         assert!(!contains_ignore_case("أحمد.pdf", "احمد"));
         assert!(!contains_ignore_case("مؤمن.pdf", "مومن"));
         assert!(!matches_patterns("فاتوره*", "فاتورة.pdf"));
+    }
+
+    #[test]
+    fn search_finds_fullwidth_digits_and_latin_letters_either_way() {
+        for (typed, name) in [
+            ("第1章", "第１章.pdf"),
+            ("2026", "报告２０２６.docx"),
+            ("abc", "ＡＢＣ报告.txt"),
+            ("ABC", "ａｂｃ.txt"),
+            ("２０２６", "report 2026.pdf"),
+            ("ＡＢＣ", "abc.txt"),
+            ("ａｂｃ", "ABC.txt"),
+            ("第１章", "第１章.pdf"),
+            ("ａｂｃ", "ＡＢＣ报告.txt"),
+            ("２０２６第1章", "2026第１章.pdf"),
+        ] {
+            assert!(fold_search(name).contains(&fold_search(typed)), "{typed} should match {name}");
+            assert_eq!(fold_search_chars(name).into_iter().collect::<String>(), fold_search(name), "{name:?}");
+            let mut buf = Vec::new();
+            fold_search_chars_into(name, &mut buf);
+            assert_eq!(buf, fold_search_chars(name), "{name:?}");
+        }
+        assert_eq!(fold_search("０１２３４５６７８９"), "0123456789");
+        assert_eq!(fold_search("ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ"), "abcdefghijklmnopqrstuvwxyz");
+        assert_eq!(fold_search("ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ"), "abcdefghijklmnopqrstuvwxyz");
+        // fullwidth punctuation stays distinct, and the folder filter stays strict
+        assert_eq!(fold_search("第一章：引言？"), "第一章：引言？");
+        assert!(!contains_ignore_case("第１章.pdf", "第1章"));
+        assert!(!contains_ignore_case("ＡＢＣ.txt", "abc"));
     }
 
     #[test]

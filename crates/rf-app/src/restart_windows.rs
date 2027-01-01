@@ -14,6 +14,7 @@ use gpui::App;
 use crate::settings::NamedSession;
 
 const FILE: &str = "windows-after-restart.json";
+const SESSION_FILE: &str = "session-windows.json";
 
 /// A restart takes seconds, an update a minute or two. Older than this, the file is from a restart that never came to its start, and
 /// the windows of another day must not open by themselves.
@@ -37,6 +38,51 @@ struct Saved {
 
 fn file() -> Option<PathBuf> {
     crate::settings::app_dir().map(|d| d.join(FILE))
+}
+
+fn session_file() -> Option<PathBuf> {
+    crate::settings::app_dir().map(|d| d.join(SESSION_FILE))
+}
+
+/// Writes down the open windows when quitting with "Continue where you left off" enabled, so more than one window comes back
+/// after a quit or PC restart (issue 8382). With zero or one window, any old file is removed and the normal single-window
+/// session in settings.toml is used.
+pub(crate) fn remember_session(cx: &mut App) {
+    let Some(path) = session_file() else { return };
+    let keep = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.startup == crate::settings::StartupPref::Continue);
+    let windows = if keep { crate::workspace::windows_to_save(cx) } else { Vec::new() };
+    let to_write = if windows.len() > 1 { windows } else { Vec::new() };
+    if let Err(e) = write(&path, to_write, chrono::Utc::now().timestamp_millis()) {
+        log::warn!("session: the open windows were not written down: {e}");
+    }
+}
+
+/// The windows of a restart, or else those of the last quit. Says how many were opened.
+pub(crate) fn reopen_all(cx: &mut App) -> usize {
+    match reopen(cx) {
+        0 => reopen_session(cx),
+        n => {
+            // (a restart writes both files: the other one must not bring these windows back at a later start)
+            forget_session();
+            n
+        }
+    }
+}
+
+/// Lets the windows of the last quit go: this start does not open them, and a later one must not either.
+pub(crate) fn forget_session() {
+    if let Some(path) = session_file() {
+        let _ = take_with_age(&path, 0, None);
+    }
+}
+
+/// Opens the windows saved by [`remember_session`] when "Continue where you left off" is enabled, and says how many there were.
+pub(crate) fn reopen_session(cx: &mut App) -> usize {
+    let windows = session_file().map(|p| take_with_age(&p, 0, None)).unwrap_or_default();
+    if !cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.startup == crate::settings::StartupPref::Continue) {
+        return 0;
+    }
+    windows.into_iter().filter(|w| crate::open_saved_window(w.clone(), cx)).count()
 }
 
 /// Writes down the open windows. Called right before a restart, on the interface thread: the process is about to end.
@@ -78,13 +124,19 @@ fn write(path: &Path, windows: Vec<SavedWindow>, at_ms: i64) -> std::io::Result<
 
 /// The windows in the file, which is removed first: windows that stop rustyfiles from starting must not be tried at every start.
 fn take(path: &Path, now_ms: i64) -> Vec<SavedWindow> {
+    take_with_age(path, now_ms, Some(KEPT_MS))
+}
+
+fn take_with_age(path: &Path, now_ms: i64, max_age_ms: Option<i64>) -> Vec<SavedWindow> {
     let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
     if let Err(e) = std::fs::remove_file(path) {
         log::warn!("restart: {} could not be removed, its windows are not opened: {e}", path.display());
         return Vec::new();
     }
     let saved: Saved = serde_json::from_slice(&bytes).unwrap_or_default();
-    if (now_ms - saved.at_ms).abs() > KEPT_MS {
+    if let Some(max_age) = max_age_ms
+        && (now_ms - saved.at_ms).abs() > max_age
+    {
         return Vec::new();
     }
     saved.windows.into_iter().filter(|w| !w.session.tabs.is_empty()).collect()
@@ -153,6 +205,16 @@ mod tests {
         write(&path, Vec::new(), 1).unwrap();
         write(&path, vec![window(&["C:\\"])], 1).unwrap();
         write(&path, Vec::new(), 2).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn session_windows_do_not_expire_after_an_hour() {
+        let dir = Folder::new();
+        let path = dir.0.join(SESSION_FILE);
+        let open = vec![window(&["C:\\One"]), window(&["D:\\Two"])];
+        write(&path, open.clone(), 0).unwrap();
+        assert_eq!(take_with_age(&path, KEPT_MS * 10, None), open);
         assert!(!path.exists());
     }
 }

@@ -171,20 +171,20 @@
     {
       "id": "battray",
       "name": "BatTray",
-      "version": "2.32.3",
+      "version": "2.33.1",
       "license": "MIT",
       "by": "community",
       "author": "MertBak",
       "source": "https://github.com/MertBak/battray",
       "files": {
         "x64": {
-          "url": "https://github.com/MertBak/battray/releases/download/v2.32.3/battray-2.32.3-x64.zip",
-          "sha256": "48ee5c5ae3ee81739d5008189c52fb1a4d3d3618bbf8dc20321b1d6415430b32",
-          "size": 666504
+          "url": "https://github.com/MertBak/battray/releases/download/v2.33.1/battray-2.33.1-x64.zip",
+          "sha256": "6af34c482ac7f5a319364431a8ef7b124357f6484bdf5ea724552709100d5057",
+          "size": 844257
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://raw.githubusercontent.com/MertBak/battray/v2.32.3/docs/icon.png",
+      "icon": "https://raw.githubusercontent.com/MertBak/battray/v2.33.1/docs/icon.png",
       "summary": "Lightweight native Rust + Win32 battery widget for wireless mice, keyboards, headsets, controllers, and Bluetooth devices",
       "description": "BatTray shows battery levels for wireless mice, keyboards, headsets, controllers and Bluetooth devices directly in the Windows taskbar (and in the rustyfiles Dock) with a compact native flyout and settings. When installed from the rustyfiles Add-on store it follows rustyfiles' look.json (theme, accent, font, text size, language, and Mica/Acrylic/HyperGlass materials); portable and standalone copies keep their own interface. In add-on mode BatTray makes no update network requests and is updated by rustyfiles. Standalone builds check GitHub Releases only for updates and open GitHub links in the browser when you ask for them. No telemetry.",
       "usage": "Open it from rustyfiles Settings > Add-ons, the Start menu, or the taskbar widget (left-click the widget or press Ctrl+Alt+B). Open Settings from the flyout gear to choose the taskbar style, notifications, providers and backups. In add-on mode appearance and language follow rustyfiles (look.json), and updates are managed in rustyfiles Settings > Add-ons.",
@@ -241,7 +241,7 @@
     {
       "id": "rustyisland",
       "name": "rustyisland",
-      "version": "1.0.5",
+      "version": "1.0.6",
       "license": "MIT",
       "by": "community",
       "author": "CHEYCKIT",
@@ -250,9 +250,9 @@
       "icon": "https://raw.githubusercontent.com/CHEYCKIT/rustyisland/main/assets/rustyisland.svg",
       "files": {
         "x64": {
-          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v1.0.5/rustyisland-1.0.5-x64.zip",
-          "sha256": "04280714283f8832b6723e35f2e153f84b3ee9da67287d6c47cd8517a2087bb6",
-          "size": 7250074
+          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v1.0.6/rustyisland-1.0.6-x64.zip",
+          "sha256": "f4e10af5b925c910667d4f9bcdc09b1ad3a2be8b7ef51b4086c5901fc634ed32",
+          "size": 7260833
         }
       },
       "summary": "A notch at the top of the screen: Windows notifications, music controls and a clipboard history",

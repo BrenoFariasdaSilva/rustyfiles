@@ -1670,6 +1670,40 @@ pub mod fastcopy {
     }
     impl std::error::Error for ItemsGone {}
 
+    /// A drive that went away while a job ran, as on Windows (never made here yet).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Side {
+        Source,
+        Destination,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct Disconnected {
+        pub side: Side,
+        pub at: PathBuf,
+        pub done: usize,
+        pub left: usize,
+        pub job: Option<Interrupted>,
+    }
+    impl std::fmt::Display for Disconnected {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} was disconnected; {} files done, {} left", self.at.display(), self.done, self.left)
+        }
+    }
+    impl std::error::Error for Disconnected {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct OtherDrive {
+        pub side: Side,
+        pub at: PathBuf,
+    }
+    impl std::fmt::Display for OtherDrive {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} is not what the job started with; the job is kept", self.at.display())
+        }
+    }
+    impl std::error::Error for OtherDrive {}
+
     pub fn on_wsl(_p: &Path) -> bool { false }
     pub fn set_journal_dir(_dir: PathBuf) {}
     pub fn interrupted() -> Vec<Interrupted> { Vec::new() }

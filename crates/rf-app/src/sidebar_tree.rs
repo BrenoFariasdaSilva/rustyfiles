@@ -1818,9 +1818,9 @@ impl Workspace {
             }
             TreeEvent::OpenTab(path, shift) => self.open_tab_as_set(Location::Path(path.clone()), *shift, window, cx),
             TreeEvent::OpenBeside(path) => self.open_place_beside(Location::Path(path.clone()), false, window, cx),
-            TreeEvent::Menu(path) => self.sidebar_menu(path.clone(), window, cx),
+            TreeEvent::Menu(path) => self.sidebar_menu(path.clone(), None, window, cx),
             // from the keyboard: not the physical Shift key's classic menu, and next to the row, not at the mouse
-            TreeEvent::KeyMenu(path, at) => self.sidebar_menu_at(path.clone(), false, *at, window, cx),
+            TreeEvent::KeyMenu(path, at) => self.sidebar_menu_at(path.clone(), None, false, *at, window, cx),
             TreeEvent::Leave => {
                 // (Settings → "tab_focus_cycle": the round goes on from the tree to the left pane)
                 if cx.global::<crate::settings::Settings>().tab_focus_cycle {

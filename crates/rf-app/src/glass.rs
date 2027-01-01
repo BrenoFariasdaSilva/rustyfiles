@@ -44,6 +44,64 @@ pub fn note_failure(why: &str) {
     }
 }
 
+/// How long HyperGlass rests after the card did not keep up with it, the first time and at most; each further time is four times as long
+/// as the one before. Something that kept the card busy is often over in minutes, and a card that is simply weak is asked ever less.
+const SLOW_REST: Duration = Duration::from_secs(3 * 60);
+const SLOW_REST_MAX: Duration = Duration::from_secs(4 * 3600);
+
+fn longer_rest(rest: Duration) -> Duration {
+    (rest * 4).min(SLOW_REST_MAX)
+}
+
+/// Puts Acrylic (the Dock: its solid fill) in the place of HyperGlass while the graphics card does not keep up with it, and tries the
+/// glass again later. People with weak cards, and anyone during a render, had the whole desktop stutter until they found "No glass".
+/// Nothing runs for it until the engine says so. Called once, at the start of the process.
+pub fn watch_slow_card(cx: &mut App) {
+    use futures::StreamExt as _;
+    let (tx, mut slow) = futures::channel::mpsc::unbounded::<()>();
+    rf_win::glass::on_too_slow(move || {
+        let _ = tx.unbounded_send(());
+    });
+    cx.spawn(async move |cx| {
+        // (a slow card that is only played, see `rf-glass`: nobody waits three minutes for the end of a trial)
+        let mut rest = if std::env::var_os("RUSTYFILES_GLASS_FAKE_LOAD").is_some() { Duration::from_secs(10) } else { SLOW_REST };
+        while slow.next().await.is_some() {
+            crate::settings::set_glass_card_slow(true);
+            if forced() || !crate::settings::glass_card_slow() {
+                // (the card was chosen by hand in Settings, or the glass for this run: it stays)
+                crate::settings::set_glass_card_slow(false);
+                continue;
+            }
+            log::warn!("glass: the graphics card does not keep up with HyperGlass; something plainer is shown for {} s", rest.as_secs());
+            cx.update(slow_card_changed);
+            cx.background_executor().timer(rest).await;
+            rest = longer_rest(rest);
+            crate::settings::set_glass_card_slow(false);
+            cx.update(slow_card_changed);
+            // (what was said before the rest is old)
+            while slow.try_recv().is_ok() {}
+        }
+    })
+    .detach();
+}
+
+/// The windows of this process take the surface they are to have now.
+fn slow_card_changed(cx: &mut App) {
+    crate::dock::slow_card_changed(cx);
+    cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod slow_card_tests {
+    use super::*;
+
+    #[test]
+    fn a_weak_card_is_asked_ever_less() {
+        let rests: Vec<u64> = std::iter::successors(Some(SLOW_REST), |r| Some(longer_rest(*r))).take(6).map(|r| r.as_secs() / 60).collect();
+        assert_eq!(rests, [3, 12, 48, 192, 240, 240]);
+    }
+}
+
 /// How often HyperGlass was chosen in this run. A window whose glass failed compares it: choosing HyperGlass while it is the choice
 /// already changes no setting, and the window stayed on Acrylic until another material was picked in between.
 static TIMES_CHOSEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

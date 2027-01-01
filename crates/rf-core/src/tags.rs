@@ -356,7 +356,7 @@ impl TagStore {
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), *n));
         // never replace the real file with an empty one if serialization fails
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, bytes)?;
+        crate::write_flushed(&tmp, bytes)?;
         if current() {
             std::fs::rename(tmp, path)
         } else {

@@ -169,16 +169,24 @@ impl DesktopView {
             return self.refuse(why, cx);
         }
         let Some(b) = self.backend.clone() else { return };
-        crate::recycle_view::confirm_empty(window, cx, move |_| {
+        crate::recycle_view::confirm_empty(window, cx, move |cx| {
             let b = b.clone();
+            let (tx, rx) = oneshot::channel::<()>();
             let spawned = std::thread::Builder::new().name("rf-op-empty-bin".into()).spawn(move || {
                 if let Err(e) = empty_bin_job(&SystemBin, &|| b.items.refresh_virtuals()) {
                     log::info!("desktop: the Recycle Bin was not emptied: {e}");
                 }
+                let _ = tx.send(());
             });
             if let Err(e) = spawned {
                 log::warn!("desktop: could not start emptying the Recycle Bin: {e}");
             }
+            // the desktop stays in front all along, so its menu would go on offering to undo a delete that is gone (issue 7819)
+            cx.spawn(async move |cx| {
+                let _ = rx.await;
+                cx.update(|cx| crate::undo::forget_emptied(cx));
+            })
+            .detach();
         });
     }
 

@@ -1846,7 +1846,10 @@ impl Render for DesktopView {
             cx.on_focus(&self.focus, window, |_, _, cx| cx.notify()).detach();
             cx.on_blur(&self.focus, window, |_, _, cx| cx.notify()).detach();
             cx.observe_window_activation(window, |this, window, cx| {
-                if !window.is_window_active() {
+                if window.is_window_active() {
+                    // (the bin may have been emptied elsewhere meanwhile, as in the main window: issue 7819)
+                    crate::undo::forget_emptied(cx);
+                } else {
                     this.on_window_deactivated(window, cx);
                 }
                 cx.notify();

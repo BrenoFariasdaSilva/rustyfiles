@@ -399,9 +399,22 @@ impl DesktopView {
         Pending::Ready(Rc::new(vec![Item::action(why, MenuIcon::None, |_, _| {}).enabled(false)]))
     }
 
+    /// Opens the menu of the empty desktop. The right click that brings the desktop to the front opens it too, so after a delete the
+    /// menu waits until the bin was looked at: it offered to undo a delete whose files were gone (issue 7819). A drive that is slow to
+    /// answer holds it up for a moment only.
+    pub(super) fn show_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(look) = crate::undo::forgetting_emptied(cx) else { return self.open_background_menu(window, cx) };
+        let limit = cx.background_executor().timer(std::time::Duration::from_millis(150));
+        cx.spawn_in(window, async move |this, cx| {
+            futures::future::select(look, limit).await;
+            let _ = this.update_in(cx, |v, window, cx| v.open_background_menu(window, cx));
+        })
+        .detach();
+    }
+
     /// The menu of the empty desktop, at the pointer. WHICH commands it holds, and in which groups, is `menu_plan::background_menu`'s
     /// (tested; it follows Windows 11's own menu); this draws them.
-    pub(super) fn show_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
         let read_only = self.read_only();
         let (size, room, sort, align, auto) = {
@@ -431,8 +444,8 @@ impl DesktopView {
             if let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) {
                 let pt = cursor();
                 let extra = vec![
-                    ExtraItem { id: DESKTOP_MENU_REFRESH, label: t!("Yenile\tCtrl+R").into(), enabled: true },
-                    ExtraItem { id: DESKTOP_MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: ctx.clipboard_files },
+                    ExtraItem { id: DESKTOP_MENU_REFRESH, label: crate::keymap_editor::native_label(t!("Yenile\tCtrl+R"), "Ctrl+R", cx), enabled: true },
+                    ExtraItem { id: DESKTOP_MENU_PASTE, label: crate::keymap_editor::native_label(t!("Yapıştır\tCtrl+V"), "Ctrl+V", cx), enabled: ctx.clipboard_files },
                     ExtraItem { id: DESKTOP_MENU_DISPLAY, label: t!("Görüntü ayarları").into(), enabled: true },
                     ExtraItem { id: DESKTOP_MENU_PERSONALIZE, label: t!("Kişiselleştir").into(), enabled: true },
                     ExtraItem { id: DESKTOP_MENU_OPEN_IN_RF, label: t!("rustyfiles'ta aç").into(), enabled: true },

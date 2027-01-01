@@ -1609,9 +1609,21 @@ impl MiddleIsland {
         });
         let Some(launch) = launch else { return };
         let name = app.name.clone();
+        let window = rf_win::switcher::mru::last_used_first(&app.windows).first().copied();
         std::thread::spawn(move || {
-            if let Err(e) = rf_win::dock::launch::open_files(&launch, &files) {
-                log::warn!("dock: {name} could not open the dropped files: {e:#}");
+            match rf_win::dock::launch::open_files(&launch, &files) {
+                Ok(true) => {}
+                // (an app that opens no files: its window comes forward, as a click on its icon brings it)
+                Ok(false) => {
+                    log::info!("dock: {name} opens no files");
+                    match window {
+                        Some(hwnd) => rf_win::dock::launch::activate(hwnd),
+                        None => {
+                            let _ = rf_win::dock::launch::start(&launch);
+                        }
+                    }
+                }
+                Err(e) => log::warn!("dock: {name} could not open the dropped files: {e:#}"),
             }
         });
         cx.notify();

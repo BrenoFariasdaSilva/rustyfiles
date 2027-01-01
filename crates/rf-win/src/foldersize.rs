@@ -7,9 +7,8 @@
 //! normal, background mode throttles the disk so hard that a column of folders crawls).
 //! The workers serve all requested folders **round-robin**, one directory at a time: a small
 //! folder clicked while a huge one is being measured still finishes in milliseconds instead of
-//! queueing behind it. Reparse points (junctions, symlinks, OneDrive placeholders) are neither
-//! counted nor followed. A WOF file from compact.exe is the one exception and counts as the file
-//! it is. Unreadable sub-folders are skipped silently.
+//! queueing behind it. Junctions and symlinks are skipped. WOF files from compact.exe count as
+//! files. Only Properties includes Cloud Files entries, using the information in the listing.
 //!
 //! Hard links are counted once per link; compressed / sparse files are measured by logical size.
 //!
@@ -44,10 +43,38 @@ fn is_wof_file(a: u32, reparse_tag: u32) -> bool {
     a & attrs::DIRECTORY == 0 && reparse_tag == WOF_TAG
 }
 
-/// Whether an entry belongs in the folder totals. Links and cloud placeholders stay out. A WOF
+/// Whether an entry belongs in automatic folder totals. Links and cloud placeholders stay out. A WOF
 /// file is an ordinary file held in compressed form so it counts (#2409).
 fn counts_in_folder(a: u32, reparse_tag: u32) -> bool {
     a & attrs::REPARSE_POINT == 0 || is_wof_file(a, reparse_tag)
+}
+
+const RECALL: u32 = attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Count {
+    Skip,
+    Folder,
+    OfflineFolder,
+    File,
+    ListedFile,
+}
+
+/// A synced folder can carry a reparse tag even with all its contents on this PC (#8798).
+/// Only list it when Windows can do so locally. Never open a cloud file to measure it.
+fn count_as(a: u32, tag: u32, properties: bool) -> Count {
+    let recall = a & RECALL != 0;
+    let cloud = properties && a & attrs::REPARSE_POINT != 0 && crate::listing::is_cloud_tag(tag);
+    if !cloud && !counts_in_folder(a, tag) {
+        return Count::Skip;
+    }
+    if a & attrs::DIRECTORY != 0 {
+        if properties && recall { Count::OfflineFolder } else { Count::Folder }
+    } else if cloud || (properties && recall) {
+        Count::ListedFile
+    } else {
+        Count::File
+    }
 }
 
 /// What a WOF file holds on the disk. Its own stream is sparse. The compressed bytes live in the
@@ -252,7 +279,7 @@ fn worker(s: &'static Sched) {
 
 fn finish(s: &Sched, job: &Job) {
     let slot = &job.batch.slots[job.i];
-    if !job.batch.stop.load(Ordering::Relaxed) {
+    if !slot.properties && !job.batch.stop.load(Ordering::Relaxed) {
         let size = slot.c.snapshot(slot.cluster.get().copied().flatten().is_some());
         shared_cache().insert_at(&job.root, size, slot.mtime.get().copied().flatten());
     }
@@ -304,7 +331,7 @@ fn in_system_folder(dir: &Path) -> bool {
 /// whose entries are read. `SetFileTime` with 0xFFFFFFFF keeps reads through that handle from stamping it, and unlike writing the
 /// old time back it leaves the change time and the USN journal alone. `None`, with `f` not called, when the folder can't be read
 /// this way (no right to hold the time, a file system without the class) or has a look-alike name (issue 6692).
-fn for_each_held(dir: &Path, f: &mut impl FnMut(&WIN32_FIND_DATAW)) -> Option<Result<(), u32>> {
+fn for_each_held(dir: &Path, f: &mut impl FnMut(&WIN32_FIND_DATAW, Option<u64>)) -> Option<Result<(), u32>> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE};
@@ -345,7 +372,7 @@ fn for_each_held(dir: &Path, f: &mut impl FnMut(&WIN32_FIND_DATAW)) -> Option<Re
                 d.dwReserved0 = e.ReparsePointTag;
                 d.nFileSizeHigh = (e.EndOfFile >> 32) as u32;
                 d.nFileSizeLow = e.EndOfFile as u32;
-                f(&d);
+                f(&d, u64::try_from(e.AllocationSize).ok());
                 if e.NextEntryOffset == 0 {
                     break;
                 }
@@ -366,7 +393,7 @@ fn process(s: &Sched, job: &Job, dir: PathBuf) {
         return;
     }
     if !job.started.swap(true, Ordering::Relaxed) {
-        if let Some(c) = shared_cache().get(&job.root) {
+        if !slot.properties && let Some(c) = shared_cache().get(&job.root) {
             slot.c.bytes.store(c.bytes, Ordering::Relaxed);
             slot.c.files.store(c.files, Ordering::Relaxed);
             slot.c.dirs.store(c.dirs, Ordering::Relaxed);
@@ -378,7 +405,9 @@ fn process(s: &Sched, job: &Job, dir: PathBuf) {
             return;
         }
         // mtime before walking: a change during the walk then invalidates the entry
-        let _ = slot.mtime.set(dir_mtime(&job.root));
+        if !slot.properties {
+            let _ = slot.mtime.set(dir_mtime(&job.root));
+        }
         // from now on the folder's sub-directories share its disk's lanes
         job.lane.get_or_init(|| lane_for(&job.root));
         job.hold.get_or_init(|| on_local_drive(&job.root));
@@ -391,17 +420,21 @@ fn process(s: &Sched, job: &Job, dir: PathBuf) {
     // compacted folder is compacted as a whole (compact /exe, CompactGUI), so its first larger files tell: two that hold
     // their full size and the rest of the folder is taken by its sizes; one that holds less and every larger file is asked.
     let (mut probes_left, mut compacted_here) = (2u8, false);
-    let mut count = |d: &WIN32_FIND_DATAW| {
+    let mut offline_dirs = 0;
+    let mut count = |d: &WIN32_FIND_DATAW, allocated: Option<u64>| {
         let n = &d.cFileName;
         if n[0] == b'.' as u16 && (n[1] == 0 || (n[1] == b'.' as u16 && n[2] == 0)) {
             return;
         }
         let a = d.dwFileAttributes;
         let tag = d.dwReserved0;
-        if !counts_in_folder(a, tag) {
+        let kind = count_as(a, tag, slot.properties);
+        if kind == Count::Skip {
             return;
         }
-        if a & attrs::DIRECTORY != 0 {
+        if kind == Count::OfflineFolder {
+            offline_dirs += 1;
+        } else if kind == Count::Folder {
             let sub = dir.join(from_wide(n));
             if !wsl_not_on_disk(&sub) {
                 subdirs.push(sub);
@@ -410,6 +443,16 @@ fn process(s: &Sched, job: &Job, dir: PathBuf) {
             let size = ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64;
             bytes += size;
             files += 1;
+            if kind == Count::ListedFile {
+                // The plain FindFirstFile listing lacks AllocationSize. Leave size on disk out rather
+                // than count an online-only file's full size or ask the provider for its contents.
+                if let Some(held) = allocated {
+                    alloc += held;
+                } else {
+                    slot.allocation_missing.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
             if let Some(cl) = cluster {
                 // A compressed or sparse file holds less than its size. Counted by its size a
                 // compressed folder showed more on the disk than in its files (#2409). A WOF file
@@ -437,13 +480,16 @@ fn process(s: &Sched, job: &Job, dir: PathBuf) {
         }
     };
     let held = if job.hold.get().copied().unwrap_or(false) && !in_system_folder(&dir) { for_each_held(&dir, &mut count) } else { None };
-    let r = held.unwrap_or_else(|| for_each_raw(&dir, &mut count));
+    let r = held.unwrap_or_else(|| for_each_raw(&dir, |d| count(d, None)));
+    if offline_dirs > 0 || r.is_err() {
+        slot.partial.store(true, Ordering::Relaxed);
+    }
     if let Err(code) = r {
         log::debug!("foldersize: {} failed ({code})", dir.display());
     }
     slot.c.bytes.fetch_add(bytes, Ordering::Relaxed);
     slot.c.files.fetch_add(files, Ordering::Relaxed);
-    slot.c.dirs.fetch_add(subdirs.len() as u64, Ordering::Relaxed);
+    slot.c.dirs.fetch_add(subdirs.len() as u64 + offline_dirs, Ordering::Relaxed);
     slot.c.allocated.fetch_add(alloc, Ordering::Relaxed);
     if !subdirs.is_empty() {
         slot.pending.fetch_add(subdirs.len(), Ordering::AcqRel);
@@ -466,6 +512,10 @@ fn process(s: &Sched, job: &Job, dir: PathBuf) {
 #[derive(Default)]
 struct Slot {
     c: Counters,
+    /// Properties includes synced items, so its results cannot share the automatic size cache.
+    properties: bool,
+    partial: AtomicBool,
+    allocation_missing: AtomicBool,
     /// Directories queued or being listed for this folder.
     pending: AtomicUsize,
     done: AtomicBool,
@@ -497,7 +547,16 @@ pub struct SizeBatch {
 impl SizeBatch {
     /// Starts at once and returns immediately (nothing touches the disk on the calling thread).
     pub fn start(dirs: Vec<PathBuf>) -> Arc<Self> {
-        let b = Arc::new(SizeBatch { slots: dirs.iter().map(|d| Slot { seed: shared_cache().last_known(d), ..Default::default() }).collect(), stop: AtomicBool::new(false) });
+        Self::start_walk(dirs, false)
+    }
+
+    fn start_walk(dirs: Vec<PathBuf>, properties: bool) -> Arc<Self> {
+        let slots = dirs.iter().map(|d| Slot {
+            properties,
+            seed: if properties { None } else { shared_cache().last_known(d) },
+            ..Default::default()
+        }).collect();
+        let b = Arc::new(SizeBatch { slots, stop: AtomicBool::new(false) });
         let s = sched();
         let mut jobs = s.jobs.lock();
         for (i, dir) in dirs.into_iter().enumerate() {
@@ -556,6 +615,24 @@ pub fn folder_size(
     // measure afresh (Properties / preview ask for the truth, the cache may be stale)
     shared_cache().invalidate(dir);
     let b = SizeBatch::start(vec![dir.to_path_buf()]);
+    wait_for_size(&b, cancelled, progress)
+}
+
+/// The second value says that some folders could not be listed. This runs on the Properties worker.
+pub fn properties_size(dir: &Path, attributes: u32, cancelled: &dyn Fn() -> bool) -> Option<(FolderSize, bool)> {
+    if attributes & RECALL != 0 {
+        return None;
+    }
+    let b = SizeBatch::start_walk(vec![dir.to_path_buf()], true);
+    let mut size = wait_for_size(&b, cancelled, &mut |_| {}).ok()?;
+    let slot = &b.slots[0];
+    if slot.allocation_missing.load(Ordering::Relaxed) {
+        size.allocated = None;
+    }
+    Some((size, slot.partial.load(Ordering::Relaxed)))
+}
+
+fn wait_for_size(b: &SizeBatch, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(&FolderSize)) -> anyhow::Result<FolderSize> {
     let mut since = std::time::Instant::now();
     while !b.finished() {
         if cancelled() {
@@ -941,9 +1018,9 @@ mod tests {
         let odd = PathBuf::from(format!(r"\\?\{}\Windows ", root.display()));
         std::fs::create_dir_all(odd.join("System32")).unwrap();
         std::fs::write(odd.join(r"System32\w.bin"), vec![4u8; 300]).unwrap();
-        assert!(for_each_held(&odd, &mut |_| {}).is_none());
-        assert!(for_each_held(&odd.join("System32"), &mut |_| {}).is_none());
-        assert!(for_each_held(&root, &mut |_| {}).is_some(), "other folders keep their Last Access time");
+        assert!(for_each_held(&odd, &mut |_, _| {}).is_none());
+        assert!(for_each_held(&odd.join("System32"), &mut |_, _| {}).is_none());
+        assert!(for_each_held(&root, &mut |_, _| {}).is_some(), "other folders keep their Last Access time");
         let s = folder_size(&odd, &|| false, &mut |_| {}).unwrap();
         assert_eq!((s.bytes, s.files, s.dirs), (300, 1, 1));
         let s = folder_size(&root, &|| false, &mut |_| {}).unwrap();
@@ -964,7 +1041,7 @@ mod tests {
                 let tag = if d.dwFileAttributes & attrs::REPARSE_POINT != 0 { d.dwReserved0 } else { 0 };
                 out.push((from_wide(&d.cFileName), d.dwFileAttributes, tag, d.nFileSizeHigh, d.nFileSizeLow));
             };
-            if held { for_each_held(&root, &mut f).expect("held").unwrap() } else { for_each_raw(&root, &mut f).unwrap() }
+            if held { for_each_held(&root, &mut |d, _| f(d)).expect("held").unwrap() } else { for_each_raw(&root, &mut f).unwrap() }
             out.sort();
             out
         };
@@ -988,6 +1065,26 @@ mod tests {
             assert!(s.allocated.unwrap() < 1 << 20, "{:?}", s.allocated);
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn properties_count_cloud_files_without_opening_them_and_only_list_local_folders() {
+        let rp = attrs::REPARSE_POINT;
+        let dir = rp | attrs::DIRECTORY;
+        for tag in [0x9000_001A, 0x9000_601A, 0x9000_F01A] {
+            assert_eq!(count_as(rp, tag, true), Count::ListedFile);
+            assert_eq!(count_as(dir, tag, true), Count::Folder);
+            for flag in [attrs::OFFLINE, attrs::RECALL_ON_OPEN, attrs::RECALL_ON_DATA_ACCESS] {
+                assert_eq!(count_as(rp | flag, tag, true), Count::ListedFile);
+                assert_eq!(count_as(dir | flag, tag, true), Count::OfflineFolder);
+            }
+            assert_eq!(count_as(dir, tag, false), Count::Skip);
+            assert_eq!(count_as(rp, tag, false), Count::Skip);
+        }
+        for tag in [0xA000_0003, 0xA000_000C, 0x8000_0013, 0] {
+            assert_eq!(count_as(dir, tag, true), Count::Skip);
+            assert_eq!(count_as(rp | attrs::OFFLINE, tag, true), Count::Skip);
+        }
     }
 
     /// Issue 2409: a file compressed by compact.exe with an exe algorithm is a WOF reparse point

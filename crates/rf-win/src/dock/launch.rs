@@ -77,29 +77,30 @@ fn wait_for_program_window(front: isize, mut foreground: impl FnMut() -> isize, 
 /// applications in the Dock"). A program gets them as arguments after its own; a shortcut's program the same way, the shortcut's
 /// arguments first; a packaged app, and a shortcut that leads to one, through the activation manager's "open" for files. A
 /// shortcut whose program cannot be read (an installer's advertised shortcut) is opened by the shell with the files as its
-/// parameters.
-pub fn open_files(launch: &Launch, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
+/// parameters. `false` when the app takes no files: nothing was done.
+pub fn open_files(launch: &Launch, files: &[std::path::PathBuf]) -> anyhow::Result<bool> {
     anyhow::ensure!(!files.is_empty(), "no files");
     let_it_come_forward();
     let quoted = quote_all(files);
     match launch {
         Launch::Exe { path, args } => {
             only_names(path, args, files)?;
-            open_with_shell(path.as_os_str(), &after(args, &quoted), path.parent())
+            open_with_shell(path.as_os_str(), &after(args, &quoted), path.parent())?;
         }
-        Launch::Packaged(id) => open_packaged(id, files),
+        Launch::Packaged(id) => return open_packaged(id, files),
         Launch::Link(lnk) => {
             crate::shell::ensure_com();
             match super::pins::read_link(lnk) {
                 Some(f) if f.target.is_file() => {
                     only_names(&f.target, &f.args, files)?;
-                    open_with_shell(f.target.as_os_str(), &after(&f.args, &quoted), f.target.parent())
+                    open_with_shell(f.target.as_os_str(), &after(&f.args, &quoted), f.target.parent())?;
                 }
-                Some(f) if f.aumid.as_deref().is_some_and(|a| !a.is_empty()) => open_packaged(f.aumid.as_deref().unwrap_or_default(), files),
-                _ => open_with_shell(lnk.as_os_str(), &quoted, None),
+                Some(f) if f.aumid.as_deref().is_some_and(|a| !a.is_empty()) => return open_packaged(f.aumid.as_deref().unwrap_or_default(), files),
+                _ => open_with_shell(lnk.as_os_str(), &quoted, None)?,
             }
         }
     }
+    Ok(true)
 }
 
 /// An error for a file whose name the program would read as more than a name (`rf_core::launchguard`): a shell's icon.
@@ -159,14 +160,20 @@ fn quote_all(files: &[std::path::PathBuf]) -> String {
 
 /// A packaged app's "open" for files. On a thread of its own and not waited for: the activation manager can start the app and not
 /// return (see `crate::activate`); what it answers is logged.
-fn open_packaged(aumid: &str, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
+///
+/// An app that declares no file types is not asked (`false`): Windows answers that it does not support the contract, but first repairs
+/// the package's registration, which closes the running app and everything it started (issue 8893).
+fn open_packaged(aumid: &str, files: &[std::path::PathBuf]) -> anyhow::Result<bool> {
+    if !super::iconload::opens_files(aumid) {
+        return Ok(false);
+    }
     let (aumid, files) = (aumid.to_string(), files.to_vec());
     std::thread::Builder::new().name("dock-open-files".into()).spawn(move || {
         if let Err(e) = activate_for_files(&aumid, &files) {
             log::warn!("dock: {aumid} did not take the dropped files: {e:#}");
         }
     })?;
-    Ok(())
+    Ok(true)
 }
 
 fn activate_for_files(aumid: &str, files: &[std::path::PathBuf]) -> anyhow::Result<()> {

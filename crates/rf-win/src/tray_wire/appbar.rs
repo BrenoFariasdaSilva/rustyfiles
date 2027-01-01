@@ -50,6 +50,10 @@ pub enum AbMessage {
     SetAutoHideBar,
     WindowPosChanged,
     SetState,
+    /// [`AbMessage::GetAutoHideBar`] on the monitor the rectangle names.
+    GetAutoHideBarEx,
+    /// [`AbMessage::SetAutoHideBar`] on the monitor the rectangle names.
+    SetAutoHideBarEx,
     /// A number the header does not define (newer Windows may add some). Forward, do not guess.
     Unknown(u32),
 }
@@ -68,6 +72,8 @@ impl AbMessage {
             8 => AbMessage::SetAutoHideBar,
             9 => AbMessage::WindowPosChanged,
             10 => AbMessage::SetState,
+            11 => AbMessage::GetAutoHideBarEx,
+            12 => AbMessage::SetAutoHideBarEx,
             other => AbMessage::Unknown(other),
         }
     }
@@ -85,6 +91,8 @@ impl AbMessage {
             AbMessage::SetAutoHideBar => 8,
             AbMessage::WindowPosChanged => 9,
             AbMessage::SetState => 10,
+            AbMessage::GetAutoHideBarEx => 11,
+            AbMessage::SetAutoHideBarEx => 12,
             AbMessage::Unknown(v) => v,
         }
     }
@@ -102,6 +110,8 @@ impl AbMessage {
             AbMessage::SetAutoHideBar => "ABM_SETAUTOHIDEBAR".into(),
             AbMessage::WindowPosChanged => "ABM_WINDOWPOSCHANGED".into(),
             AbMessage::SetState => "ABM_SETSTATE".into(),
+            AbMessage::GetAutoHideBarEx => "ABM_GETAUTOHIDEBAREX".into(),
+            AbMessage::SetAutoHideBarEx => "ABM_SETAUTOHIDEBAREX".into(),
             AbMessage::Unknown(v) => format!("ABM_{v}"),
         }
     }
@@ -327,11 +337,13 @@ mod tests {
             (AbMessage::SetAutoHideBar, sh::ABM_SETAUTOHIDEBAR),
             (AbMessage::WindowPosChanged, sh::ABM_WINDOWPOSCHANGED),
             (AbMessage::SetState, sh::ABM_SETSTATE),
+            (AbMessage::GetAutoHideBarEx, sh::ABM_GETAUTOHIDEBAREX),
+            (AbMessage::SetAutoHideBarEx, sh::ABM_SETAUTOHIDEBAREX),
         ] {
             assert_eq!(m.as_u32(), v, "{}", m.name());
             assert_eq!(AbMessage::from_u32(v), m);
         }
-        assert_eq!(AbMessage::from_u32(11), AbMessage::Unknown(11));
+        assert_eq!(AbMessage::from_u32(13), AbMessage::Unknown(13));
         assert_eq!(AbMessage::Unknown(99).as_u32(), 99);
         assert_eq!(AbMessage::Unknown(99).name(), "ABM_99");
     }

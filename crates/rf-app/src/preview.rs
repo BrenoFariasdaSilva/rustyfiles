@@ -1864,7 +1864,7 @@ impl Preview {
                 .h(px(4.))
                 .rounded_full()
                 .bg(p.pressed)
-                .child(div().h_full().rounded_full().bg(p.accent).w(relative(frac)))
+                .child(crate::rtl::from_the_left(div()).h_full().rounded_full().bg(p.accent).w(relative(frac)))
                 .into_any_element(),
         };
         h_flex()

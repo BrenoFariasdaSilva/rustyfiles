@@ -85,7 +85,7 @@ pub fn over(path: &Path, visual: AnyElement, width: Pixels, height: Pixels, p: &
         .when_some(place, |d, place| {
             d.child(
                 div().absolute().left_0().bottom_0().w_full().h(px(BAR)).rounded_full().bg(gpui::black().opacity(0.45)).child(
-                    div().h_full().w(relative(place)).rounded_full().bg(accent),
+                    crate::rtl::from_the_left(div()).h_full().w(relative(place)).rounded_full().bg(accent),
                 ),
             )
         })

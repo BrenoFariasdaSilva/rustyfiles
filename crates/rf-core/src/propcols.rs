@@ -562,7 +562,7 @@ pub fn category_of_ext(ext: &str) -> Option<Category> {
         Some(Category::Pictures)
     } else if is(&["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape", "alac"]) {
         Some(Category::Music)
-    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "3g2", "flv", "mxf", "m2v", "vob"]) {
+    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "3g2", "lrf", "flv", "mxf", "m2v", "vob"]) {
         Some(Category::Video)
     } else if is(&["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf"]) {
         Some(Category::Documents)
@@ -651,6 +651,8 @@ mod tests {
     fn a_folder_is_of_the_kind_most_of_its_files_are() {
         assert_eq!(category_of_ext("JPG"), Some(Category::Pictures));
         assert_eq!(category_of_ext("ts"), Some(Category::Video));
+        assert_eq!(category_of_ext("3G2"), Some(Category::Video));
+        assert_eq!(category_of_ext("LRF"), Some(Category::Video));
         // the player opens these too, so their folder offers the video properties (issue 2852)
         assert_eq!(category_of_ext("mxf"), Some(Category::Video));
         assert_eq!(category_of_ext("M2V"), Some(Category::Video));

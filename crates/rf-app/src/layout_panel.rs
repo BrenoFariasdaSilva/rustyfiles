@@ -2,7 +2,6 @@
 //! slider, and switches for hidden items, file extensions and adaptive layout (plus our dual
 //! pane and shelf). Everything applies to the current folder (remembered per folder).
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use rf_ui::{Icon, IconName as L, tokens::icon};
@@ -12,20 +11,38 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use crate::folder_view::{FolderView, GridStyle, ViewMode};
 use crate::t;
 use crate::theme::{self, Palette};
+use crate::workspace::Workspace;
 
 /// (six layout tiles of 68 px since Photos came: the five of 76 px did not leave room for a sixth)
 const WIDTH: f32 = 476.;
 
-pub fn open(view: WeakEntity<FolderView>, dual: bool, shelf: bool, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
+pub fn open(ws: WeakEntity<Workspace>, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
     let owner = window.window_handle();
-    let dual = Rc::new(Cell::new(dual));
-    let shelf = Rc::new(Cell::new(shelf));
     let body: crate::flyout::Body = Rc::new(move |p, window, cx| {
-        let Some(v) = view.upgrade() else { return div().into_any_element() };
-        render(&v, owner, dual.clone(), shelf.clone(), p, window, cx)
+        let Some(ws) = ws.upgrade() else { return div().into_any_element() };
+        render(&ws, owner, p, window, cx)
     });
     let explorer_style = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
     crate::flyout::toggle("layout", pos, WIDTH, body, explorer_style, window, cx);
+}
+
+fn dual_pane_switch_shown(pinned: bool, can_split: bool) -> bool {
+    !pinned && can_split
+}
+
+fn refresh_flyout_after_action(owner: AnyWindowHandle, action: Box<dyn Action>, window: &mut Window, cx: &mut App) {
+    let _ = owner.update(cx, |_, w, cx| w.dispatch_action(action, cx));
+    let flyout = window.window_handle();
+    window.refresh();
+    cx.defer(move |cx| {
+        let _ = flyout.update(cx, |_, w, _| w.refresh());
+    });
+}
+
+fn update_active_pane(ws: &WeakEntity<Workspace>, cx: &mut App, f: impl FnOnce(&mut FolderView, &mut Context<FolderView>)) {
+    if let Some(tab) = ws.upgrade().map(|ws| ws.read(cx).active_view()) {
+        tab.update(cx, f);
+    }
 }
 
 pub(crate) fn toggle_extensions(window: &mut Window, cx: &mut App) {
@@ -46,13 +63,17 @@ fn divider(p: &Palette) -> Div {
     div().mt_2().h(px(1.)).w_full().bg(p.divider)
 }
 
-fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, shelf: Rc<Cell<bool>>, p: &Palette, _window: &mut Window, cx: &mut App) -> AnyElement {
+fn render(ws: &Entity<Workspace>, owner: AnyWindowHandle, p: &Palette, _window: &mut Window, cx: &mut App) -> AnyElement {
+    let (v, d, can_split, sh) = {
+        let w = ws.read(cx);
+        (w.active_view(), w.is_dual_pane(), w.can_toggle_dual_pane(cx), w.is_shelf_open())
+    };
     let (mode, style, size, hidden, compared, subfolders) = {
         let r = v.read(cx);
         (r.view_mode, r.grid_style, r.layout_size(), r.filter.show_hidden, r.is_compared(), r.compare_subfolders())
     };
     let s = cx.global::<crate::settings::Settings>().clone();
-    let weak = v.downgrade();
+    let weak = ws.downgrade();
 
     // ---- layout tiles
     let tile = |id: &'static str, icon: L, label: &str, m: ViewMode, st: GridStyle| {
@@ -81,7 +102,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                     .child(label),
             )
             .on_click(move |_, window, cx| {
-                let _ = w.update(cx, |v, cx| v.set_layout(m, st, cx));
+                update_active_pane(&w, cx, |v, cx| v.set_layout(m, st, cx));
                 window.refresh();
             })
     };
@@ -114,7 +135,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 .h_full()
                 .when(enabled, |d| d.cursor_pointer())
                 .on_click(move |_, window, cx| {
-                    let _ = w.update(cx, |v, cx| v.set_layout_size(stop_value(i), cx));
+                    update_active_pane(&w, cx, |v, cx| v.set_layout_size(stop_value(i), cx));
                     window.refresh();
                 }),
         );
@@ -173,7 +194,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 })
                 .when(enabled, |d| d.cursor_pointer())
                 .on_click(move |_, window, cx| {
-                    let _ = w.update(cx, |v, cx| v.set_layout_size(stop_value(i), cx));
+                    update_active_pane(&w, cx, |v, cx| v.set_layout_size(stop_value(i), cx));
                     window.refresh();
                 })
                 .child(
@@ -190,9 +211,6 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
     let ext = s.show_extensions;
     let thumbs = s.show_thumbnails;
     let adaptive = s.default_view == crate::settings::DefaultView::Adaptive;
-    let (d, sh) = (dual.get(), shelf.get());
-    let dual2 = dual.clone();
-    let shelf2 = shelf.clone();
     // the List as Explorer's: each column filled from the top, scrolled sideways (issue 170); only while the List is shown
     let columns_first = s.list_columns_first;
     let list_shown = mode == ViewMode::Grid && style == GridStyle::List;
@@ -217,7 +235,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             el.child(row(
                 t!("Gizli öğeler"),
                 crate::settings_view::switch("lt-hidden", p, hidden, move |window, cx| {
-                    let _ = w_hidden.update(cx, |v, cx| v.toggle_hidden(cx));
+                    update_active_pane(&w_hidden, cx, |v, cx| v.toggle_hidden(cx));
                     window.refresh();
                 }),
             ))
@@ -269,13 +287,11 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
                 window.refresh();
             }),
         ))
-        .when(!pinned("dual"), |el| {
+        .when(dual_pane_switch_shown(pinned("dual"), can_split), |el| {
             el.child(row(
                 t!("Çift panel"),
                 crate::settings_view::switch("lt-dual", p, d, move |window, cx| {
-                    dual2.set(!dual2.get());
-                    let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ToggleDualPane), cx));
-                    window.refresh();
+                    refresh_flyout_after_action(owner, Box::new(crate::actions::ToggleDualPane), window, cx);
                 }),
             ))
         })
@@ -284,8 +300,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             el.child(row(
                 t!("Panelleri karşılaştır"),
                 crate::settings_view::switch("lt-compare", p, compared, move |window, cx| {
-                    let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ComparePanes), cx));
-                    window.refresh();
+                    refresh_flyout_after_action(owner, Box::new(crate::actions::ComparePanes), window, cx);
                 }),
             ))
         })
@@ -294,8 +309,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             el.child(row(
                 t!("Alt klasörleri de karşılaştır"),
                 crate::settings_view::switch("lt-compare-sub", p, subfolders, move |window, cx| {
-                    let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::CompareSubfolders), cx));
-                    window.refresh();
+                    refresh_flyout_after_action(owner, Box::new(crate::actions::CompareSubfolders), window, cx);
                 }),
             ))
         })
@@ -303,9 +317,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
             el.child(row(
                 t!("Raf"),
                 crate::settings_view::switch("lt-shelf", p, sh, move |window, cx| {
-                    shelf2.set(!shelf2.get());
-                    let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ToggleShelf), cx));
-                    window.refresh();
+                    refresh_flyout_after_action(owner, Box::new(crate::actions::ToggleShelf), window, cx);
                 }),
             ))
         })
@@ -416,6 +428,15 @@ mod tests {
             assert!((specs[0].0 - (knob_left(0.) + KNOB_R)).abs() < 1e-4);
             assert!((specs[0].1 - MIN_ICON_SIZE).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn dual_pane_switch_is_hidden_when_pinned_or_disallowed() {
+        use super::dual_pane_switch_shown;
+        assert!(dual_pane_switch_shown(false, true));
+        assert!(!dual_pane_switch_shown(true, true));
+        assert!(!dual_pane_switch_shown(false, false));
+        assert!(!dual_pane_switch_shown(true, false));
     }
 
     #[test]

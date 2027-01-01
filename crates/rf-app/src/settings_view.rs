@@ -4460,6 +4460,7 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
     let control = dropdown_then("backdrop", p, shown, choices, |s, v| s.backdrop = v, |v, cx| {
         if v == BackdropPref::Glass {
             crate::settings::set_glass_no_device(false);
+            crate::settings::set_glass_card_slow(false);
             crate::glass::chosen(cx);
         }
     });
@@ -4468,6 +4469,7 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
         match crate::settings::glass_gpu_block() {
             Some(true) => notes.push(t!("HyperGlass yalnızca ekran kartıyla çizilir. Arayüz işlemciyle çizilirken (Sistem › Performans › Çizim) yerine Akrilik kullanılır.").to_string()),
             Some(false) => notes.push(t!("Bu bilgisayarın ekran kartı HyperGlass'ı çizemiyor (Direct3D 11 gerekir); yerine Akrilik kullanılıyor. HyperGlass'ı yeniden seçmek bir kez daha dener.").to_string()),
+            None if crate::settings::glass_card_slow() => notes.push(t!("Ekran kartı HyperGlass'a şu an yetişemiyor; bir süre yerine Akrilik kullanılıyor, sonra cam yeniden denenir. Çizim yöntemi olarak ekran kartını seçerseniz (Sistem › Performans › Çizim) cam hep açık kalır.").to_string()),
             // (the theme keeps every window black, issue 45: someone looked for the glass in three places. Discord, 1.3.4)
             None if s.theme == ThemePref::Black => notes.push(t!("“Siyah (OLED)” temasında pencereler bilerek siyah kalır, HyperGlass çizilmez. Camı görmek için başka bir tema seçin.").to_string()),
             None => {}
@@ -4569,6 +4571,7 @@ fn choose_glass(preset: crate::glass_preset::Preset, cx: &mut App) {
     // (as the material list does when HyperGlass is picked: try the graphics card once more, `rf_settings::glass_gpu`)
     if preset == crate::glass_preset::Preset::Everywhere {
         crate::settings::set_glass_no_device(false);
+        crate::settings::set_glass_card_slow(false);
     }
     settings::update(cx, |s| crate::glass_preset::apply(s, preset));
     // (the Dock's glass needs the graphics card too)

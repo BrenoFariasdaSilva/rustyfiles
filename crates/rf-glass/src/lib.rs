@@ -443,6 +443,20 @@ pub fn warm() {
     }
 }
 
+/// What is called, on the engine's thread, when the glass is too much for the graphics card: for ten seconds each backdrop took the card
+/// long enough to hold up everything else on the screen. The glass goes on; it is for the program to put something cheaper in its place.
+/// Called again after each further ten seconds. The first call of this function counts.
+pub fn on_too_slow(f: impl Fn() + Send + Sync + 'static) {
+    let _ = TOO_SLOW.set(Box::new(f));
+}
+
+fn tell_too_slow(load: std::time::Duration) {
+    log::warn!("glass: the graphics card does not keep up, a backdrop takes {} ms", load.as_millis());
+    if let Some(f) = TOO_SLOW.get() {
+        f();
+    }
+}
+
 /// Whether a window whose `DWMWA_CLOAKED` is `value` is off the screen for another reason than waiting for its first glass
 /// ([`set_opening`]). For code that waits for a window to be seen: one that is opening with the glass uncloaks by itself, and only once
 /// the interface thread is free to do it.
@@ -463,6 +477,8 @@ static PRESENT_SEQS: Mutex<BTreeMap<isize, u64>> = Mutex::new(BTreeMap::new());
 static RIM_CAPS: Mutex<BTreeMap<isize, f32>> = Mutex::new(BTreeMap::new());
 /// The engine thread's command channel, once it has been started.
 static ENGINE: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
+/// See [`on_too_slow`].
+static TOO_SLOW: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 /// What the app last asked for in each lens slot, so the same call made again (the UI draws many times a second) sends nothing. An absent
 /// entry is the same as `None`. Cleared for a window when its glass starts, ends or fails.
 static LENSES_SENT: Mutex<BTreeMap<(isize, u8), LensSpec>> = Mutex::new(BTreeMap::new());

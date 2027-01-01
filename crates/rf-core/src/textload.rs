@@ -215,7 +215,13 @@ impl TextFile {
             Some(le) => {
                 for i in memchr::memchr_iter(b'\n', &buf) {
                     let pos = from + i as u64;
-                    let (lo, other) = if le { (pos, i + 1) } else { (pos - 1, i.wrapping_sub(1)) };
+                    let (lo, other) = if le {
+                        (pos, i + 1)
+                    } else if let Some(prev) = i.checked_sub(1) {
+                        (pos - 1, prev)
+                    } else {
+                        continue;
+                    };
                     if (lo - self.start) % 2 == 0 && buf.get(other) == Some(&0) {
                         found.push(lo + 2);
                     }
@@ -535,6 +541,22 @@ mod tests {
         f.index_all();
         assert_eq!(f.line_count(), 3);
         assert_eq!(f.line(2).unwrap(), "üç");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn line_index_utf16be_starting_with_lf_byte_does_not_panic() {
+        let path = std::env::temp_dir().join(format!("rf-textload16be-{}.txt", std::process::id()));
+        let mut bytes = vec![b'\n', 0x00];
+        for b in b"abcdefghijkl" {
+            bytes.extend_from_slice(&[0x00, *b]);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let f = TextFile::open(&path).unwrap();
+        assert_eq!(f.encoding_name(), "UTF-16BE");
+        f.index_all();
+        assert_eq!(f.line_count(), 1);
+        drop(f);
         let _ = std::fs::remove_file(&path);
     }
 

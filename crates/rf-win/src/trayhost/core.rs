@@ -68,6 +68,8 @@ pub struct Core {
     /// Answers the taskbar's own questions of `SHAppBarMessage` when there is no Explorer to pass them to (shell mode, issue 4468).
     /// Given by the window code ([`Core::set_appbar_server`]); the tests give none, so they never read this PC's screen.
     appbar: std::sync::OnceLock<Box<dyn super::appbar_server::AppBarServer + Send + Sync>>,
+    /// Which programs' bars hide themselves at which screen edge, kept here when there is no Explorer to keep it.
+    autohide_bars: super::appbar_server::AutoHideBars,
     /// Balloons asked for while there was no Explorer to show them, and when (issue 5856). See [`Core::end_unshown_balloons`].
     unshown_balloons: parking_lot::Mutex<Vec<(IconId, u64)>>,
 }
@@ -95,7 +97,7 @@ struct Own {
 
 impl Core {
     pub fn new(shared: Arc<Shared>, cfg: CoreConfig, relay: Box<dyn Relay>, pixels: Box<dyn IconPixels>, owners: Arc<dyn OwnerSend>, clock: Box<dyn Clock>) -> Core {
-        Core { shared, cfg, relay, pixels, owners, clock, unknown_lines_left: AtomicU32::new(UNKNOWN_LINES), timeout_lines_left: AtomicU32::new(TIMEOUT_LINES), appbar: std::sync::OnceLock::new(), unshown_balloons: Default::default() }
+        Core { shared, cfg, relay, pixels, owners, clock, unknown_lines_left: AtomicU32::new(UNKNOWN_LINES), timeout_lines_left: AtomicU32::new(TIMEOUT_LINES), appbar: std::sync::OnceLock::new(), autohide_bars: Default::default(), unshown_balloons: Default::default() }
     }
 
     /// See the `appbar` field. Set once, before the window exists.
@@ -152,7 +154,7 @@ impl Core {
         // (shell mode: nobody else can tell a program where the taskbar is; issue 4468)
         let served = match (&relayed, &parsed) {
             (Relayed::NoTarget, Ok(TrayRequest::AppBar(req))) if !self.cfg.log_only => match self.appbar.get() {
-                Some(server) => self.guarded(|| super::appbar_server::answer(server.as_ref(), req)).flatten(),
+                Some(server) => self.guarded(|| super::appbar_server::answer(server.as_ref(), &self.autohide_bars, req)).flatten(),
                 None => None,
             },
             _ => None,
@@ -875,20 +877,46 @@ mod tests {
         assert!(r.core.shared.counters.snapshot().no_target > 0);
     }
 
+    struct Quiet;
+    impl super::super::appbar_server::AppBarServer for Quiet {
+        fn band(&self) -> Option<(u32, crate::tray_wire::Rect)> {
+            None
+        }
+        fn write(&self, _: &crate::tray_wire::appbar::AppBarRequest, _: u32, _: crate::tray_wire::Rect) -> bool {
+            false
+        }
+        fn full_screen(&self) -> bool {
+            false
+        }
+        fn monitor(&self, _: Option<crate::tray_wire::Rect>) -> isize {
+            1
+        }
+        fn window_exists(&self, _: isize) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn only_with_no_explorer_does_this_tray_give_out_the_auto_hide_edges() {
+        let ask = |message: u32, hwnd: u32| {
+            let mut b = crate::tray_wire::appbar::tests_support::golden_v3();
+            b[0x04..0x08].copy_from_slice(&hwnd.to_le_bytes());
+            b[0x28..0x2C].copy_from_slice(&message.to_le_bytes());
+            b
+        };
+        let (get, set) = (11, 12); // ABM_GETAUTOHIDEBAREX, ABM_SETAUTOHIDEBAREX
+        let r = rig(None, CoreConfig::default());
+        r.core.set_appbar_server(Box::new(Quiet));
+        assert_eq!(r.core.on_copydata(DW_APPBAR, &ask(set, 100), raw()), 1);
+        assert_eq!(r.core.on_copydata(DW_APPBAR, &ask(set, 200), raw()), 0, "taken");
+        assert_eq!(r.core.on_copydata(DW_APPBAR, &ask(get, 0), raw()), 100);
+        r.relay.set_target(Some(300));
+        r.relay.set_outcome(Outcome::Delivered(7));
+        assert_eq!(r.core.on_copydata(DW_APPBAR, &ask(get, 0), raw()), 7, "Explorer's own answer is passed back");
+    }
+
     #[test]
     fn only_with_no_explorer_does_this_tray_say_whether_notifications_are_welcome() {
-        struct Quiet;
-        impl super::super::appbar_server::AppBarServer for Quiet {
-            fn band(&self) -> Option<(u32, crate::tray_wire::Rect)> {
-                None
-            }
-            fn write(&self, _: &crate::tray_wire::appbar::AppBarRequest, _: u32, _: crate::tray_wire::Rect) -> bool {
-                false
-            }
-            fn full_screen(&self) -> bool {
-                false
-            }
-        }
         let ask = Raw { msg: 0x04EF, wparam: 0, lparam: 0 };
         let r = rig(None, CoreConfig::default());
         r.core.set_appbar_server(Box::new(Quiet));
