@@ -1699,7 +1699,7 @@
     {
       "id": "rustymeter",
       "name": "RustyMeter",
-      "version": "0.2.4",
+      "version": "0.2.5",
       "license": "MIT",
       "by": "community",
       "author": "ELJoOker2004",
@@ -1707,20 +1707,21 @@
       "experimental": true,
       "files": {
         "x64": {
-          "url": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.4/rustymeter-0.2.4-x64.zip",
-          "sha256": "d936cf0b90bff4595d26c160aa717e5a8cbd192e69e4e02578f316a23f2605d8",
-          "size": 4275286
+          "url": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.5/rustymeter-0.2.5-x64.zip",
+          "sha256": "d4b59ab8e22b191d4f66c73c7b09c18cbba12cbe46b45712314e76d8657a1daf",
+          "size": 4445740
         }
       },
       "uninstall": "--uninstall",
       "summary": "Arrange clocks, weather, media controls and system graphs on your desktop.",
-      "description": "Choose from ten widgets, including the four Mond widgets. Customize each one in the live editor or import supported Rainmeter skins as editable copies. Rainmeter is optional. The screenshots use fonts from a local Mond installation. Without them the same clock uses Windows fonts.\n\nWeather sends your city search and the selected location's coordinates to Open-Meteo. The imported illustro search opens Google when you press Enter. The Welcome links open Rainmeter sites in your browser. Starting at sign-in is off by default.",
-      "usage": "Press Open, then Arrange to move and resize widgets. In Position, use Show on to mirror a widget on all displays or just the ones you choose. Use Settings & layouts to manage sign-in or restore Rainmeter. Remove stops RustyMeter and clears its startup entry. It restores a saved Rainmeter shortcut if the destination is free and keeps layouts in %APPDATA%\\RustyMeter.",
-      "icon": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.4/moon.ico",
+      "description": "Choose from ten widgets, including the four Mond widgets. Customize each one in the live editor or import supported Rainmeter skins as editable copies. Rainmeter is optional. The clock includes stencil lettering and Quicksand Bold. RustyMeter uses local Mond fonts when available. Added fonts stay in your profile.\n\nWeather sends your city search and the selected location's coordinates to Open-Meteo. The imported illustro search opens Google when you press Enter. The Welcome links open Rainmeter sites in your browser. Starting at sign-in is off by default.",
+      "usage": "Press Open, then choose fonts under Appearance or use Arrange to move and resize widgets. In Position, use Show on to mirror a widget on all displays or just the ones you choose. Use Settings & layouts to manage sign-in or restore Rainmeter. Remove stops RustyMeter and clears its startup entry. It restores a saved Rainmeter shortcut if the destination is free and keeps layouts and fonts in %APPDATA%\\RustyMeter.",
+      "icon": "https://github.com/ELJoOker2004/rustymeter/releases/download/v0.2.5/moon.ico",
       "screenshots": [
-        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.4/docs/editor-dark.png",
-        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.4/docs/editor-light.png",
-        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.4/docs/displays.png"
+        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.5/docs/editor-dark.png",
+        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.5/docs/editor-light.png",
+        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.5/docs/displays.png",
+        "https://raw.githubusercontent.com/ELJoOker2004/rustymeter/v0.2.5/docs/fonts.png"
       ]
     },
     {
