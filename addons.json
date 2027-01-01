@@ -171,20 +171,20 @@
     {
       "id": "battray",
       "name": "BatTray",
-      "version": "2.33.1",
+      "version": "2.33.4",
       "license": "MIT",
       "by": "community",
       "author": "MertBak",
       "source": "https://github.com/MertBak/battray",
       "files": {
         "x64": {
-          "url": "https://github.com/MertBak/battray/releases/download/v2.33.1/battray-2.33.1-x64.zip",
-          "sha256": "6af34c482ac7f5a319364431a8ef7b124357f6484bdf5ea724552709100d5057",
-          "size": 844257
+          "url": "https://github.com/MertBak/battray/releases/download/v2.33.4/battray-2.33.4-x64.zip",
+          "sha256": "3d9b956ed7262eefb28366de87d6587621ba67b146582b0165da2e57c6580598",
+          "size": 848435
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://raw.githubusercontent.com/MertBak/battray/v2.33.1/docs/icon.png",
+      "icon": "https://raw.githubusercontent.com/MertBak/battray/v2.33.4/docs/icon.png",
       "summary": "Lightweight native Rust + Win32 battery widget for wireless mice, keyboards, headsets, controllers, and Bluetooth devices",
       "description": "BatTray shows battery levels for wireless mice, keyboards, headsets, controllers and Bluetooth devices directly in the Windows taskbar (and in the rustyfiles Dock) with a compact native flyout and settings. When installed from the rustyfiles Add-on store it follows rustyfiles' look.json (theme, accent, font, text size, language, and Mica/Acrylic/HyperGlass materials); portable and standalone copies keep their own interface. In add-on mode BatTray makes no update network requests and is updated by rustyfiles. Standalone builds check GitHub Releases only for updates and open GitHub links in the browser when you ask for them. No telemetry.",
       "usage": "Open it from rustyfiles Settings > Add-ons, the Start menu, or the taskbar widget (left-click the widget or press Ctrl+Alt+B). Open Settings from the flyout gear to choose the taskbar style, notifications, providers and backups. In add-on mode appearance and language follow rustyfiles (look.json), and updates are managed in rustyfiles Settings > Add-ons.",
