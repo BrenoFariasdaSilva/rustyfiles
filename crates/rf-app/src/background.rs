@@ -222,6 +222,7 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
         return;
     }
     let Some((title, phase, took)) = ops.read(cx).summary(id) else { return };
+    let skipped = ops.read(cx).all_skipped(id);
     if took < NOTIFY_AFTER {
         return;
     }
@@ -230,6 +231,8 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
     // with the notification, which sounds itself.
     if sound && !toast {
         match phase {
+            // (everything was skipped: nothing arrived that a chime could announce, issue 8970)
+            OpPhase::Done if skipped.is_some() => {}
             OpPhase::Done => rf_win::sound::notify(),
             OpPhase::Failed(_) => rf_win::sound::error(),
             OpPhase::Cancelled | OpPhase::Running => {}
@@ -239,7 +242,8 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
         return;
     }
     let (head, body) = match phase {
-        OpPhase::Done => (t!("İşlem tamamlandı"), title),
+        // the time counts the wait for the answer too, so a skipped file's question alone can make it long (issue 8970)
+        OpPhase::Done => (skipped.as_deref().unwrap_or(t!("İşlem tamamlandı")), title),
         OpPhase::Failed(e) => (t!("İşlem başarısız oldu"), format!("{title}\n{e}")),
         OpPhase::Cancelled | OpPhase::Running => return,
     };

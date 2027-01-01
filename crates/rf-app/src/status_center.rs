@@ -300,6 +300,11 @@ impl Ops {
         cx.notify();
     }
 
+    /// What the card of job `id` says when all it was to work on was skipped, else `None` (issue 8970).
+    pub fn all_skipped(&self, id: u64) -> Option<String> {
+        self.ops.iter().find(|o| o.id == id).filter(|o| o.nothing_done()).map(|o| done_text(None, o.skipped.len(), true))
+    }
+
     /// Title, outcome and duration of an operation (for the "finished" notification).
     pub fn summary(&self, id: u64) -> Option<(String, OpPhase, Duration)> {
         self.ops.iter().find(|o| o.id == id).map(|o| (o.title.clone(), o.phase.clone(), o.started.elapsed()))
