@@ -17,7 +17,16 @@ pub struct MarkdownViewer {
 }
 
 pub(crate) fn parse(source: &str) -> Markdown {
-    Markdown::parse(&html_blocks_as_text(&github_alerts(source)), open_link)
+    Markdown::parse(&html_blocks_as_text(&github_alerts(source)), open_link, raised)
+}
+
+/// The text of a `<sup>` or `<sub>` in a line of Markdown: `10<sup>2</sup>` is 10², not 102.
+pub(super) fn raised(tag: &str, text: &str) -> String {
+    let (mut out, mut open) = (String::new(), None);
+    rf_convert::level_tag(tag, false, &mut out, &mut open);
+    out.push_str(text);
+    rf_convert::level_tag(tag, true, &mut out, &mut open);
+    out
 }
 
 /// Opens a link clicked in a previewed document (Markdown, a notebook, a web page, a Word file, an email). A web or mail link
@@ -514,6 +523,13 @@ mod tests {
         // raised and lowered text
         let signs = "<p>10<sup>-3</sup> mol of H<sub>2</sub>O on the 1<sup>st</sup>, see <b>m<sup>2</sup></b><sup><a href=\"#1\">[1]</a></sup></p>";
         assert_eq!(super::html_page_as_text(signs), "10⁻³ mol of H₂O on the 1st, see **m²**[[1]](#1)\n\n");
+    }
+
+    #[test]
+    fn raised_and_lowered_text_in_a_line() {
+        assert_eq!(super::raised("sup", "-3"), "⁻³");
+        assert_eq!(super::raised("sub", "2"), "₂");
+        assert_eq!(super::raised("sup", "st"), "st");
     }
 
     /// Issue 955: a README's centred header (several HTML blocks) closed the app; it reaches the view as Markdown.
