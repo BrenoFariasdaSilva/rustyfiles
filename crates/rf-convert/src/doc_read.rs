@@ -2129,17 +2129,7 @@ pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
             let bold = props.and_then(|p| attr(p, "font-weight")).map(|v| v == "bold" || v.parse::<u32>().is_ok_and(|w| w >= 600));
             let italic = props.and_then(|p| attr(p, "font-style")).map(|v| v == "italic" || v == "oblique");
             let strike = props.and_then(|p| attr(p, "text-line-through-style")).map(|v| v != "none");
-            // (`super 58%`, `sub 58%`, or how far as a percentage: `33% 58%`, `-33% 58%`, and `0% 100%` for on the line)
-            let level = match props.and_then(|p| attr(p, "text-position")).and_then(|v| v.split_whitespace().next()) {
-                Some("super") => Level::Above,
-                Some("sub") => Level::Below,
-                Some(v) => match v.trim_end_matches('%').parse::<f32>() {
-                    Ok(p) if p > 0.0 => Level::Above,
-                    Ok(p) if p < 0.0 => Level::Below,
-                    _ => Level::Line,
-                },
-                None => Level::Line,
-            };
+            let level = props.and_then(|p| attr(p, "text-position")).map_or(Level::Line, Level::of_text_position);
             let font = props.and_then(|p| attr(p, "font-name")).unwrap_or("").to_ascii_lowercase();
             let code = font.contains("mono") || font.contains("courier") || font.contains("consolas");
             let lname = name.to_ascii_lowercase();

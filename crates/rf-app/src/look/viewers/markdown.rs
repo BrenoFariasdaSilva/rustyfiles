@@ -241,6 +241,7 @@ fn starts_html_block(t: &str, prev_blank: bool) -> bool {
 fn strip_tags(line: &str, in_comment: &mut bool) -> String {
     let mut out = String::new();
     let mut link: Option<(usize, String)> = None;
+    let mut raised = None;
     let mut s = line;
     loop {
         if *in_comment {
@@ -288,6 +289,8 @@ fn strip_tags(line: &str, in_comment: &mut bool) -> String {
             ("b" | "strong", _) => out.push_str("**"),
             ("i" | "em", _) => out.push('*'),
             ("img", _) => out.push_str(&attr(tag, "alt").unwrap_or_default()),
+            // (`10<sup>2</sup>` is 10², and no space stands before the 2)
+            ("sup" | "sub", _) => rf_convert::level_tag(&name, closing, &mut out, &mut raised),
             (h, false) if h.len() == 2 && h.starts_with('h') && h.as_bytes()[1].is_ascii_digit() && out.trim().is_empty() => {
                 out.clear();
                 // (a link opened before the heading began has lost its start: its text stays plain)
@@ -508,6 +511,9 @@ mod tests {
         // tags over several lines
         let long = "<div\n  class=\"a\"\r\n  id=\"b\"\n>One <a\n   class=\"c\"\n   href=\"https://e.com/b\">link</a> and 1 < 2</div>\n<img\n  src=\"x.png\"\n  alt=\"Cat\">";
         assert_eq!(super::html_page_as_text(long), "One [link](https://e.com/b) and 1 < 2\n\nCat\n");
+        // raised and lowered text
+        let signs = "<p>10<sup>-3</sup> mol of H<sub>2</sub>O on the 1<sup>st</sup>, see <b>m<sup>2</sup></b><sup><a href=\"#1\">[1]</a></sup></p>";
+        assert_eq!(super::html_page_as_text(signs), "10⁻³ mol of H₂O on the 1st, see **m²**[[1]](#1)\n\n");
     }
 
     /// Issue 955: a README's centred header (several HTML blocks) closed the app; it reaches the view as Markdown.
