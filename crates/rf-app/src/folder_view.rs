@@ -11904,6 +11904,20 @@ impl FolderView {
         self.rename_after_load = open_rename;
     }
 
+    /// PageUp, PageDown, Home and End on a page without a list (Settings, What's new) scroll it. Before, they moved the selection of the
+    /// folder that is not shown there (Discord, 2027-01-01).
+    fn page_key(&mut self, step: HomeMove, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.location(), Location::Settings | Location::WhatsNew) {
+            return false;
+        }
+        let handle = &self.settings_scroll;
+        let at = handle.offset();
+        let y = page_key_offset(f32::from(at.y), f32::from(handle.bounds().size.height), f32::from(handle.max_offset().y), step);
+        handle.set_offset(point(at.x, px(y)));
+        cx.notify();
+        true
+    }
+
     /// A middle click on a folder opens it in a new tab, in every view (issue 245: only Details did).
     /// A wheel click (on empty space, a file, or a Settings page) starts the locked auto-scroll of Windows' lists: the list scrolls by
     /// how far the pointer is above or below the spot of the click, until the next click or a key (Discord, 2026-12-01: "Apps should
@@ -16108,6 +16122,20 @@ enum HomeMove {
     PageDown,
 }
 
+/// Where a page `height` tall, scrolled to `at` (0 at its top, `-max` at its end), stands after one of these keys. A page keeps a strip
+/// of what was shown, so that the eye finds its place.
+fn page_key_offset(at: f32, height: f32, max: f32, step: HomeMove) -> f32 {
+    let page = (height * 0.9).max(1.);
+    let to = match step {
+        HomeMove::PageDown => at - page,
+        HomeMove::PageUp => at + page,
+        HomeMove::First => 0.,
+        HomeMove::Last => -max,
+        _ => at,
+    };
+    to.clamp(-max.max(0.), 0.)
+}
+
 /// Where Home, End, Page Up and Page Down go on Home, and the arrows (`home_step`): the first tile; the last; a page of `rows` rows up
 /// or down, by the same rule as the arrow key (the column kept where the row has it), stopping on the last or first row.
 fn home_jump(groups: &[(usize, usize)], at: Option<(usize, usize)>, step: HomeMove, rows: usize) -> Option<(usize, usize)> {
@@ -16379,6 +16407,18 @@ mod tile_tests {
         assert_eq!(home_page_rows(345., 56.), 4);
         assert_eq!(home_page_rows(345., 0.), 4, "a tile not drawn yet: the usual height");
         assert_eq!(home_page_rows(40., 56.), 1, "never less than a row");
+    }
+
+    #[test]
+    fn page_keys_scroll_a_page_without_a_list_and_stop_at_its_ends() {
+        use super::HomeMove::*;
+        use super::page_key_offset as to;
+        assert_eq!(to(0., 500., 1000., PageDown), -450.);
+        assert_eq!(to(-900., 500., 1000., PageDown), -1000.);
+        assert_eq!(to(-300., 500., 1000., PageUp), 0.);
+        assert_eq!(to(-300., 500., 1000., Last), -1000.);
+        assert_eq!(to(-300., 500., 1000., First), 0.);
+        assert_eq!(to(0., 500., 0., PageDown), 0., "a page that fits stays");
     }
 
     /// Letters typed on Home look a tile up by its name.
@@ -18342,13 +18382,13 @@ impl Render for FolderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| {
-                if this.bin_key_move(PAGE_STEP, false, cx) {
+                if this.page_key(HomeMove::PageDown, cx) || this.bin_key_move(PAGE_STEP, false, cx) {
                 } else if !this.home_arrow(HomeMove::PageDown, cx) {
                     this.key_move(PAGE_STEP, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| {
-                if this.bin_key_move(-PAGE_STEP, false, cx) {
+                if this.page_key(HomeMove::PageUp, cx) || this.bin_key_move(-PAGE_STEP, false, cx) {
                 } else if !this.home_arrow(HomeMove::PageUp, cx) {
                     this.key_move(-PAGE_STEP, cx)
                 }
@@ -18356,13 +18396,13 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| if !this.bin_key_move(PAGE_STEP, true, cx) { this.move_cursor(PAGE_STEP, true, cx) }))
             .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| if !this.bin_key_move(-PAGE_STEP, true, cx) { this.move_cursor(-PAGE_STEP, true, cx) }))
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| {
-                if this.bin_key_move(isize::MIN / 2, false, cx) {
+                if this.page_key(HomeMove::First, cx) || this.bin_key_move(isize::MIN / 2, false, cx) {
                 } else if !this.home_arrow(HomeMove::First, cx) {
                     this.key_move(isize::MIN / 2, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| {
-                if this.bin_key_move(isize::MAX / 2, false, cx) {
+                if this.page_key(HomeMove::Last, cx) || this.bin_key_move(isize::MAX / 2, false, cx) {
                 } else if !this.home_arrow(HomeMove::Last, cx) {
                     this.key_move(isize::MAX / 2, cx)
                 }
