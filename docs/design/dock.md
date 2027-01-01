@@ -1572,6 +1572,9 @@ The dock process is told to read the settings file again when any of these chang
   writes the settings: it only reads them.
 * It is a single instance of its own group (`rustyfiles-dock`: a named mutex and a named pipe). The pipe carries one-word lines:
   `ping`, `reload` (the settings file changed) and `stop` (undo everything and exit). A second `--dock` greets the first and ends.
+* `rustyfiles.exe --start` sends the running dock `--start`: Start opens on the monitor with the pointer, or closes when it is open
+  (`dock::toggle_start`, what a tap of the Windows key does). The new process ends at once, with exit code 0 when a dock took the
+  message and 1 when none runs. It is for a key of the user's own in a remote desktop or hotkey program (issue 8438).
 * It reads the settings file again when the main rustyfiles tells it a dock setting changed, and every 5 seconds when the file's
   modification time differs (hand edits). A file it cannot read right now is left alone, and the dock keeps the settings it has.
 * Resource use: the middle island repaints only when what it shows changed (about 26 of 28 task-list events in a minute change

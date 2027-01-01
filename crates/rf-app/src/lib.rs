@@ -1778,6 +1778,12 @@ pub fn main() {
     if snip::is_arg(std::env::args().nth(1).as_deref()) && snip::hand_over() {
         return;
     }
+    // `--start`: the running dock opens or closes its Start and this process ends (issue 8438). With no dock there is no Start to
+    // open: no window comes up instead, and the exit code 1 tells the script.
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(dock::control::START_ARG) {
+        std::process::exit(if dock::control::hand_over_start() { 0 } else { 1 });
+    }
     // A folder opened while rustyfiles already runs: handed over before anything else of the start is done (see `early_handover`)
     if early_handover() {
         return;
