@@ -697,6 +697,27 @@ fn edit_part(archive: &Path) -> io::Result<(PathBuf, fs::File)> {
     }
 }
 
+/// Waits until the finished part file is on the disk, so the rename over the archive cannot
+/// outrun its data (issue 9011). Opened for writing without truncating: the writers that made
+/// it have already closed it.
+fn sync_part(part: &Path) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).open(part)?.sync_all()
+}
+
+/// Waits until the rename itself is on the disk. Best effort, and only where a folder can be
+/// opened and synced: the edit has already succeeded, so a failure here changes nothing the
+/// caller can act on.
+fn sync_folder(archive: &Path) {
+    #[cfg(not(windows))]
+    if let Some(folder) = archive.parent() {
+        if let Ok(dir) = fs::File::open(folder) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(windows)]
+    let _ = archive;
+}
+
 /// Rewrites `archive` without the entries `removed` selects and with `items` appended.
 fn rewrite(
     archive: &Path,
@@ -763,10 +784,18 @@ fn rewrite(
                 let _ = fs::remove_file(&part);
                 bail!(crate::tr::tr("Arşiv değişti veya okunamıyor. Değişiklikler kaydedilmedi ({path})").replace("{path}", &archive.display().to_string()));
             }
+            // The rename can reach the disk before the new archive does: after a power cut the name was there
+            // and the file empty, with the old archive gone (issue 9011). Wait for the part file first, the
+            // way a settings save does (issue 8850).
+            if let Err(e) = sync_part(&part) {
+                let _ = fs::remove_file(&part);
+                return Err(anyhow::Error::new(e).context(crate::tr::tr("Arşiv güncellenemedi: {path}").replace("{path}", &archive.display().to_string())));
+            }
             if let Err(e) = fs::rename(&part, archive) {
                 let _ = fs::remove_file(&part);
                 return Err(anyhow::Error::new(e).context(crate::tr::tr("Arşiv güncellenemedi: {path}").replace("{path}", &archive.display().to_string())));
             }
+            sync_folder(archive);
             ctx.emit(true);
             Ok(Info { removed: n, mapped: mapped.get(), archive_bytes: fs::metadata(archive).map(|m| m.len()).unwrap_or(0) })
         }
@@ -2946,6 +2975,19 @@ mod tests {
             assert!(crate::needs_password(&arch).unwrap());
             let _ = fs::remove_dir_all(&out);
         }
+    }
+
+    /// Issue 9011: the finished part file is synced before it takes the archive's place, and
+    /// syncing it does not change its bytes.
+    #[test]
+    fn syncing_the_part_file_keeps_its_bytes() {
+        let out = tmp("sync");
+        let part = out.join("a.zip.part");
+        fs::write(&part, b"finished archive").unwrap();
+        sync_part(&part).unwrap();
+        assert_eq!(fs::read(&part).unwrap(), b"finished archive");
+        sync_folder(&out.join("a.zip"));
+        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]
