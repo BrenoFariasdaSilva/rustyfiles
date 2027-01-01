@@ -3879,6 +3879,14 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Menünün üstündeki simge düğmeleri (kes, kopyala, yapıştır, yeniden adlandır, sil…) gösterilmez; bu komutlar menünün başında adları ve kısayollarıyla satır olarak listelenir.")),
         sw("quick-rows", p, s.menu.quick_as_rows, |s, v| s.menu.quick_as_rows = v),
     ));
+    // short names under the menu's top icon row (issue 8744)
+    v.push(card(
+        p,
+        L::CaseSensitive,
+        t!("Menü simge düğmelerinin altında adlar"),
+        Some(t!("Menünün üstündeki simge düğmelerinin (kes, kopyala, yapıştır, yeniden adlandır, sil…) altında kısa adlarını gösterir. \"Simge düğmeleri yerine satırlar\" ya da \"Her zaman klasik tarzda menü (rustyfiles)\" açıkken etkisi yoktur.")),
+        sw("quick-labels", p, s.menu.quick_labels, |s, v| s.menu.quick_labels = v),
+    ));
     v.push(card(
         p,
         L::SquareArrowOutUpRight,

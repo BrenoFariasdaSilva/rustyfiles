@@ -988,6 +988,10 @@ pub struct MenuPrefs {
     /// ordinary rows with their names and keys at the top of the menu instead. Off. A user asked on 2026-12-14 to turn that row off
     /// ("not that useful to me") and for a longer menu.
     pub quick_as_rows: bool,
+    /// Short names under the quick icon buttons at the top of the menu (cut, copy, paste, rename, share, delete, properties). Off by
+    /// default so the compact icon-only row stays as it is; issue 8744 asked for it as an option. Has no effect when
+    /// `quick_as_rows` or `classic_style` replaces the icon row with ordinary menu rows.
+    pub quick_labels: bool,
     /// A program that puts the same command into Windows 11's new menu and into the classic one (NanaZip does) is listed once: with
     /// this on the classic entry is the one kept, else the new one, as Windows' own first menu shows it. A user on Discord,
     /// 2026-11-24: "Only one item should be present, and we need a switch to select the preference (classic vs. modern)".
@@ -1062,6 +1066,7 @@ impl Default for MenuPrefs {
             git_menu: true,
             shell_submenu: true,
             quick_as_rows: false,
+            quick_labels: false,
             prefer_classic_commands: false,
             program_commands: ProgramCommands::Both,
             hidden_commands: Vec::new(),
@@ -1089,6 +1094,11 @@ impl Default for MenuPrefs {
 impl MenuPrefs {
     pub fn effective_quick_as_rows(&self) -> bool {
         self.quick_as_rows || self.classic_style
+    }
+
+    /// Whether short names show under the quick icon row (issue 8744): off whenever the icon row is turned into ordinary rows.
+    pub fn effective_quick_labels(&self) -> bool {
+        self.quick_labels && !self.effective_quick_as_rows()
     }
 
     pub fn effective_inline_more(&self) -> bool {
@@ -5100,5 +5110,36 @@ mod menu_classic_style_tests {
         let text = toml::to_string_pretty(&s).unwrap();
         assert!(text.contains("classic_style = true"), "{text}");
         assert!(Settings::parse_lenient(&text).unwrap().menu.classic_style);
+    }
+}
+
+#[cfg(test)]
+mod menu_quick_labels_tests {
+    use super::{MenuPrefs, Settings};
+
+    #[test]
+    fn menu_quick_labels_defaults_off_and_loads_missing_key_as_off() {
+        let d = MenuPrefs::default();
+        assert!(!d.quick_labels, "names under menu icon buttons should be off by default");
+        assert!(!d.effective_quick_labels());
+
+        let old = Settings::parse_lenient("[menu]\nopen = true\n").unwrap();
+        assert!(!old.menu.quick_labels, "old settings without quick_labels should load as off");
+        assert!(!old.menu.effective_quick_labels());
+
+        let on = MenuPrefs { quick_labels: true, ..Default::default() };
+        assert!(on.effective_quick_labels());
+        let saved = toml::to_string_pretty(&Settings { menu: on, ..Default::default() }).unwrap();
+        assert!(saved.contains("quick_labels = true"), "{saved}");
+        assert!(Settings::parse_lenient(&saved).unwrap().menu.quick_labels);
+    }
+
+    #[test]
+    fn menu_quick_labels_has_no_effect_when_quick_buttons_are_rows() {
+        let as_rows = MenuPrefs { quick_labels: true, quick_as_rows: true, ..Default::default() };
+        assert!(!as_rows.effective_quick_labels(), "quick_as_rows removes the icon row");
+
+        let classic = MenuPrefs { quick_labels: true, classic_style: true, ..Default::default() };
+        assert!(!classic.effective_quick_labels(), "classic_style removes the icon row");
     }
 }
