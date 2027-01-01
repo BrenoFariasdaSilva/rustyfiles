@@ -284,7 +284,8 @@ fn md_lines(blocks: &[Block], pictures: &mut usize, tight: bool) -> Vec<String> 
         if lines.is_empty() {
             continue;
         }
-        if !out.is_empty() && !(tight && matches!(b, Block::List { .. })) {
+        // (a list in an item follows its text at once, but one that goes on at 3 would be read as more of that text)
+        if !out.is_empty() && !(tight && matches!(b, Block::List { ordered, start, .. } if !*ordered || *start == 1)) {
             out.push(String::new());
         }
         out.extend(lines);
@@ -585,6 +586,8 @@ impl DocxOut {
                     };
                     for item in items {
                         let mut first = true;
+                        // the number Word gives the next numbered list in this item
+                        let mut next = 1;
                         if item.is_empty() {
                             self.para(&[], &format!("<w:pStyle w:val=\"ListParagraph\"/><w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"{num_id}\"/></w:numPr>", depth.min(8)), false, out);
                         }
@@ -593,7 +596,12 @@ impl DocxOut {
                                 Block::Para(s) if first => {
                                     self.para(s, &format!("<w:pStyle w:val=\"ListParagraph\"/><w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"{num_id}\"/></w:numPr>", depth.min(8)), false, out);
                                 }
-                                Block::List { .. } => self.blocks(std::slice::from_ref(blk), indent, quote, Some((num_id, depth)), out),
+                                // (a number of its own, as in a list of bullets, so that it starts at its own start)
+                                Block::List { ordered: true, start, .. } if *start != next => self.blocks(std::slice::from_ref(blk), indent, quote, Some((1, depth)), out),
+                                Block::List { ordered, items, .. } => {
+                                    self.blocks(std::slice::from_ref(blk), indent, quote, Some((num_id, depth)), out);
+                                    next += if *ordered { items.len() as u32 } else { 0 };
+                                }
                                 other => {
                                     // (an item that begins with code, a picture or a table shows its bullet on a line of its own)
                                     if first {
@@ -1090,5 +1098,37 @@ mod tests {
             let look = |v: &[Span]| -> Vec<(char, bool, bool)> { v.iter().flat_map(|s| s.text.chars().filter(|c| *c != ' ').map(|c| (c, s.bold, s.italic)).collect::<Vec<_>>()).collect() };
             assert_eq!(look(back), look(&spans), "{md}");
         }
+    }
+
+    /// A numbered list in an item that goes on after a picture or a line of text (1, 2, a picture, 3).
+    #[test]
+    fn a_numbered_list_in_an_item_keeps_its_numbers() {
+        let para = |t: &str| Block::Para(vec![Span::plain(t)]);
+        let list = |start, texts: &[&str]| Block::List { ordered: true, start, items: texts.iter().map(|t| vec![para(t)]).collect() };
+        let doc = |inner: &[Block]| {
+            let items = vec![[&[para("Install")], inner].concat(), vec![para("End")]];
+            Document { blocks: vec![Block::List { ordered: true, start: 1, items }], ..Document::default() }
+        };
+        let goes_on = doc(&[list(1, &["Get", "Unzip"]), para("Look:"), list(3, &["Run"])]);
+        let md = markdown(&goes_on, &mut Vec::new());
+        assert_eq!(md, "1. Install\n   1. Get\n   2. Unzip\n\n   Look:\n\n   3. Run\n2. End\n");
+        assert_eq!(crate::doc_read::markdown(&md, None).blocks, goes_on.blocks);
+        // in Word: where each list begins, as the file is read back
+        fn starts(blocks: &[Block], out: &mut Vec<u32>) {
+            for b in blocks {
+                if let Block::List { start, items, .. } = b {
+                    out.push(*start);
+                    items.iter().for_each(|i| starts(i, out));
+                }
+            }
+        }
+        let in_word = |d: &Document| {
+            let mut out = Vec::new();
+            starts(&crate::doc_read::docx(&docx(d, &mut Vec::new()).unwrap()).unwrap().blocks, &mut out);
+            out
+        };
+        assert_eq!(in_word(&goes_on), [1, 1, 3, 2]);
+        assert_eq!(in_word(&doc(&[list(5, &["five", "six"])])), [1, 5]);
+        assert_eq!(in_word(&doc(&[list(1, &["a", "b"]), para("Or:"), list(1, &["c"])])), [1, 1, 1, 2]);
     }
 }
