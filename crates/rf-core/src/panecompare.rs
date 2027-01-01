@@ -286,18 +286,18 @@ pub(crate) fn content_pairs_with_keys(left: &[Item], right: &[Item], left_keys: 
         .collect()
 }
 
-/// Whether two readers give the same bytes. `cancelled` is asked between chunks; `None` when it said yes. `progress` gets the
+/// Whether two readers give the same bytes. `cancelled` is asked between reads; `None` when it said yes. `progress` gets the
 /// bytes read from each side since the last call.
 pub fn same_reader(a: &mut dyn Read, b: &mut dyn Read, progress: &mut dyn FnMut(u64), cancelled: &dyn Fn() -> bool) -> std::io::Result<Option<bool>> {
     const CHUNK: usize = 1 << 20;
     let mut x = vec![0u8; CHUNK];
     let mut y = vec![0u8; CHUNK];
     loop {
+        let Some(n) = fill(a, &mut x, cancelled)? else { return Ok(None) };
+        let Some(m) = fill(b, &mut y, cancelled)? else { return Ok(None) };
         if cancelled() {
             return Ok(None);
         }
-        let n = fill(a, &mut x)?;
-        let m = fill(b, &mut y)?;
         if n != m || x[..n] != y[..m] {
             return Ok(Some(false));
         }
@@ -310,9 +310,13 @@ pub fn same_reader(a: &mut dyn Read, b: &mut dyn Read, progress: &mut dyn FnMut(
 
 /// Reads until `buf` is full or the reader ends: a reader may give less than asked for before its end (a network file does),
 /// and the two sides' chunks must line up.
-fn fill(r: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
+fn fill(r: &mut dyn Read, buf: &mut [u8], cancelled: &dyn Fn() -> bool) -> std::io::Result<Option<usize>> {
     let mut n = 0;
     while n < buf.len() {
+        // Filling a single chunk can take hundreds of reads on a slow share.
+        if cancelled() {
+            return Ok(None);
+        }
         match r.read(&mut buf[n..]) {
             Ok(0) => break,
             Ok(k) => n += k,
@@ -320,14 +324,24 @@ fn fill(r: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
             Err(e) => return Err(e),
         }
     }
-    Ok(n)
+    Ok(Some(n))
 }
 
 /// Whether two files have the same contents (see [`same_reader`]). Files of other sizes are told apart without reading them.
 pub fn same_content(a: &Path, b: &Path, progress: &mut dyn FnMut(u64), cancelled: &dyn Fn() -> bool) -> std::io::Result<Option<bool>> {
+    if cancelled() {
+        return Ok(None);
+    }
     let mut fa = std::fs::File::open(a)?;
+    if cancelled() {
+        return Ok(None);
+    }
     let mut fb = std::fs::File::open(b)?;
-    if fa.metadata()?.len() != fb.metadata()?.len() {
+    let same_size = fa.metadata()?.len() == fb.metadata()?.len();
+    if cancelled() {
+        return Ok(None);
+    }
+    if !same_size {
         return Ok(Some(false));
     }
     same_reader(&mut fa, &mut fb, progress, cancelled)
@@ -531,6 +545,24 @@ mod tests {
     fn short_reads_do_not_make_equal_files_differ() {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i % 97) as u8).collect();
         assert_eq!(same_reader(&mut Trickle(&data), &mut &data[..], &mut |_| {}, &|| false).unwrap(), Some(true));
+    }
+
+    #[test]
+    fn cancelling_a_short_read_stops_before_the_next_read() {
+        let data = [0; 64];
+        let mut left = Trickle(&data);
+        let mut right = &data[..];
+        let asked = std::cell::Cell::new(false);
+        let answer = same_reader(&mut left, &mut right, &mut |_| panic!("unfinished chunk"), &|| asked.replace(true));
+        assert_eq!(answer.unwrap(), None);
+        assert_eq!(left.0.len(), data.len() - 7);
+        assert_eq!(right.len(), data.len());
+    }
+
+    #[test]
+    fn a_cancelled_comparison_does_not_open_the_next_pair() {
+        let missing = Path::new("");
+        assert_eq!(same_content(missing, missing, &mut |_| {}, &|| true).unwrap(), None);
     }
 
     #[test]
