@@ -600,6 +600,20 @@ fn sourced_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedIm
     }
 }
 
+/// Asks the shell for an icon, a few times more while it answers E_PENDING ("not ready yet"): another thread is just extracting the
+/// same icon (the dock and a folder ask for many at once), and the answer is there a moment later. A few short waits are worth more
+/// than a missing icon.
+fn once_ready<T>(mut ask: impl FnMut() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    const E_PENDING: windows::core::HRESULT = windows::core::HRESULT(0x8000000A_u32 as i32);
+    for _ in 0..8 {
+        match ask() {
+            Err(e) if e.code() == E_PENDING => std::thread::sleep(std::time::Duration::from_millis(25)),
+            other => return other,
+        }
+    }
+    ask()
+}
+
 /// The shell's picture for `path`: blocking, so only from a worker thread (see [`get_image`]).
 fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedImage> {
     if matches!(kind, Kind::Icon)
@@ -639,7 +653,7 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedImag
     // around its edges; it is asked at the next size icons are drawn at and brought down here with a proper filter (issue 253).
     let icon_px = icon_step(size);
     let icon_sz = SIZE { cx: icon_px as i32, cy: icon_px as i32 };
-    let get_icon = || unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) };
+    let get_icon = || once_ready(|| unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) });
     let get_thumb = || {
         if network && !folder { unkept_thumbnail(&factory, thumb_px) } else { unsafe { factory.GetImage(thumb_sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) } }
     };
@@ -2983,6 +2997,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(folder.data == icon.data, "the folder is not its plain icon");
         assert!(file.data == picture.data, "the file lost its picture");
+    }
+
+    #[test]
+    fn an_icon_that_is_not_ready_yet_is_asked_for_again() {
+        let pending = || windows::core::Error::from_hresult(windows::core::HRESULT(0x8000000A_u32 as i32));
+        let mut asked = 0;
+        let got = super::once_ready(|| {
+            asked += 1;
+            if asked < 3 { Err(pending()) } else { Ok(asked) }
+        });
+        assert_eq!(got.unwrap(), 3);
+        let mut asked = 0;
+        assert!(super::once_ready(|| -> windows::core::Result<()> { asked += 1; Err(pending()) }).is_err());
+        assert_eq!(asked, 9, "and not for ever");
+        let mut asked = 0;
+        assert!(super::once_ready(|| -> windows::core::Result<()> { asked += 1; Err(windows::core::Error::from_hresult(windows::core::HRESULT(-1))) }).is_err());
+        assert_eq!(asked, 1, "another error is final");
     }
 
     /// A desktop.ini in a folder that is neither read-only nor a system folder is not read, as the shell does not read it: the

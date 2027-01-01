@@ -156,28 +156,11 @@ fn out_of_its_box(img: &Bgra, icon: u32) -> Bgra {
 /// around it (see [`small_icon_in_a_box`]): the caller scales it to the size it needs. It is cut out of the picture:
 /// asked again for 48 px, the shell gives a smaller icon in a corner more often (see [`out_of_its_box`]).
 fn shell_icon(p: &Path, size: u32) -> anyhow::Result<Bgra> {
-    let img = ask_shell(p, size)?;
+    let img = crate::thumbs::get_image(p, size, Kind::Icon)?;
     // (the shell and this call both go by whether the program knows the display's scaling)
     let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
     let icon = boxed_icon_px(dpi);
     Ok(if small_icon_in_a_box(&img, icon) { out_of_its_box(&img, icon) } else { img })
-}
-
-/// The shell's icon for `p` at about `size` px, as the shell gives it. The shell answers E_PENDING ("not ready yet") when another
-/// thread is just extracting the same icon (the dock asks for many at once, and a program's icon can be asked for at two sizes); the
-/// answer is there a moment later, so a few short waits are worth more than a missing icon.
-fn ask_shell(p: &Path, size: u32) -> anyhow::Result<Bgra> {
-    const E_PENDING: i32 = 0x8000_000Au32 as i32;
-    let mut tries = 0;
-    loop {
-        match crate::thumbs::get_image(p, size, Kind::Icon) {
-            Err(e) if tries < 8 && e.downcast_ref::<windows::core::Error>().is_some_and(|w| w.code().0 == E_PENDING) => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            other => return other,
-        }
-    }
 }
 
 /// How long the shell may take for one icon before the dock gives up on this ask (it asks again later).
