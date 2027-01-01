@@ -29,9 +29,16 @@ fn ext_of(path: &Path) -> Option<String> {
     path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
 }
 
+/// Whether `path` can be opened without waiting: a named pipe called `a.png` waits for a program that writes into it, and two to four of
+/// them held every thumbnail worker until a restart (issue 9022).
+pub fn no_pipe(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() || m.is_dir())
+}
+
 /// The picture, turned the way its EXIF says, as RGBA.
 pub fn open_oriented(path: &Path) -> anyhow::Result<image::RgbaImage> {
     use image::ImageDecoder;
+    anyhow::ensure!(no_pipe(path), "not a file");
     let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     // (`from_decoder` sets the whole picture's memory aside from the header's numbers and asks no limit: a tiny file could ask for
@@ -379,6 +386,9 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
 }
 
 fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {
+    if !no_pipe(path) {
+        return None;
+    }
     let size = size.max(16);
     if let Some(img) = read_cached(root, path, size) {
         return Some(to_bgra(&fit(img, size)));
@@ -421,6 +431,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_pipe_with_a_picture_s_name_is_not_waited_for() {
+        let d = scratch("pipe");
+        assert!(Command::new("mkfifo").arg(d.join("a.png")).arg(d.join("a.cr2")).arg(d.join("a.cdr")).status().is_ok_and(|s| s.success()), "mkfifo is needed for this test");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = d.clone();
+        std::thread::spawn(move || {
+            let none = ["a.png", "a.cr2", "a.cdr"].iter().all(|n| thumbnail_in(&dir, &dir.join(n), 128).is_none());
+            tx.send(none && open_oriented(&dir.join("a.png")).is_err())
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(20)).expect("it waited for the pipe"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -5143,6 +5143,7 @@ pub mod look {
         /// the full picture. This was a stub that always failed, so the thumbnail stayed on screen stretched over
         /// the window. The decoders are the ones Linux thumbnails already use, with the EXIF turn applied.
         fn decode(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            anyhow::ensure!(crate::thumbnails::no_pipe(path), "not a file");
             if let Some(img) = crate::design::preview(path) {
                 let (width, height) = img.dimensions();
                 let frame = crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side.max(16)));
