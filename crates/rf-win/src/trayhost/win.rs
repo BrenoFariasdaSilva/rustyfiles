@@ -143,7 +143,7 @@ impl TrayFinder for Win32Finder {
 /// The first `Shell_TrayWnd` in z-order, without asking who owns it: the very call programs make (`FindWindow` by class, which stops
 /// at the first match inside the window manager instead of walking every top-level window and copying its class name; the tick asks
 /// every 250 ms).
-fn first_tray_hwnd() -> Option<isize> {
+pub(crate) fn first_tray_hwnd() -> Option<isize> {
     let h = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
     Some(h.0 as isize)
 }
@@ -262,6 +262,7 @@ impl Broadcast for Win32Broadcast {
             }
             let told = tell_message_only_windows(self.taskbar_created);
             log::info!("tray host: TaskbarCreated also sent to {told} message-only windows");
+            crate::dock::toolbar::tell_all_buttons_are_there();
         }
     }
 }

@@ -75,6 +75,20 @@ pub struct AddonInfo {
     /// Without it nothing is started: an add-on that does not know the argument would only open.
     #[serde(default)]
     pub uninstall: Option<String>,
+    /// The first version of it that knows [`AddonInfo::uninstall`]. An older installed one is removed without the argument, which it would
+    /// not understand (issue 7867). Without the field every version is taken to know it.
+    #[serde(default)]
+    pub uninstall_from: Option<String>,
+}
+
+impl AddonInfo {
+    /// The argument the installed version `have` is started with before Remove, when there is one and that version knows it. One word that
+    /// begins with `--`, never a command line.
+    pub fn undo_argument(&self, have: &str) -> Option<String> {
+        let arg = self.uninstall.as_deref().filter(|a| a.starts_with("--") && !a.contains(char::is_whitespace))?;
+        let knows = self.uninstall_from.as_deref().is_none_or(|from| !newer(from, have));
+        knows.then(|| arg.to_string())
+    }
 }
 
 /// Translated card texts for one locale in `addons.json` (issue 6538).
@@ -2018,6 +2032,15 @@ mod tests {
         assert_eq!(a.uninstall, None);
         let undo: Manifest = serde_json::from_str(r#"{"addons":[{"id":"x","name":"X","version":"1","license":"MIT","source":"s","uninstall":"--uninstall"}]}"#).unwrap();
         assert_eq!(undo.addons[0].uninstall.as_deref(), Some("--uninstall"));
+        // (an installed version from before the argument is not started with it, issue 7867)
+        let mut u = undo.addons[0].clone();
+        assert_eq!(u.undo_argument("0.1.0").as_deref(), Some("--uninstall"));
+        u.uninstall_from = Some("0.1.2".into());
+        assert_eq!(u.undo_argument("0.1.1"), None);
+        assert_eq!(u.undo_argument("0.1.2").as_deref(), Some("--uninstall"));
+        assert_eq!(u.undo_argument("0.2.0").as_deref(), Some("--uninstall"));
+        u.uninstall = Some("--uninstall now".into());
+        assert_eq!(u.undo_argument("0.2.0"), None);
     }
 
     #[test]
@@ -2034,7 +2057,7 @@ mod tests {
         let zip = tmp.join("demo.zip");
         rf_archive::compress(&[src.join("demo.exe")], &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
         let sha: String = Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, locales: Default::default(), screenshots: Vec::new(), uninstall: None };
+        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, locales: Default::default(), screenshots: Vec::new(), uninstall: None, uninstall_from: None };
         info.files.insert(arch().into(), FileRef { url: zip.display().to_string(), sha256: "00".into(), size: 0 });
         let err = install(&info, &|_, _| {}, &|| false).unwrap_err();
         assert!(err.contains("SHA-256"), "{err}");

@@ -9,6 +9,8 @@ use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface, Result};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Emoji = 1,
+    /// Voice typing (Win+H, issue 8314): the view between emoji and clipboard, as Explorer asks for it.
+    Dictation = 2,
     Clipboard = 3,
 }
 
@@ -16,6 +18,7 @@ impl View {
     pub const fn shortcut(self) -> &'static str {
         match self {
             Self::Emoji => "win+.",
+            Self::Dictation => "win+h",
             Self::Clipboard => "win+v",
         }
     }
@@ -92,29 +95,35 @@ pub fn next_keyboard_layout() -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList};
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     static LAST: AtomicU64 = AtomicU64::new(0);
     unsafe {
         let front = GetForegroundWindow();
         if front.0.is_null() {
             return false;
         }
-        let thread = GetWindowThreadProcessId(front, None);
+        let (target, thread) = foreground_target(front);
         let before = GetKeyboardLayout(thread).0 as isize;
         let now = GetTickCount64();
         let since_last = now.saturating_sub(LAST.swap(now, Ordering::Relaxed));
-        if !ask_next_layout(front) {
+        if !ask_next_layout(target) {
             return false;
         }
         if may_look_again(before, GetKeyboardLayoutList(None), since_last) {
             let front = front.0 as isize;
+            let target = target.0 as isize;
             let _ = std::thread::Builder::new().name("rf-layout".into()).spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(LAYOUT_LOOK_MS));
                 let front = HWND(front as *mut _);
+                let target = HWND(target as *mut _);
                 if GetForegroundWindow() != front || LAST.load(Ordering::Relaxed) != now || GetKeyboardLayout(thread).0 as isize != before {
                     return;
                 }
-                if !answers(front) {
+                if target != front && answers(front) {
+                    ask_next_layout(front);
+                    return;
+                }
+                if !answers(target) {
                     return;
                 }
                 if let Some(control) = standard_control_of(thread) {
@@ -123,6 +132,25 @@ pub fn next_keyboard_layout() -> bool {
             });
         }
         true
+    }
+}
+
+/// The focused child window (and its thread) when Windows reports one for the foreground window, else the foreground window itself.
+/// Matches how `rf_win::inputlang::of_foreground` finds the window that actually holds the keyboard layout.
+unsafe fn foreground_target(front: HWND) -> (HWND, u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId};
+    unsafe {
+        let fg_tid = GetWindowThreadProcessId(front, None);
+        if fg_tid == 0 {
+            return (front, 0);
+        }
+        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let focus = if GetGUIThreadInfo(fg_tid, &mut info).is_ok() && !info.hwndFocus.0.is_null() { info.hwndFocus } else { front };
+        let tid = match GetWindowThreadProcessId(focus, None) {
+            0 => fg_tid,
+            t => t,
+        };
+        (focus, tid)
     }
 }
 

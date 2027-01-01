@@ -24,6 +24,7 @@ const PASSING_MS: i64 = 5000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Visit {
+    #[serde(serialize_with = "rf_core::tags::path_as_text")]
     pub path: PathBuf,
     /// When it was last visited (ms since the Unix epoch).
     pub last_ms: i64,

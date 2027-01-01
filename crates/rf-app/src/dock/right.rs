@@ -235,7 +235,7 @@ impl RightIsland {
                 let changed = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut empty = 0u8;
+                        let mut empty: u8 = if prev.no_window { 2 } else { 0 };
                         loop {
                             if !flag.load(std::sync::atomic::Ordering::Relaxed) {
                                 return None;
@@ -245,17 +245,7 @@ impl RightIsland {
                             // readings in a row it is the desktop, and the IME's mode becomes "×", as on Windows' taskbar)
                             empty = if now.no_window { empty.saturating_add(1) } else { 0 };
                             now.no_window = empty >= 2;
-                            let same = now.no_window == prev.no_window
-                                && now.layouts == prev.layouts
-                                && now.methods == prev.methods
-                                && now.has_ime == prev.has_ime
-                                && ((now.code == prev.code
-                                    && now.ime == prev.ime
-                                    && now.mode == prev.mode
-                                    && now.ime_layout == prev.ime_layout
-                                    && now.tool == prev.tool)
-                                    || now.code.is_empty());
-                            if !same {
+                            if !language_poll_same(&prev, &now) {
                                 return Some(now);
                             }
                             timers.timer(if now.shown() { LANG_EVERY } else { LANG_IDLE }).await;
@@ -265,6 +255,8 @@ impl RightIsland {
                 let Some(now) = changed else { break };
                 let Ok(kept) = this.update(cx, |me, cx| me.set_language(now, cx)) else { break };
                 last = kept;
+                // Wait before polling again so a normalisation difference in `set_language` can never turn into a 0 ms spin (#8303).
+                cx.background_executor().timer(if last.shown() { LANG_EVERY } else { LANG_IDLE }).await;
             }
         })
     }
@@ -1186,6 +1178,22 @@ fn filled_bolt(color: Hsla, size: f32) -> gpui::AnyElement {
     .into_any_element()
 }
 
+/// Whether a polled reading `now` yields the same indicator state as `prev` after [`RightIsland::set_language`]
+/// applies its normalisation: an elevated or busy foreground window that cannot answer `WM_IME_CONTROL` returns an
+/// empty `ime` which `set_language` keeps as `prev.ime` (#7520, #8303), so treating it as changed would spin the poller.
+fn language_poll_same(prev: &rf_win::inputlang::Current, now: &rf_win::inputlang::Current) -> bool {
+    let ime_kept = RightIsland::ime_mode_kept(prev, now);
+    now.no_window == prev.no_window
+        && now.layouts == prev.layouts
+        && now.methods == prev.methods
+        && now.has_ime == prev.has_ime
+        && (now.code.is_empty()
+            || (now.code == prev.code
+                && now.ime_layout == prev.ime_layout
+                && now.tool == prev.tool
+                && (ime_kept || (now.ime == prev.ime && now.mode == prev.mode))))
+}
+
 /// Whether the right island needs continuous input-language polling: HyperIsland announces a switch, over a full-screen window
 /// too, or the button is there and no full-screen window hides it.
 fn language_poll_needed(mon: MonId, cx: &App) -> bool {
@@ -1331,8 +1339,7 @@ pub(super) fn show_desktop_on(cx: &App) -> bool {
 /// The "Show desktop" strip: a thin bar with a hairline on its left, as at the end of Windows' taskbar. A click minimizes every window
 /// and shows the desktop, the next one brings them back (Win+D's own toggle, `shell::keylayer`).
 fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> Stateful<Div> {
-    div()
-        .id("dock-show-desktop")
+    rf_ui::a11y::button(div().id("dock-show-desktop"), crate::t!("Masaüstünü göster"))
         .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k)).w(px((plan::SHOW_DESKTOP_W + plan::SIDE_PAD) * k)).mr(px(-plan::SIDE_PAD * k)).h(px(plan::BUTTON * k)))
         .when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)).h(px((plan::SHOW_DESKTOP_W + plan::SIDE_PAD) * k)).mb(px(-plan::SIDE_PAD * k)).w(px(plan::BUTTON * k)))
         .flex_shrink_0()
@@ -1376,8 +1383,11 @@ fn bell_button(pal: Palette, badge: Option<usize>, k: f32, on_click: impl Fn(&mu
     // the accent the app wears (Settings > Appearance moves it, and the Windows accent is the default) with the colour that goes on
     // it, as the dock's panels take their pair: `Look`'s two colours.
     let look = super::panel_parts::Look::of(pal);
-    div()
-        .id("dock-bell")
+    let label = match badge {
+        Some(count) => format!("{} ({})", crate::t!("Bildirimler"), badge_text(count)),
+        None => crate::t!("Bildirimler").to_string(),
+    };
+    rf_ui::a11y::button(div().id("dock-bell"), label)
         .relative()
         .size(px(plan::BUTTON * k))
         .flex()
@@ -2126,8 +2136,8 @@ impl Render for RightIsland {
         // the room kept so that 9:59 -> 10:00 does not move the island: that rest is left empty before the plate, not inside it)
         let clock_w = self.clock_measure.as_ref().map_or_else(|| self.clock_width(), |(_, _, _, w)| *w);
         let clock_rest = self.clock_width() - clock_w;
-        let clock = v_flex()
-            .id("dock-clock")
+        let clock_label = if self.lines.date.is_empty() { self.lines.time.clone() } else { format!("{} {}", self.lines.time, self.lines.date) };
+        let clock = rf_ui::a11y::toggle_button(v_flex().id("dock-clock"), clock_label, open == Some(super::panel::CALENDAR))
             // (the gap after the separator that follows the buttons; without buttons there is no separator)
             .when(!vertical, |d| d.ml(px((clock_rest + if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP }) * k)).w(px(clock_w * k)))
             .when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
@@ -2206,12 +2216,17 @@ impl Render for RightIsland {
                     Status::Volume => icon_button("dock-volume", volume_icon, pal, k).into_any_element(),
                     Status::Battery => battery_button(cx, pal, k),
                 };
+                let status_label = match which {
+                    Status::ImeMode if self.ime_off() => crate::t!("IME devre dışı").to_string(),
+                    Status::ImeMode => self.lang.mode.map_or_else(|| self.lang.ime.clone(), |m| super::island_menu::mode_name(m).to_string()),
+                    Status::Language if self.lang.ime_layout => self.lang.tool.as_ref().map_or_else(|| super::status_card::name(which).to_string(), |t| t.name.clone()),
+                    _ => super::status_card::name(which).to_string(),
+                };
                 row = row.child(
-                    div()
+                    rf_ui::a11y::toggle_button(div().id(("dock-status", i)), status_label, lit == Some(which))
                         .when(!vertical, |d| d.ml(px(if i == 0 { 0.0 } else { plan::RIGHT_GAP } * k))).when(vertical, |d| d.mt(px(if i == 0 { 0.0 } else { plan::RIGHT_GAP } * k)))
                         .when(dragged.is_some_and(|(w, _)| w == which), |d| d.opacity(0.35))
                         .when(lit == Some(which), |d| d.rounded(px(8. * k)).bg(hover))
-                        .id(("dock-status", i))
                         .on_hover(cx.listener(move |me, on: &bool, _, cx| me.own_hover(OwnTip::Status(which), *on, cx)))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, e: &MouseDownEvent, _, cx| {
                             super::tray_tip::press(cx);
@@ -2498,5 +2513,19 @@ mod tests {
         assert!(!RightIsland::ime_mode_kept(&prev, &desktop), "the desktop keeps its cross");
         let plain = rf_win::inputlang::Current { code: "ENG".into(), ..Default::default() };
         assert!(!RightIsland::ime_mode_kept(&prev, &plain), "a layout without an IME has no mode button");
+    }
+
+    #[test]
+    fn elevated_or_busy_ime_and_desktop_readings_do_not_spin_the_language_poller() {
+        let prev = rf_win::inputlang::Current { layouts: 2, methods: 2, has_ime: true, code: "CHS".into(), ime: "\u{4e2d}".into(), ime_layout: true, ..Default::default() };
+        let elevated = rf_win::inputlang::Current { ime: String::new(), ..prev.clone() };
+        assert!(super::language_poll_same(&prev, &elevated), "an elevated foreground window whose IME query fails matches prev");
+        let switched_ime = rf_win::inputlang::Current { ime: "\u{82f1}".into(), ..prev.clone() };
+        assert!(!super::language_poll_same(&prev, &switched_ime), "a real IME mode change still wakes the UI");
+        let switched_lang = rf_win::inputlang::Current { code: "ENG".into(), ime: String::new(), ime_layout: false, ..prev.clone() };
+        assert!(!super::language_poll_same(&prev, &switched_lang), "switching layout still wakes the UI");
+        let desktop_prev = rf_win::inputlang::Current { no_window: true, ime: String::new(), ..prev.clone() };
+        let desktop_now = rf_win::inputlang::Current { no_window: true, code: String::new(), ime: String::new(), ..prev.clone() };
+        assert!(super::language_poll_same(&desktop_prev, &desktop_now), "staying on the desktop does not re-trigger");
     }
 }

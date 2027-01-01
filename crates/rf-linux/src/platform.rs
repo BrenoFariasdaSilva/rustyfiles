@@ -1798,7 +1798,10 @@ pub mod fileactions {
             out.push(cmd("gsettings", &["set", "org.cinnamon.desktop.background", "picture-uri", &uri]));
         } else if named(&["mate"]) && has("gsettings") {
             out.push(cmd("gsettings", &["set", "org.mate.background", "picture-filename", &plain]));
-        } else if named(&["kde", "plasma"]) && has("qdbus") {
+        } else if named(&["kde", "plasma"])
+            // (Qt 6 has it under a name of its own, so a computer with Plasma 6 often has no `qdbus`, #8678)
+            && let Some(qdbus) = ["qdbus", "qdbus6", "qdbus-qt6"].into_iter().find(|p| has(p))
+        {
             // each desktop's background is its own plasma item: a script asks every one for its configuration.
             // The URI is percent-encoded, so no quote of the user's file name can end the script's string.
             let script = format!(
@@ -1811,7 +1814,10 @@ pub mod fileactions {
                 ),
                 uri
             );
-            out.push(cmd("qdbus", &["org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", &script]));
+            out.push(cmd(qdbus, &["org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", &script]));
+        } else if named(&["kde", "plasma"]) && has("plasma-apply-wallpaperimage") {
+            // Plasma's own tool, always there since 5.21; second, as it refuses a name with an apostrophe
+            out.push(cmd("plasma-apply-wallpaperimage", &[&plain]));
         } else if named(&["xfce", "xfce5"]) && has("xfconf-query") {
             out.push(cmd("xfconf-query", &["-c", "xfce4-desktop", "-p", "/backdrop/screen0/monitor0/workspace0/last-image", "-s", &plain]));
         } else if named(&["sway"]) && has("swaymsg") {
@@ -1834,6 +1840,23 @@ pub mod fileactions {
         out
     }
 
+    /// Xfce keeps a picture for every screen and workspace, under a name with the screen's own ("monitoreDP-1"): the command for each of
+    /// those that `listing` (`xfconf-query -l`) has. The one name it was sent to is of old versions, and nothing changed (#8679). With
+    /// none in the listing the command stays as it is. Pure.
+    fn for_every_xfce_screen(command: &WallpaperCommand, listing: &str) -> Vec<WallpaperCommand> {
+        let found: Vec<WallpaperCommand> = listing
+            .lines()
+            .map(str::trim)
+            .filter(|name| name.starts_with("/backdrop/") && name.ends_with("/last-image"))
+            .map(|name| WallpaperCommand {
+                program: command.program.clone(),
+                // (the name stands after "-p")
+                args: command.args.iter().enumerate().map(|(i, a)| if i > 0 && command.args[i - 1] == "-p" { name.to_string() } else { a.clone() }).collect(),
+            })
+            .collect();
+        if found.is_empty() { vec![command.clone()] } else { found }
+    }
+
     /// Puts `path` on the background with the first tool that works ([`wallpaper_commands`]). The picture must be a file of its
     /// own: a picture inside an archive is extracted by the app before this is called.
     pub fn set_wallpaper(path: &Path) -> anyhow::Result<()> {
@@ -1845,7 +1868,13 @@ pub mod fileactions {
             std::env::var("XDG_SESSION_DESKTOP").ok().as_deref(),
             std::env::var("DESKTOP_SESSION").ok().as_deref(),
         );
-        let commands = wallpaper_commands(path, &desktops, &crate::on_path);
+        let mut commands = wallpaper_commands(path, &desktops, &crate::on_path);
+        if let [c] = &commands[..]
+            && c.program == "xfconf-query"
+            && let Ok(out) = std::process::Command::new(&c.program).args(["-c", "xfce4-desktop", "-l"]).output()
+        {
+            commands = for_every_xfce_screen(c, &String::from_utf8_lossy(&out.stdout));
+        }
         if commands.is_empty() {
             anyhow::bail!(
                 "no program here sets the wallpaper (desktop: {})",
@@ -1982,6 +2011,19 @@ pub mod fileactions {
         }
 
         #[test]
+        fn plasma_6_is_asked_through_the_tools_it_has() {
+            let p = Path::new("/tmp/a b.png");
+            for tool in [&["qdbus6", "feh"], &["qdbus-qt6", "feh"]] {
+                let cmds = wallpaper_commands(p, &["kde".into()], &tools(tool));
+                assert_eq!(cmds.len(), 1);
+                assert_eq!(cmds[0].program, tool[0]);
+                assert!(cmds[0].args.last().unwrap().contains("file:///tmp/a%20b.png"));
+            }
+            let own = wallpaper_commands(p, &["kde".into()], &tools(&["plasma-apply-wallpaperimage", "feh"]));
+            assert_eq!((own.len(), own[0].program.as_str(), argv(&own[0])), (1, "plasma-apply-wallpaperimage", vec!["/tmp/a b.png"]));
+        }
+
+        #[test]
         fn the_desktops_own_tool_wins_and_a_missing_one_falls_back() {
             let p = Path::new("/tmp/a.png");
             let own = wallpaper_commands(p, &["sway".into()], &tools(&["swaymsg", "feh"]));
@@ -1990,6 +2032,21 @@ pub mod fileactions {
             assert_eq!(argv(&own[0])[..3], ["output", "*", "bg"]);
             let fallback = wallpaper_commands(p, &["sway".into()], &tools(&["feh"]));
             assert_eq!(fallback[0].program, "feh");
+        }
+
+        #[test]
+        fn xfce_gets_the_picture_on_every_screen_and_workspace() {
+            // (a picture can lie in a folder that is called like the setting)
+            let picture = Path::new("/backdrop/sea.png");
+            let cmds = wallpaper_commands(picture, &["xfce".into()], &tools(&["xfconf-query", "feh"]));
+            let [one] = &cmds[..] else { panic!("{cmds:?}") };
+            let listing = "/backdrop/screen0/monitoreDP-1/workspace0/color-style\n/backdrop/screen0/monitoreDP-1/workspace0/last-image\n\
+                /backdrop/screen0/monitorHDMI-1/workspace0/last-image\n/desktop-icons/style\n";
+            let all = for_every_xfce_screen(one, listing);
+            let names: Vec<&str> = all.iter().map(|c| argv(c)[3]).collect();
+            assert_eq!(names, ["/backdrop/screen0/monitoreDP-1/workspace0/last-image", "/backdrop/screen0/monitorHDMI-1/workspace0/last-image"]);
+            assert!(all.iter().all(|c| c.program == "xfconf-query" && argv(c)[4..] == ["-s", "/backdrop/sea.png"]), "{all:?}");
+            assert_eq!(for_every_xfce_screen(one, "/desktop-icons/style\n"), cmds, "nothing listed: as before");
         }
 
         #[test]
@@ -2045,6 +2102,8 @@ pub mod fileinfo {
             accessed_ms: ms(meta.accessed()),
             // (Properties reads the program from here, as on Windows; a folder has none)
             opens_with: if is_dir { None } else { opens_with(path) },
+            // (the boxes of Properties' Attributes: Read-only from the permissions, Hidden from a dot in the name)
+            attrs: crate::fileattrs::of(path, &meta),
             ..Default::default()
         })
     }
@@ -2069,7 +2128,9 @@ pub mod fileinfo {
     pub fn mark_downloaded(_path: &Path, _from: &str) -> std::io::Result<()> { Ok(()) }
     pub fn unblock(_path: &Path) -> std::io::Result<()> { Ok(()) }
     pub fn set_flags(_path: &Path, _readonly: Option<bool>, _hidden: Option<bool>) -> std::io::Result<()> { Ok(()) }
-    pub fn set_attrs(_path: &Path, _set: u32, _clear: u32) -> std::io::Result<()> { Ok(()) }
+    /// Read-only is the write permission of a file; Hidden, System and Archive cannot be kept here (see `fileattrs`).
+    pub fn set_attrs(path: &Path, set: u32, clear: u32) -> std::io::Result<()> { crate::fileattrs::set(path, set, clear) }
+    pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> bool) -> std::io::Result<usize> { crate::fileattrs::set_tree(dir, set, clear, cancel) }
     /// The two dates Properties can change (issue 1301). `None`: that one is left as it is.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct Dates {
@@ -2086,7 +2147,6 @@ pub mod fileinfo {
         }
         Ok(was)
     }
-    pub fn set_attrs_tree(_dir: &Path, _set: u32, _clear: u32, _cancel: &dyn Fn() -> bool) -> std::io::Result<usize> { Ok(0) }
     pub fn set_compressed(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn volume_caps(_path: &Path) -> (bool, bool) { (false, false) }
@@ -4697,7 +4757,26 @@ pub mod listing {
         }
     }
 
-    pub(crate) fn entry_from(name: &str, meta: &std::fs::Metadata, link: bool) -> Entry {
+    /// The name to show for `real_name`. A byte that is not text shows as `\u{FFFD}` and its code (`men\u{FFFD}FC.txt`): the list keeps
+    /// the selection by name, so two such files must not look the same, or a delete would take the wrong one.
+    fn shown_name(real_name: &std::ffi::OsStr) -> std::borrow::Cow<'_, str> {
+        use std::fmt::Write as _;
+        if let Some(text) = real_name.to_str() {
+            return text.into();
+        }
+        let mut shown = String::new();
+        for part in real_name.as_encoded_bytes().utf8_chunks() {
+            shown.push_str(part.valid());
+            for byte in part.invalid() {
+                let _ = write!(shown, "{}{byte:02X}", char::REPLACEMENT_CHARACTER);
+            }
+        }
+        shown.into()
+    }
+
+    pub(crate) fn entry_from(real_name: impl AsRef<std::ffi::OsStr>, meta: &std::fs::Metadata, link: bool) -> Entry {
+        let real_name = real_name.as_ref();
+        let name = shown_name(real_name);
         let is_dir = meta.is_dir();
         let kind = if is_dir { EntryKind::Dir } else { EntryKind::File };
         let to_ms = |t: std::io::Result<std::time::SystemTime>| -> i64 {
@@ -4710,7 +4789,7 @@ pub mod listing {
         if meta.permissions().readonly() { attrs |= rf_core::entry::attrs::READONLY; }
         if link { attrs |= rf_core::entry::attrs::REPARSE_POINT; }
         let mut e = Entry::new(
-            name,
+            &name,
             kind,
             if is_dir { 0 } else { meta.len() },
             to_ms(meta.modified()),
@@ -4721,6 +4800,9 @@ pub mod listing {
         // (the same metadata read as the size: issue 4512)
         use std::os::unix::fs::PermissionsExt as _;
         e.executable = meta.permissions().mode() & 0o111 != 0;
+        if matches!(name, std::borrow::Cow::Owned(_)) {
+            e.real_name = Some(real_name.to_os_string().into());
+        }
         e
     }
 
@@ -4753,7 +4835,7 @@ pub mod listing {
                 return Err(ListError::Cancelled);
             }
             let Ok(de) = item else { continue };
-            let name = de.file_name().to_string_lossy().into_owned();
+            let name = de.file_name();
             let link = de.file_type().map_or(false, |ft| ft.is_symlink());
             // On Unix `DirEntry::metadata()` calls `lstat` and never follows symlinks, so a symlink to a folder
             // had `is_dir() == false` and opened via `xdg-open` instead of navigating inside rustyfiles. Follow
@@ -4772,6 +4854,11 @@ pub mod listing {
     }
 
     pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
+        // The watcher tells names as text. One that was not text does not say which file it is: the folder is listed again instead,
+        // or a file that changed would leave the list.
+        if name.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(ListError::InvalidName);
+        }
         let path = dir.join(name);
         let link = std::fs::symlink_metadata(&path).map_or(false, |m| m.file_type().is_symlink());
         match std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path)) {
@@ -4779,6 +4866,32 @@ pub mod listing {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(map_err(e)),
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn files_whose_names_are_not_text_are_found_again() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = std::env::temp_dir().join(format!("rf-listing-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [&b"caf\xe9.txt"[..], b"caf\xe8.txt", "café.txt".as_bytes()] {
+            std::fs::write(dir.join(std::ffi::OsStr::from_bytes(name)), name).unwrap();
+        }
+        let mut entries = Vec::new();
+        list_dir(&dir, 100, &|| false, &mut |b| entries.extend(b)).unwrap();
+        let mut names: Vec<&str> = entries.iter().map(|e| &*e.name).collect();
+        names.sort();
+        assert_eq!(names, ["café.txt", "caf\u{FFFD}E8.txt", "caf\u{FFFD}E9.txt"], "two files never have the same name in the list");
+        for e in &entries {
+            let path = e.path_in(&dir);
+            assert_eq!(std::fs::read(&path).unwrap(), path.file_name().unwrap().as_bytes(), "{path:?}");
+            assert_eq!(e.real_name.is_some(), &*e.name != "café.txt");
+            assert_eq!(&*e.ext, "txt");
+        }
+        assert!(stat_entry(&dir, "caf\u{FFFD}.txt").is_err(), "the folder is listed again");
+        assert!(stat_entry(&dir, "café.txt").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(test)]
@@ -4918,6 +5031,14 @@ pub mod look {
         }
         /// Windows' codec reads these there; nothing here does.
         pub fn decode_jxl(_path: &Path, _max_side: u32) -> Result<Bgra, JxlProblem> { Err(JxlProblem::Unreadable) }
+
+        /// Pictures stand still here: there is never one.
+        pub enum Animation {}
+        impl Animation {
+            pub fn open(_path: &Path) -> Option<Self> { None }
+            pub fn expected(&self) -> usize { 0 }
+            pub fn frames(&self, _max_side: u32) -> impl Iterator<Item = (Bgra, u32)> + use<> { std::iter::empty() }
+        }
 
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
@@ -5204,6 +5325,17 @@ pub mod openrules {
     pub fn open_in_order(path: &Path, _key: rf_core::sort::SortKey, _ascending: bool) -> anyhow::Result<Opened> {
         open(path)
     }
+    /// [`open`], for a file opened outside a folder's list (quick search, DirectLook): it goes to the recent items, a program does not.
+    pub fn open_and_note(path: &Path) -> anyhow::Result<Opened> {
+        let opened = open(path)?;
+        let program = starts_directly(path) || rf_core::openrules::ext_of(path).is_some_and(|ext| rf_core::openrules::runs_by_itself(&ext));
+        if !program && !path.starts_with(std::env::temp_dir()) {
+            crate::recent::note(path);
+        }
+        Ok(opened)
+    }
+    /// Nothing to do here: "Open with" already records the file on Linux ([`open_in`], `openwith::invoke`).
+    pub fn note_opened(_path: &Path) {}
     /// Starts `program` with the file as its argument, in the file's folder (what "Open with" does for a program the user chose).
     /// The file goes over as one argument of its own, not through a quoted command line: a name may hold a quote.
     pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {
@@ -7273,6 +7405,7 @@ pub mod window {
     pub fn set_app_id(_id: &str) {}
     pub fn set_rounded_no_border(_hwnd: isize) {}
     pub fn set_no_transitions(_hwnd: isize) {}
+    pub fn set_title(_hwnd: isize, _title: &str) {}
     pub fn set_border_color(_hwnd: isize, _colorref: u32) {}
     pub fn set_dark_mode(_hwnd: isize, _dark: bool) {}
     // Linux stub for the Windows-only no-activate click handling; there is no activation to suppress here.
@@ -7306,4 +7439,5 @@ pub mod window {
     pub fn scale_at_screen(_x: i32, _y: i32) -> f32 { 1.0 }
     pub fn raise_no_activate(_hwnd: isize) {}
     pub fn root_window_at_screen_excluding(_x: i32, _y: i32, _skip: isize) -> isize { 0 }
+    pub fn in_sight(_hwnd: isize) -> bool { true }
 }

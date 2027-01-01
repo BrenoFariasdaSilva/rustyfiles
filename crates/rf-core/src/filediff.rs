@@ -269,7 +269,8 @@ pub fn copy_block(left: &str, right: &str, d: &LineDiff, block: usize, from: Sid
     let ending = line_ending(if target_text.contains('\n') { target_text } else { source_text });
     let mut out = lines.join(ending);
     let last_break = if target_text.is_empty() { source_text.ends_with('\n') } else { target_text.ends_with('\n') };
-    if last_break && !lines.is_empty() {
+    // Without a break of its own, a final empty line disappears when the file is read again.
+    if !lines.is_empty() && (last_break || lines.last() == Some(&"")) {
         out.push_str(ending);
     }
     Some(out)
@@ -602,6 +603,13 @@ mod tests {
         assert_eq!(copy("", "x\r\ny\r\n", 0, Side::Right).unwrap(), "x\r\ny\r\n");
         // nor has a text of one line with no break: the copied lines' ending joins them, and no last break is added
         assert_eq!(copy("a\r\nb\r\n", "a", 0, Side::Left).unwrap(), "a\r\nb");
+    }
+
+    #[test]
+    fn copying_a_blank_line_at_the_end_keeps_it() {
+        assert_eq!(copy("a\n\n", "a", 0, Side::Left).unwrap(), "a\n\n");
+        assert_eq!(copy("a\r\nb", "a\n\n", 0, Side::Right).unwrap(), "a\r\n\r\n");
+        assert_eq!(copy("\n", "b", 0, Side::Left).unwrap(), "\n");
     }
 
     #[test]

@@ -793,11 +793,17 @@ impl MenuView {
             (None, Some(g)) => Icon::new(g).size(icon::MD).text_color(text).into_any_element(),
             (None, None) => div().size(px(16.)).into_any_element(),
         };
-        h_flex()
-            .id(match id {
+        rf_ui::a11y::menu_item(
+            h_flex().id(match id {
                 RowId::Entry(s, e) => ElementId::from(("menu-entry", s * 1000 + e)),
                 RowId::Fixed(_) => ElementId::from(SharedString::from(format!("menu-fixed-{id:?}"))),
-            })
+            }),
+            label.clone(),
+            true,
+            None,
+            None,
+            hot,
+        )
             .h(px(model::ROW_H))
             .flex_shrink_0()
             .px(px(10.))

@@ -643,8 +643,7 @@ fn sheet_view(id: &'static str, text: &str, p: &Palette, window: &mut Window, cx
         let name = if sheet.name.is_empty() { format!("{}", i + 1) } else { sheet.name.clone() };
         let (chosen, scroll) = (chosen.clone(), scroll.clone());
         tabs = tabs.child(
-            div()
-                .id((id, 100 + i))
+            rf_ui::a11y::tab(div().id((id, 100 + i)), name.clone(), on)
                 .px_3()
                 .py_1()
                 .rounded(theme::RADIUS_SM)
@@ -818,6 +817,9 @@ fn is_text_like(e: &Entry) -> bool {
         lower.as_str(),
         "makefile"
             | "gnumakefile"
+            | "go.mod"
+            | "go.sum"
+            | "go.work"
             | "dockerfile"
             | "license"
             | "copying"
@@ -1871,8 +1873,7 @@ impl Preview {
             .gap_2()
             .items_center()
             .child(
-                div()
-                    .id("pl-toggle")
+                rf_ui::a11y::button(div().id("pl-toggle"), if playing { t!("Duraklat") } else { t!("Oynat") })
                     .size(px(32.))
                     .flex_shrink_0()
                     .flex()
@@ -2914,8 +2915,7 @@ impl Preview {
             .border_color(p.divider)
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().text_color(p.text_secondary).child(label))
             .child(
-                div()
-                    .id("pair-compare")
+                rf_ui::a11y::button(div().id("pair-compare"), words)
                     .flex_shrink_0()
                     .px_3()
                     .py(px(2.))
@@ -3136,8 +3136,7 @@ impl Preview {
                     .child(div().max_w(px(150.)).overflow_hidden().whitespace_nowrap().text_xs().text_color(p.text_secondary).child(crate::rtl::display_text(&name)))
                     .when(self.peek_click.is_some(), |d| {
                         d.child(
-                            div()
-                                .id("pv-peek-close")
+                            rf_ui::a11y::button(div().id("pv-peek-close"), t!("Kapat"))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(p.pressed))
                                 .child(Icon::new(L::X).size(icon::XS).text_color(p.text_secondary))
@@ -3274,8 +3273,7 @@ impl Preview {
             let asked = self.folder_size.as_ref().is_some_and(|(fp, _)| *fp == path);
             (cx.global::<crate::settings::Settings>().preview_folder_size_on_request && !asked && crate::archive_view::folder_has_size(&path)).then(|| {
                 let path2 = path.clone();
-                div()
-                    .id("folder-size-btn")
+                rf_ui::a11y::button(div().id("folder-size-btn"), t!("Boyutu hesapla"))
                     .px_3()
                     .py_1p5()
                     .rounded(theme::RADIUS_SM)
@@ -3293,8 +3291,7 @@ impl Preview {
         } else {
             let path2 = path.clone();
             Some(
-                div()
-                    .id("hash-btn")
+                rf_ui::a11y::button(div().id("hash-btn"), t!("Hash hesapla (MD5, SHA…)"))
                     .px_3()
                     .py_1p5()
                     .rounded(theme::RADIUS_SM)
@@ -3581,7 +3578,7 @@ mod tests {
     #[test]
     fn common_extensionless_text_files_are_text_like() {
         let entry = |name: &str| rf_core::Entry::new(name, rf_core::EntryKind::File, 256, 0, 0, 0);
-        for name in ["Makefile", "Dockerfile", "LICENSE", "README", ".bashrc", ".gitconfig", "hosts"] {
+        for name in ["Makefile", "go.mod", "Dockerfile", "LICENSE", "README", ".bashrc", ".gitconfig", "hosts"] {
             assert!(super::is_text_like(&entry(name)), "expected {name} to preview as text");
         }
         assert!(!super::is_text_like(&entry("archive.zip")));

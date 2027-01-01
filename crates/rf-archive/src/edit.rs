@@ -56,7 +56,7 @@ pub fn is_editable(path: &Path) -> bool {
     if volume::split_number(&name).is_some() {
         return false;
     }
-    matches!(kind_of(path), Some(Kind::Zip | Kind::SevenZ | Kind::Tar | Kind::TarGz | Kind::TarZst | Kind::TarXz | Kind::TarBz2))
+    matches!(super::named_kind(path), Some(Kind::Zip | Kind::SevenZ | Kind::Tar | Kind::TarGz | Kind::TarZst | Kind::TarXz | Kind::TarBz2))
 }
 
 /// Canonical form of an inner path: `/` separated, no empty / `.` components, no edge slashes.

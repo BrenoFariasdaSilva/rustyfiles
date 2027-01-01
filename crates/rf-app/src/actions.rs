@@ -308,8 +308,8 @@ fn own_deleting_keys(cx: &App) -> Vec<String> {
 }
 
 /// Whether the user gave Backspace alone to a command: it then goes neither back nor to the folder above.
-pub(crate) fn backspace_is_taken(cx: &App) -> bool {
-    own_deleting_keys(cx).iter().any(|k| k == "backspace")
+pub(crate) fn backspace_is_taken(s: &crate::settings::Settings) -> bool {
+    s.keybindings.pairs().any(|(keys, _)| keys == "backspace")
 }
 
 /// "rustyfiles::DuplicateItems" → "DuplicateItems" (settings.toml may hold either).

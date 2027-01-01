@@ -1067,6 +1067,8 @@ pub struct Workspace {
     glass_hwnd: isize,
     glass_dark: Option<bool>,
     glass_failed: bool,
+    /// [`crate::glass::times_chosen`] when this window last looked.
+    glass_chosen_seen: u32,
     /// The engine has drawn this window's glass and the window is see-through now. Until then it keeps its Mica: a transparent window
     /// with nothing behind it shows the desktop through the palette's translucent layers.
     glass_shown: bool,
@@ -1130,6 +1132,10 @@ pub struct Workspace {
     narrow_sidebar_open: bool,
     rail_peek_closing: bool,
     rail_peek_serial: u64,
+    /// How much of it was out (see [`rail_peek_shown`]) when its last way began, and when that was: a pointer that turns on the way
+    /// turns the sidebar where it is.
+    rail_peek_from: f32,
+    rail_peek_since: std::time::Instant,
     /// The pointer is on the rail, and where it has been resting: the full sidebar opens only once it rests there (the Dock's rule,
     /// `rf_win::dock::thin::Intent`), not for a pointer passing over the rail on its way to the list.
     rail_hovering: bool,
@@ -1196,6 +1202,8 @@ pub struct Workspace {
     tab_pane_card: Option<PaneCard>,
     tab_card_wait: Option<u64>,
     tab_card_serial: u64,
+    /// When the card's last way (out or back) began.
+    tab_card_since: std::time::Instant,
     /// The list of the tabs of "Next / Previous tab in recently used order", from the first press until its keys are let go.
     recent_list: Option<crate::recent_tab_list::RecentTabList>,
     /// The button of the last press of the mouse, when it picked a tab in that list or closed the list from outside. The list is gone
@@ -2188,7 +2196,8 @@ pub(crate) fn selection_for(p: &Path) -> Option<(Location, String)> {
 
 /// What a launch message opens: a folder (or Home), and maybe a name to select there.
 pub fn parse_launch(msg: &str) -> (Location, Option<String>) {
-    let m = msg.trim();
+    // (plain spaces only, see `trim_arg`: a folder's name can be a no-break space)
+    let m = msg.trim_matches(|c: char| c.is_ascii_whitespace());
     let m = if m == WIN_E_ARG { win_e_place() } else { m };
     if let Some(rest) = m.strip_prefix(SHELL_PREFIX) {
         let (parsing, name) = rest.split_once('\t').unwrap_or((rest, ""));
@@ -3376,22 +3385,30 @@ const PANE_CARD_DELAY_MS: u64 = 250;
 const PANE_CARD_H: f32 = 26.;
 
 /// The card under a dual-pane tab (Settings → "dual_pane_tab_card"): the tab it is for (its left pane's entity), whether it is open
-/// or folding away, whether it folds out (it does not when it moves over from the tab beside), and a serial for its animation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// or folding away, how much of it was there when that began (0 to 1: nothing moves in a card that opens from 1), and a serial for
+/// its animation.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct PaneCard {
     tab: u64,
     open: bool,
-    grow: bool,
+    from: f32,
     serial: u64,
 }
 
-/// The card after the pointer came onto (`on`) or left `tab`. A card that is showing, or still folding away, moves to the tab the
-/// pointer came onto as it is, without folding out again; leaving the tab whose card is open folds it away; anything else leaves it.
-fn pane_card_on_hover(card: Option<PaneCard>, tab: u64, on: bool, serial: u64) -> Option<PaneCard> {
+impl PaneCard {
+    /// How much of the card is there (0 to 1) at `t` (0 to 1) of its way.
+    fn shown(&self, t: f32) -> f32 {
+        self.from + (if self.open { 1. } else { 0. } - self.from) * ease_out_quint()(t.clamp(0., 1.))
+    }
+}
+
+/// The card after the pointer came onto (`on`) or left `tab`, `t` (0 to 1) into its last way. A card that is showing, or still
+/// folding away, moves to the tab the pointer came onto and goes on from where it is; leaving the tab whose card is open folds it
+/// away from where it is; anything else leaves it.
+fn pane_card_on_hover(card: Option<PaneCard>, t: f32, tab: u64, on: bool, serial: u64) -> Option<PaneCard> {
     match (card, on) {
-        (Some(_), true) => Some(PaneCard { tab, open: true, grow: false, serial }),
-        (None, true) => Some(PaneCard { tab, open: true, grow: true, serial }),
-        (Some(c), false) if c.tab == tab && c.open => Some(PaneCard { tab, open: false, grow: false, serial }),
+        (c, true) => Some(PaneCard { tab, open: true, from: c.map_or(0., |c| c.shown(t)), serial }),
+        (Some(c), false) if c.tab == tab && c.open => Some(PaneCard { tab, open: false, from: c.shown(t), serial }),
         (c, false) => c,
     }
 }
@@ -3420,17 +3437,14 @@ fn tab_pane_card(card: PaneCard, name: SharedString, tab_w: f32, tab_h: f32, p: 
     let animate = crate::settings::animations();
     let ms = std::time::Duration::from_millis(PANE_CARD_MS);
     let body: AnyElement = match (card.open, animate) {
-        (true, true) if card.grow => body
-            .with_animation(("tab-pane-card-in", card.serial), Animation::new(ms).with_easing(ease_out_quint()), |el, t| {
-                el.h(px(PANE_CARD_H * t)).opacity(t)
+        (true, true) if card.from >= 1. => body.into_any_element(),
+        (_, true) => body
+            .with_animation(("tab-pane-card-move", card.serial), Animation::new(ms), move |el, t| {
+                let shown = card.shown(t);
+                el.h(px(PANE_CARD_H * shown)).opacity(shown)
             })
             .into_any_element(),
-        (true, _) => body.into_any_element(),
-        (false, true) => body
-            .with_animation(("tab-pane-card-out", card.serial), Animation::new(ms).with_easing(ease_out_quint()), |el, t| {
-                el.h(px(PANE_CARD_H * (1. - t))).opacity(1. - t)
-            })
-            .into_any_element(),
+        (true, false) => body.into_any_element(),
         (false, false) => div().into_any_element(),
     };
     div().absolute().top(px(tab_h + 2.)).left_0().child(deferred(anchored().snap_to_window().child(body)))
@@ -3442,18 +3456,30 @@ mod pane_card_tests {
 
     #[test]
     fn the_card_folds_out_once_and_follows_the_pointer_along_the_tabs() {
-        let a = pane_card_on_hover(None, 1, true, 1);
-        assert_eq!(a, Some(PaneCard { tab: 1, open: true, grow: true, serial: 1 }), "from outside: it folds out");
+        let a = pane_card_on_hover(None, 1., 1, true, 1);
+        assert_eq!(a, Some(PaneCard { tab: 1, open: true, from: 0., serial: 1 }), "from outside: it folds out");
         // onto the tab beside it: the same card moves over without folding out again (no flicker)
-        let b = pane_card_on_hover(a, 2, true, 2);
-        assert_eq!(b, Some(PaneCard { tab: 2, open: true, grow: false, serial: 2 }));
+        let b = pane_card_on_hover(a, 1., 2, true, 2);
+        assert_eq!(b, Some(PaneCard { tab: 2, open: true, from: 1., serial: 2 }));
         // the late "left" of the first tab changes nothing
-        assert_eq!(pane_card_on_hover(b, 1, false, 3), b);
-        // leaving the tab whose card is open folds it away; coming back while it folds takes it up again at once
-        let closing = pane_card_on_hover(b, 2, false, 4);
-        assert_eq!(closing, Some(PaneCard { tab: 2, open: false, grow: false, serial: 4 }));
-        assert_eq!(pane_card_on_hover(closing, 3, true, 5), Some(PaneCard { tab: 3, open: true, grow: false, serial: 5 }));
-        assert_eq!(pane_card_on_hover(None, 3, false, 6), None, "no card: leaving opens none");
+        assert_eq!(pane_card_on_hover(b, 1., 1, false, 3), b);
+        // leaving the tab whose card is open folds it away; coming back at once takes it up again as it is
+        let closing = pane_card_on_hover(b, 1., 2, false, 4);
+        assert_eq!(closing, Some(PaneCard { tab: 2, open: false, from: 1., serial: 4 }));
+        assert_eq!(pane_card_on_hover(closing, 0., 3, true, 5), Some(PaneCard { tab: 3, open: true, from: 1., serial: 5 }));
+        assert_eq!(pane_card_on_hover(None, 1., 3, false, 6), None, "no card: leaving opens none");
+    }
+
+    #[test]
+    fn a_card_that_turns_on_the_way_goes_on_from_where_it_is() {
+        let out = pane_card_on_hover(None, 1., 1, true, 1).unwrap();
+        let part = out.shown(0.1);
+        assert!(part > 0. && part < 1.);
+        let back = pane_card_on_hover(Some(out), 0.1, 1, false, 2).unwrap();
+        assert_eq!((back.shown(0.), back.shown(1.)), (part, 0.), "left while it folds out");
+        let left = back.shown(0.1);
+        let again = pane_card_on_hover(Some(back), 0.1, 1, true, 3).unwrap();
+        assert_eq!((again.shown(0.), again.shown(1.)), (left, 1.), "back on the tab while it folds away");
     }
 }
 
@@ -3530,6 +3556,7 @@ impl Workspace {
     ) -> Self {
         // a press on a file leaves the window behind until it is not a drag, as in Explorer (issue 169)
         rf_win::press_activate::install(crate::look::window::hwnd_of(window));
+        rf_win::menu_theme::follow(crate::look::window::hwnd_of(window));
         // the portable copy: a taskbar pin of this window starts its launcher, which updates keep (issue 184)
         rf_win::portable::mark_window(crate::look::window::hwnd_of(window), crate::installer::window_app_id());
         if let Some(mut rx) = ipc {
@@ -3784,6 +3811,11 @@ impl Workspace {
                         this.rail_peek_closing = false;
                     }
                 }
+                if rail_stays_narrow(this.sidebar_rail, s.sidebar_rail_opens_on_hover) {
+                    this.rail_peek = [false; 2];
+                    this.rail_peek_open = false;
+                    this.rail_peek_closing = false;
+                }
                 this.sidebar_open = s.sidebar_open;
                 s.show_perf_info
             };
@@ -3812,7 +3844,7 @@ impl Workspace {
                 crate::settings::system_appearance_changed(dark);
                 crate::settings::follow_system_appearance(cx);
                 crate::icon_theme::clear_caches();
-                crate::image_cache::clear_for_pack_change(cx);
+                // (the pictures made stay, as with another theme in Settings: an icon pack's are kept per appearance)
                 crate::settings::prewarm_icon_pack(cx);
             }
             window.refresh();
@@ -3919,6 +3951,7 @@ impl Workspace {
             glass_hwnd: 0,
             glass_dark: None,
             glass_failed: false,
+            glass_chosen_seen: crate::glass::times_chosen(),
             glass_shown: false,
             glass_cloaked: false,
             glass_capture: rf_win::glass::CaptureMode::Off,
@@ -3957,6 +3990,8 @@ impl Workspace {
             narrow_sidebar_open: false,
             rail_peek_closing: false,
             rail_peek_serial: 0,
+            rail_peek_from: 0.,
+            rail_peek_since: std::time::Instant::now(),
             rail_hovering: false,
             rail_intent: rf_win::dock::thin::Intent::default(),
             preview_w: prefs.preview_width.clamp(PREVIEW_MIN, PREVIEW_MAX),
@@ -3994,6 +4029,7 @@ impl Workspace {
             tab_anim_serial: 0,
             asked_new_tab: false,
             tab_pane_card: None,
+            tab_card_since: std::time::Instant::now(),
             tab_card_wait: None,
             tab_card_serial: 0,
             recent_list: None,
@@ -4054,7 +4090,14 @@ impl Workspace {
                 let a = named.active.min(this.tabs.len() - 1);
                 this.activate(a, window, cx);
             }
+            // (two starts in a row ended soon after their tabs came back: Home, or no start would ever get past them, issue 8143.
+            // The tabs wait under Ctrl+Shift+T.)
+            (None, None) if prefs.startup == crate::settings::StartupPref::Continue && !prefs.session_tabs.is_empty() && crate::start_crashes::take() => {
+                this.closed.extend(prefs.session_tabs.iter().filter_map(|t| parse_location(t)));
+                this.open_tab(Location::Home, window, cx);
+            }
             (None, None) if prefs.startup == crate::settings::StartupPref::Continue && !prefs.session_tabs.is_empty() => {
+                crate::start_crashes::tabs_restored();
                 this.append_session_tabs(&prefs.session_tabs, &prefs.session_panes, window, cx);
                 this.apply_marks(0, &prefs.session_tab_marks);
                 // (a list of another length belongs to other tabs: these count from now)
@@ -4289,11 +4332,12 @@ impl Workspace {
             self.tab_card_wait = None;
         }
         self.tab_card_serial += 1;
-        let next = pane_card_on_hover(self.tab_pane_card, key, false, self.tab_card_serial);
+        let next = pane_card_on_hover(self.tab_pane_card, self.pane_card_time(), key, false, self.tab_card_serial);
         if next == self.tab_pane_card {
             return;
         }
         self.tab_pane_card = next;
+        self.tab_card_since = std::time::Instant::now();
         // (gone once it has folded away, unless the pointer came back to a tab meanwhile)
         let serial = self.tab_card_serial;
         cx.spawn(async move |this, cx| {
@@ -4309,9 +4353,15 @@ impl Workspace {
         cx.notify();
     }
 
+    /// How far (0 to 1) the card is on its last way.
+    fn pane_card_time(&self) -> f32 {
+        if crate::settings::animations() { self.tab_card_since.elapsed().as_secs_f32() * 1000. / PANE_CARD_MS as f32 } else { 1. }
+    }
+
     fn show_pane_card(&mut self, key: u64, cx: &mut Context<Self>) {
         self.tab_card_serial += 1;
-        self.tab_pane_card = pane_card_on_hover(self.tab_pane_card, key, true, self.tab_card_serial);
+        self.tab_pane_card = pane_card_on_hover(self.tab_pane_card, self.pane_card_time(), key, true, self.tab_card_serial);
+        self.tab_card_since = std::time::Instant::now();
         cx.notify();
     }
 
@@ -4404,6 +4454,7 @@ impl Workspace {
         }
         let places = cx.try_global::<SessionScrolls>().map(|s| s.0.clone()).unwrap_or_default();
         for v in self.tabs[start..].iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())) {
+            v.update(cx, |v, _| v.from_session = true);
             for place in &places {
                 v.update(cx, |v, _| v.put_at_place(place));
             }
@@ -4429,6 +4480,17 @@ impl Workspace {
         self.tabs[ix].left.update(cx, |v, _| v.dual = true);
         self.tabs[ix].right = Some(view);
         self.tabs[ix].right_active = active;
+    }
+
+    /// The panes in front share `room` px of the window's width: each hears what is not its own (`FolderView::set_beside`).
+    fn tell_panes_their_room(&self, room: f32, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active];
+        let s = cx.global::<crate::settings::Settings>();
+        let split = Some(s.dual_pane_split).filter(|v| v.is_finite()).map_or(0.5, |v| v.clamp(SPLIT_MIN, SPLIT_MAX));
+        let shares = if tab.right.is_some() && s.dual_pane_vertical { [split, 1. - split] } else { [1., 1.] };
+        for (view, share) in std::iter::once(&tab.left).chain(&tab.right).zip(shares) {
+            view.update(cx, |v, _| v.set_beside(px(self.viewport_w - room * share)));
+        }
     }
 
     /// The tab's text goes back where it was typed: the filter strip (opened again if another tab closed it) or the search box.
@@ -5141,7 +5203,11 @@ impl Workspace {
                 return; // Pickers and Settings stay single-pane (issues 281, 1005)
             }
             let view = self.new_view(loc, window, cx);
-            view.update(cx, |v, _| v.dual = true);
+            let left = self.tabs[ix].left.clone();
+            view.update(cx, |v, cx| {
+                v.dual = true;
+                v.start_from(&left, cx);
+            });
             self.tabs[ix].left.update(cx, |v, _| v.dual = true);
             self.tabs[ix].right = Some(view);
             self.tabs[ix].right_active = true;
@@ -6483,7 +6549,8 @@ impl Workspace {
 
     fn handle_parent_backspace(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         // (Backspace the user gave to a command of their own is that command's: issue 6080)
-        let enabled = cx.global::<crate::settings::Settings>().backspace_to_parent && !crate::actions::backspace_is_taken(cx);
+        let s = cx.global::<crate::settings::Settings>();
+        let enabled = s.backspace_to_parent && !crate::actions::backspace_is_taken(s);
         // Check the input before the delete action can change its value. Only the filter
         // and the focused file list may navigate; rename, address and search keep their keys.
         let recording = crate::keymap_editor::capturing(cx).is_some();
@@ -6902,11 +6969,11 @@ impl Workspace {
             self.activate(ix, window, cx);
             return;
         }
-        // Settings and the Recycle Bin in a tab of their own when the setting says so, unless the tab in front shows nothing to keep:
-        // Home, or one of the two pages (issue 386: "prevent the user from losing their current position")
-        if matches!(loc, Location::Settings | Location::RecycleBin)
+        // Settings, the Recycle Bin and hyperdownload's page (issue 8575) in a tab of their own when the setting says so, unless the tab
+        // in front shows nothing to keep: Home, or one of these pages (issue 386: "prevent the user from losing their current position")
+        if matches!(loc, Location::Settings | Location::RecycleBin | Location::Downloads)
             && cx.global::<crate::settings::Settings>().pages_in_new_tab
-            && !matches!(self.active_tab().read(cx).location(), Location::Home | Location::Settings | Location::RecycleBin)
+            && !matches!(self.active_tab().read(cx).location(), Location::Home | Location::Settings | Location::RecycleBin | Location::Downloads)
         {
             let (from, count) = (self.tabs[self.active].left.entity_id(), self.tabs.len());
             self.open_tab_beside(loc, None, true, window, cx);
@@ -7076,8 +7143,7 @@ impl Workspace {
             };
             let active = i == self.active;
             let pinned = tab.pinned;
-            let row = h_flex()
-                .id(("tab-dd-row", i))
+            let row = rf_ui::a11y::tab(h_flex().id(("tab-dd-row", i)), label.clone(), active)
                 .w_full()
                 .h(px(30.))
                 .px_2()
@@ -7101,8 +7167,7 @@ impl Workspace {
                 .when(active, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.text_secondary)))
                 .when(!pinned, |d| {
                     d.child(
-                        div()
-                            .id(("tab-dd-close", i))
+                        rf_ui::a11y::button(div().id(("tab-dd-close", i)), t!("Sekmeyi kapat"))
                             .size(px(22.))
                             .flex_shrink_0()
                             .flex()
@@ -7142,8 +7207,7 @@ impl Workspace {
                 });
             list = list.child(row);
         }
-        let new_row = h_flex()
-            .id("tab-dd-new")
+        let new_row = rf_ui::a11y::button(h_flex().id("tab-dd-new"), t!("Yeni sekme"))
             .w_full()
             .h(px(30.))
             .px_2()
@@ -8121,8 +8185,7 @@ impl Workspace {
                     .when_some(pane_card.zip(other_pane.clone()), |d, (card, name)| d.child(tab_pane_card(card, name, tab_w, tab_h, &p)))
                     .when_some(term_dir, |d, dir| {
                         d.child(
-                            div()
-                                .id(("tab-term", i))
+                            rf_ui::a11y::button(div().id(("tab-term", i)), t!("Terminalde aç"))
                                 .size(px(22.))
                                 .flex_shrink_0()
                                 .flex()
@@ -8150,8 +8213,7 @@ impl Workspace {
                         )
                     })
                     .when(close_buttons && !pinned, |d| d.child(
-                        div()
-                            .id(("tab-close", i))
+                        rf_ui::a11y::button(div().id(("tab-close", i)), t!("Sekmeyi kapat"))
                             .size(px(22.))
                             .flex_shrink_0()
                             .flex()
@@ -8352,13 +8414,18 @@ impl Workspace {
                 .text_color(p.text_secondary)
                 .hover(|s| s.bg(p.hover))
                 .child(new_tab_icon)
+                // Keep TitleBar's WindowControlArea::Drag from making "+" HTCAPTION on Windows, which opens the system menu on right-click.
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| this.open_new_tab(window, cx)))
                 // a right click lists every tab, to find one among many (discussion 1101): the tab search of Ctrl+Shift+A
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(
                     MouseButton::Right,
-                    cx.listener(|this, _, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx)),
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx);
+                    }),
                 )
         };
         // after the new tab has grown, the next "+" slides out from behind it
@@ -8796,8 +8863,7 @@ impl Workspace {
             })
             .when_some(term_dir.filter(|_| !collapsed), |d, dir| {
                 d.child(
-                    div()
-                        .id(("vtab-term", i))
+                    rf_ui::a11y::button(div().id(("vtab-term", i)), t!("Terminalde aç"))
                         .size(px(22.))
                         .flex_shrink_0()
                         .flex()
@@ -8823,8 +8889,7 @@ impl Workspace {
             })
             .when(close_buttons && !pinned && !collapsed, |d| {
                 d.child(
-                    div()
-                        .id(("vtab-close", i))
+                    rf_ui::a11y::button(div().id(("vtab-close", i)), t!("Sekmeyi kapat"))
                         .size(px(22.))
                         .flex_shrink_0()
                         .flex()
@@ -10147,8 +10212,7 @@ impl Workspace {
         };
         let focused = editing || searching;
         let chip = active_query.map(|q| {
-            h_flex()
-                .id("search-chip")
+            rf_ui::a11y::button(h_flex().id("search-chip"), t!("Aramayı düzenle"))
                 .when(!chrome.compact, |d| d.flex_shrink_0())
                 .when(chrome.compact, |d| d.flex_shrink(1.).min_w(px(44.)))
                 .max_w(px(220.))
@@ -10163,8 +10227,7 @@ impl Workspace {
                 .child(Icon::new(L::Search).size(icon::XS).text_color(p.accent))
                 .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(q))
                 .child(
-                    div()
-                        .id("search-chip-x")
+                    rf_ui::a11y::button(div().id("search-chip-x"), t!("Temizle"))
                         .size(px(22.))
                         .flex_shrink_0()
                         .flex()
@@ -10669,7 +10732,10 @@ impl Workspace {
                 // the devices nearby in one click, as the right-click menu's "Ferry ile gönder" (off unless asked for)
                 "ferry" => extra("ferry").then(|| drop("cb-ferry", L::Send, None, "Ferry ile gönder", ferry_sel, look("ferry"), cx, |_, _| crate::ctx_menu::BarMenu::Ferry).into_any_element()),
                 "delete" => on("delete").then(|| {
-                    cmd("cb-delete", L::Trash, "Sil  (Del)", movable_sel, look("delete"), cx, |this, w, cx| this.with_tab(cx, |v, cx| v.delete_selected(false, w, cx))).into_any_element()
+                    cmd("cb-delete", L::Trash, "Sil  (Del)", movable_sel, look("delete"), cx, |this, w, cx| {
+                        // (Shift held at the click deletes for good, as in the menu)
+                        this.with_tab(cx, |v, cx| v.delete_selected(w.modifiers().shift, w, cx))
+                    }).into_any_element()
                 }),
                 "props" => on("props").then(|| {
                     cmd("cb-props", L::Wrench, "Özellikler  (Alt+Enter)", in_folder, look("props"), cx, |this, _, cx| {
@@ -11164,7 +11230,10 @@ impl Workspace {
             .child(div().w(px(1.)).h(px(20.)).mx_1().flex_shrink_0().bg(p.divider))
             .child(div().text_xs().min_w_0().truncate().text_color(p.text_secondary).child(count))
             .children(st.status.as_ref().map(|(s, problem)| {
-                div().text_xs().min_w_0().ml_2().truncate().text_color(if *problem { p.danger } else { p.text_secondary }).child(s.clone())
+                // (cut short in a narrow window, and what it cuts is why something was not deleted: the pointer shows all of it)
+                let tip = SharedString::from(s.clone());
+                div().id("rb-status").text_xs().min_w_0().ml_2().truncate().text_color(if *problem { p.danger } else { p.text_secondary }).child(tip.clone())
+                    .tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx))
             }))
             .child(div().flex_1())
             .child(
@@ -11318,8 +11387,7 @@ impl Workspace {
             let cloud = loc.cloud_address().is_some();
             // (the one after the Home button is not part of the path: it stays an arrow; a tight row has no Home button)
             let slash = slashes && (tight || id != ("crumb-chev", 0));
-            div()
-                .id(id)
+            rf_ui::a11y::menu_button(div().id(id), dir.as_ref().map_or_else(|| t!("Sürücüler").to_string(), |d| d.display().to_string()), !cloud)
                 .h(px(CRUMB_H))
                 .flex()
                 .items_center()
@@ -11359,8 +11427,7 @@ impl Workspace {
                     }
                     prev_dir = h.path().map(Path::to_path_buf);
                     row = row.child(
-                        div()
-                            .id("crumb-ellipsis")
+                        rf_ui::a11y::button(div().id("crumb-ellipsis"), whole_path.clone().map_or_else(|| "…".to_string(), |p| p.to_string()))
                             .h(px(CRUMB_H))
                             .flex()
                             .items_center()
@@ -11938,8 +12005,7 @@ impl Workspace {
             .when_some(pin_target, |d, location| {
                 let pin_title = pin_label.clone();
                 d.child(
-                    div()
-                        .id((pin_id.clone(), "unpin"))
+                    rf_ui::a11y::button(div().id((pin_id.clone(), "unpin")), t!("Sabitlemeyi kaldır"))
                         .size(px(pin_box))
                         .flex()
                         .items_center()
@@ -11964,8 +12030,7 @@ impl Workspace {
             })
             .when_some(eject_letter, |d, letter| {
                 d.child(
-                    div()
-                        .id((eject_id.clone(), "eject"))
+                    rf_ui::a11y::button(div().id((eject_id.clone(), "eject")), crate::i18n::t("Güvenle çıkar"))
                         .absolute()
                         .right(px(if windows_theme { 8. } else { 6. }))
                         .top(px(if extra_compact { 0. } else { 4. }))
@@ -12741,8 +12806,8 @@ impl Workspace {
                 let letter = d.letter;
                 let device_id = d.device_id;
                 let button_label = if is_busy { t!("Yeniden bağlanıyor…") } else { t!("Yeniden bağlan") };
-                let button = div()
-                    .id(("sb-stopped-reconnect", i))
+                let button = rf_ui::a11y::button(div().id(("sb-stopped-reconnect", i)), button_label)
+                    .aria_disabled(any_busy)
                     .flex_shrink_0()
                     .h(px((row_h - 8.).clamp(24., 28.)))
                     .px(px(8.))
@@ -12889,8 +12954,7 @@ impl Workspace {
                 let open = self.open_libraries.contains(&l.file);
                 let toggle = (!l.folders.is_empty()).then(|| {
                     let file = l.file.clone();
-                    div()
-                        .id(("sb-lib-open", i))
+                    rf_ui::a11y::toggle_button(div().id(("sb-lib-open", i)), l.name.clone(), open)
                         .size(px(20.))
                         .flex()
                         .items_center()
@@ -13089,7 +13153,11 @@ impl Workspace {
                     // the thumb was drawn beside them
                     .when(sidebar_scrollable && !classic_bar, |d| {
                         d.child(
-                            Scrollbar::vertical(bar_id, &sidebar_scroll, crate::folder_view::scrollbar_mode()),
+                            Scrollbar::vertical(bar_id, &sidebar_scroll, match crate::folder_view::scrollbar_mode() {
+                                ScrollbarMode::Always => ScrollbarMode::Always,
+                                // (under the pointer too, as in the file list: issue 8223)
+                                _ => ScrollbarMode::Hover,
+                            }),
                         )
                     })
                     .when(classic_bar, |d| d.child(
@@ -13264,8 +13332,7 @@ impl Workspace {
             let ide = prefs.ide_path.clone();
             (show && dir.is_some()).then(|| {
                 let dir = dir.unwrap();
-                h_flex()
-                    .id("open-ide")
+                rf_ui::a11y::button(h_flex().id("open-ide"), t!("Klasörü düzenleyicide aç"))
                     .h(px(22.))
                     .px_2()
                     .gap_1()
@@ -13300,8 +13367,7 @@ impl Workspace {
                         .children(crate::folder_view::compare::summary_chips(&marks.summary, tab.compare_tree_busy(), p))
                         .children(tab.compare_tree_chips(p))
                         .child(
-                            div()
-                                .id("cmp-end")
+                            rf_ui::a11y::button(div().id("cmp-end"), t!("Karşılaştırmayı bitir"))
                                 .p_0p5()
                                 .rounded(theme::RADIUS_SM)
                                 .cursor_pointer()
@@ -13399,9 +13465,8 @@ impl Workspace {
                         // Files-style git controls: ↑↓ (sync menu) and the branch (branch menu)
                         let view = bars.downgrade();
                         let (root, ahead, behind) = (g.root.clone(), g.ahead, g.behind);
-                        let pill = |id: &'static str| {
-                            h_flex()
-                                .id(id)
+                        let pill = |id: &'static str, label: &'static str| {
+                            rf_ui::a11y::menu_button(h_flex().id(id), label, true)
                                 .h(px(22.))
                                 .px_2()
                                 .gap_1()
@@ -13419,7 +13484,7 @@ impl Workspace {
                             .items_center()
                             .children(changes)
                             .child(
-                                pill("git-sync")
+                                pill("git-sync", t!("Çek / Gönder / Eşitle"))
                                     .tooltip(|_, cx| rf_ui::tooltip::label(t!("Çek / Gönder / Eşitle"), cx))
                                     .child(Icon::new(L::ArrowDownUp).size(icon::XS))
                                     .child(format!("{behind} / {ahead}"))
@@ -13428,7 +13493,7 @@ impl Workspace {
                                     }),
                             )
                             .child(
-                                pill("git-branch")
+                                pill("git-branch", t!("Dallar"))
                                     .tooltip(|_, cx| rf_ui::tooltip::label(t!("Dallar"), cx))
                                     .child(Icon::new(L::GitBranch).size(icon::XS))
                                     .child(g.branch.clone())
@@ -13440,8 +13505,7 @@ impl Workspace {
                     .children(ide_button)
                     // a downloaded update: one click restarts into it
                     .children(matches!(crate::installer::state(), crate::installer::State::Ready(_)).then(|| {
-                        h_flex()
-                            .id("update-ready")
+                        rf_ui::a11y::button(h_flex().id("update-ready"), t!("Yeniden başlat ve güncelle"))
                             .h(px(22.))
                             .px_2()
                             .gap_1()
@@ -13458,8 +13522,7 @@ impl Workspace {
                     }))
                     // an add-on's new version: one click installs it (Settings › Add-ons can do it by itself)
                     .children(crate::addons_page::update_waiting().map(|what| {
-                        h_flex()
-                            .id("addon-update")
+                        rf_ui::a11y::button(h_flex().id("addon-update"), t!("Eklentinin yeni sürümünü kur"))
                             .h(px(22.))
                             .px_2()
                             .gap_1()
@@ -14376,7 +14439,7 @@ fn inactive_tab_paint(p: &Palette, style: InactiveTabStyle, black: bool, show_di
 impl Workspace {
     /// The rail stays a rail under the pointer (discussions 4126 and 5555): its icons then say their names themselves.
     fn rail_stays(&self, cx: &App) -> bool {
-        self.sidebar_rail && !cx.global::<crate::settings::Settings>().sidebar_rail_opens_on_hover
+        rail_stays_narrow(self.sidebar_rail, cx.global::<crate::settings::Settings>().sidebar_rail_opens_on_hover)
     }
 
     /// One look at the pointer on the rail (`pos`: window coordinates): the full sidebar opens once it has kept within
@@ -14410,6 +14473,31 @@ impl Workspace {
         self.rail_peek[0] = true;
         cx.notify();
     }
+}
+
+fn rail_stays_narrow(sidebar_rail: bool, opens_on_hover: bool) -> bool {
+    sidebar_rail && !opens_on_hover
+}
+
+fn rail_peek_wanted(show_sidebar: bool, sidebar_rail: bool, opens_on_hover: bool, rail_peek: [bool; 2]) -> bool {
+    show_sidebar && sidebar_rail && opens_on_hover && (rail_peek[0] || rail_peek[1])
+}
+
+/// The time of the floating sidebar's way out of the rail, or back in.
+fn rail_peek_ms(opening: bool) -> u64 {
+    if opening { RAIL_OUT_MS } else { RAIL_IN_MS }
+}
+
+/// How far (0 to 1) a way that began `elapsed` ago is. With animations off it is over at once.
+fn rail_peek_time(opening: bool, elapsed: std::time::Duration) -> f32 {
+    if crate::settings::animations() { elapsed.as_secs_f32() * 1000. / rail_peek_ms(opening) as f32 } else { 1. }
+}
+
+/// How much of the floating sidebar is out (0: the rail alone, 1: all of it) at `t` (0 to 1) of a way that began with `from` of it
+/// out. Out: a spring with a little swing past its place; in: the same curve with none.
+fn rail_peek_shown(from: f32, opening: bool, t: f32) -> f32 {
+    let (to, bounce) = if opening { (1., RAIL_BOUNCE) } else { (0., 0.) };
+    from + (to - from) * rf_win::dock::spring::curve_with(t, bounce)
 }
 
 fn rail_peek_width(full: f32, shown: f32) -> f32 {
@@ -15558,8 +15646,7 @@ fn render_backend_badge(p: &Palette) -> impl IntoElement + use<> {
         RendererMode::Cpu => t!("Sabit"),
     };
     let is_cpu = backend == "CPU";
-    h_flex()
-        .id("renderer-badge")
+    rf_ui::a11y::button(h_flex().id("renderer-badge"), format!("{backend} · {mode_label}"))
         .px_2()
         .py_0p5()
         .gap_1()
@@ -15932,6 +16019,10 @@ impl Render for Workspace {
             }
         }
         crate::image_cache::set_ui_scale(window.scale_factor());
+        // (a menu is built once: read only when it opens, the chosen app icon was missing the first time, issue 3416)
+        if cx.global::<crate::settings::Settings>().windows_file_explorer_theme {
+            self.images.update(cx, |images, cx| images.chosen_app_icon_ui(16, cx));
+        }
         // the text size (Settings > Appearance, issue 89): the window's base size, which the texts are given in
         let rem = crate::settings::text_rem();
         if f32::from(window.rem_size()) != rem {
@@ -16033,6 +16124,10 @@ impl Render for Workspace {
             self.backdrop_pref_seen = Some(backdrop);
             self.glass_failed = false;
         }
+        // (HyperGlass chosen again while it was the choice: the setting is the same, the glass is tried once more)
+        if std::mem::replace(&mut self.glass_chosen_seen, crate::glass::times_chosen()) != crate::glass::times_chosen() {
+            self.glass_failed = false;
+        }
         let backdrop = if crate::glass::forced() { BackdropPref::Glass } else { backdrop };
         // (a window whose glass failed, or HyperGlass without the graphics card: Acrylic, the nearest material, see `rf_settings::glass_gpu`)
         let backdrop = if backdrop == BackdropPref::Glass && (self.glass_failed || !crate::settings::glass_gpu()) { BackdropPref::Acrylic } else { backdrop };
@@ -16091,15 +16186,19 @@ impl Render for Workspace {
             backdrop_layers.push(div().absolute().inset_0().bg(h).into_any_element());
         }
         if let Some(path) = bg_image {
-            backdrop_layers.push(
-                img(crate::background_picture::source(path))
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .opacity(bg_opacity.clamp(0.05, 0.6))
-                    .into_any_element(),
-            );
+            if let Some(picture) = crate::background_picture::for_window(&path, window, cx) {
+                backdrop_layers.push(
+                    img(picture)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .opacity(bg_opacity.clamp(0.05, 0.6))
+                        .into_any_element(),
+                );
+            }
+        } else {
+            crate::background_picture::clear(cx);
         }
         let frame_key = (p.dark, window.appearance());
         if self.frame_dark != Some(frame_key) {
@@ -16248,7 +16347,12 @@ impl Render for Workspace {
         self.assign_settings_lens(plan.settings_owner, cx);
         // The full sidebar over the content, while the pointer is on the rail or on it. It comes out of the rail on a SPRING and goes
         // back in quickly: until then it was there, or not, from one frame to the next.
-        let peek_wanted = show_sidebar && self.sidebar_rail && (self.rail_peek[0] || self.rail_peek[1]);
+        let peek_wanted = rail_peek_wanted(
+            show_sidebar,
+            self.sidebar_rail,
+            cx.global::<crate::settings::Settings>().sidebar_rail_opens_on_hover,
+            self.rail_peek,
+        );
         if peek_wanted != self.rail_peek_open {
             self.rail_peek_open = peek_wanted;
             if peek_wanted {
@@ -16258,6 +16362,8 @@ impl Render for Workspace {
                 self.tree_leaves_with_peek(window, cx);
             }
             self.rail_peek_serial += 1;
+            self.rail_peek_from = rail_peek_shown(self.rail_peek_from, !peek_wanted, rail_peek_time(!peek_wanted, self.rail_peek_since.elapsed()));
+            self.rail_peek_since = std::time::Instant::now();
             self.rail_peek_closing = !peek_wanted && crate::settings::animations();
             if self.rail_peek_closing {
                 let serial = self.rail_peek_serial;
@@ -16287,7 +16393,7 @@ impl Render for Workspace {
             let full = self.render_sidebar(&p, cx);
             self.set_tree_peek(false);
             self.sidebar_rail = true;
-            let (full_w, opening, serial) = (self.sidebar_w, peek_wanted, self.rail_peek_serial);
+            let (full_w, opening, serial, from) = (self.sidebar_w, peek_wanted, self.rail_peek_serial, self.rail_peek_from);
             let rtl = gpui::layout_rtl();
             // Borders are not mirrored. Right to left, the slot's line in the Windows look and this panel's own edge line each moved
             // the icons 1 px off the rail's (issue 5330): the panel goes over the first, and what is in it over the second.
@@ -16316,14 +16422,12 @@ impl Render for Workspace {
             if !crate::settings::animations() {
                 return panel.into_any_element();
             }
-            // out: a spring with a little swing past its place; in: the same curve with none, in less time
-            let (ms, bounce) = if opening { (RAIL_OUT_MS, RAIL_BOUNCE) } else { (RAIL_IN_MS, 0.0) };
             panel
                 .with_animation(
                     ("rail-peek-move", serial as usize),
-                    Animation::new(std::time::Duration::from_millis(ms)).with_easing(move |t| rf_win::dock::spring::curve_with(t, bounce)),
+                    Animation::new(std::time::Duration::from_millis(rail_peek_ms(opening))),
                     move |el, t| {
-                        let shown = if opening { t } else { 1.0 - t };
+                        let shown = rail_peek_shown(from, opening, t);
                         // (the width alone moves: over Mica/Solid the panel is matte; over HyperGlass the rail and overlapped content are hidden/clipped)
                         el.w(px(rail_peek_width(full_w, shown)))
                     },
@@ -16380,8 +16484,7 @@ impl Render for Workspace {
         let picker_footer = self.picker.clone().map(|pk| crate::picker::footer(self, &pk, &p, footer_w, window, cx));
         let star_strip = (self.picker.is_none() && crate::installer::star_due(cx.global::<crate::settings::Settings>())).then(|| {
             let action = |id: &'static str, label: &'static str, star: bool| {
-                div()
-                    .id(id)
+                rf_ui::a11y::button(div().id(id), label)
                     .px_2()
                     .py_0p5()
                     .rounded(theme::RADIUS_SM)
@@ -16434,8 +16537,7 @@ impl Render for Workspace {
             let all = crate::donate::messages(s.starts);
             let message = all[s.donate_seen as usize % all.len()].clone();
             let action = |id: &'static str, label: &'static str, kind: u8| {
-                div()
-                    .id(id)
+                rf_ui::a11y::button(div().id(id), label)
                     .px_2()
                     .py_0p5()
                     .flex_shrink_0()
@@ -16634,8 +16736,7 @@ impl Render for Workspace {
                                     .items_center()
                                     .when(i > 0, |d| d.child(div().px_0p5().text_color(p.text_tertiary).child(if slashes { "/" } else if gpui::layout_rtl() { "‹" } else { "›" })))
                                     .child(
-                                        div()
-                                            .id(("pane-step", usize::from(is_right) * 4096 + i))
+                                        rf_ui::a11y::button(div().id(("pane-step", usize::from(is_right) * 4096 + i)), name.clone())
                                             .relative()
                                             .px_1()
                                             .rounded(px(3.))
@@ -16774,6 +16875,7 @@ impl Render for Workspace {
             main_row_width,
         );
         let shelf_w = shelf_width(self.shelf_open, main_row_width, right_preview_width);
+        self.tell_panes_their_room(main_row_width - right_preview_width - shelf_w.unwrap_or(0.), cx);
         // (side by side: where the second pane begins, for its part of the status bar)
         let each_pane = {
             let s = cx.global::<crate::settings::Settings>();
@@ -17416,7 +17518,7 @@ impl Render for Workspace {
                         if glass_peek {
                             let full_w = self.sidebar_w;
                             let opening = peek_wanted;
-                            let serial = self.rail_peek_serial;
+                            let (serial, from) = (self.rail_peek_serial, self.rail_peek_from);
                             let rtl = gpui::layout_rtl();
                             // (the far edge stays where it is, the one at the rail moves with the panel)
                             let far_edge = move |d: Stateful<Div>| if rtl { d.left_0() } else { d.right_0() };
@@ -17425,12 +17527,12 @@ impl Render for Workspace {
                             // Clip the overlapped strip of the content card so HyperGlass shows cleanly behind the translucent peek panel
                             // instead of text/lenses bleeding through, without changing the content card's layout width.
                             let clipped = if crate::settings::animations() {
-                                let (ms, bounce) = if opening { (RAIL_OUT_MS, RAIL_BOUNCE) } else { (RAIL_IN_MS, 0.0) };
+                                let ms = rail_peek_ms(opening);
                                 let inner_el = from_rail_edge(inner_box, 0., rtl).with_animation(
                                     ("content-peek-inner", serial as usize),
-                                    Animation::new(std::time::Duration::from_millis(ms)).with_easing(move |t| rf_win::dock::spring::curve_with(t, bounce)),
+                                    Animation::new(std::time::Duration::from_millis(ms)),
                                     move |el, t| {
-                                        let shown = if opening { t } else { 1.0 - t };
+                                        let shown = rail_peek_shown(from, opening, t);
                                         from_rail_edge(el, -rail_peek_overlap(full_w, shown), rtl)
                                     },
                                 );
@@ -17438,9 +17540,9 @@ impl Render for Workspace {
                                     .child(inner_el)
                                     .with_animation(
                                         ("content-peek-clip", serial as usize),
-                                        Animation::new(std::time::Duration::from_millis(ms)).with_easing(move |t| rf_win::dock::spring::curve_with(t, bounce)),
+                                        Animation::new(std::time::Duration::from_millis(ms)),
                                         move |el, t| {
-                                            let shown = if opening { t } else { 1.0 - t };
+                                            let shown = rail_peek_shown(from, opening, t);
                                             from_rail_edge(el, rail_peek_overlap(full_w, shown), rtl)
                                         },
                                     )
@@ -17948,6 +18050,8 @@ mod launch_tests {
         // a phone's folder named by its parsing name (the Status Center's "Open destination"): a shell place, never a disk path
         let phone = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\?\usb#vid_04e8\SID-{10001,,242114080768}";
         assert_eq!(parse_launch(phone).0, Location::Shell { parsing: phone.into(), name: String::new() });
+        // (a folder named with one no-break space, not the folder above it)
+        assert_eq!(parse_launch("C:\\Desktop\\\u{a0}\r\n").0, Location::Path("C:\\Desktop\\\u{a0}".into()));
         // typed or pasted into the address box as well (issue 5694); the Control Panel stays no folder of ours
         #[cfg(windows)]
         {
@@ -18249,8 +18353,25 @@ mod launch_tests {
 
 #[cfg(test)]
 mod rail_peek_tests {
-    use super::{RAIL_ICON, RAIL_W, from_rail_edge, rail_peek_bg_color, rail_peek_color_matches, rail_peek_icon_pad, rail_peek_overlap, rail_peek_width};
+    use super::{RAIL_ICON, RAIL_W, from_rail_edge, rail_peek_bg_color, rail_peek_color_matches, rail_peek_icon_pad, rail_peek_overlap, rail_peek_shown, rail_peek_width};
     use gpui::{Hsla, Styled as _, div, px};
+
+    /// A pointer that only crosses the rail turns the sidebar on its way: it goes back from where it is, not from its full width.
+    #[test]
+    fn a_sidebar_that_turns_on_the_way_goes_on_from_where_it_is() {
+        assert_eq!((rail_peek_shown(0., true, 0.), rail_peek_shown(0., true, 1.)), (0., 1.));
+        let part = rail_peek_shown(0., true, 0.1);
+        assert!(part > 0. && part < 1.);
+        assert_eq!((rail_peek_shown(part, false, 0.), rail_peek_shown(part, false, 1.)), (part, 0.));
+        let mut last = part;
+        for i in 1..=20 {
+            let now = rail_peek_shown(part, false, i as f32 / 20.);
+            assert!(now <= last, "it only gets narrower");
+            last = now;
+        }
+        let back = rail_peek_shown(part, false, 0.1);
+        assert_eq!((rail_peek_shown(back, true, 0.), rail_peek_shown(back, true, 1.)), (back, 1.));
+    }
 
     /// The sidebar that comes out of the rail: from the rail's own width to the full one, a little past it while the spring swings,
     /// and never narrower than the rail.
@@ -18428,6 +18549,25 @@ mod sidebar_width_tests {
         // hidden, or a compact window, which has none
         assert!(!sidebar_rail_can_change(false, false, true, 1000., 0.));
         assert!(!sidebar_rail_can_change(true, true, true, 1000., 0.));
+    }
+
+    #[test]
+    fn narrow_sidebar_stays_collapsed_and_suppresses_peek_when_hover_is_disabled() {
+        use super::{rail_peek_wanted, rail_stays_narrow};
+        assert!(!rail_stays_narrow(false, true));
+        assert!(!rail_stays_narrow(false, false));
+        assert!(!rail_stays_narrow(true, true));
+        assert!(rail_stays_narrow(true, false));
+
+        // Turning hover expansion off must block peek even if a stale hover flag was left set.
+        assert!(!rail_peek_wanted(true, true, false, [true, false]));
+        assert!(!rail_peek_wanted(true, true, false, [false, true]));
+        // Hover expansion opens peek only while the sidebar is visible and collapsed to the rail.
+        assert!(rail_peek_wanted(true, true, true, [true, false]));
+        assert!(rail_peek_wanted(true, true, true, [false, true]));
+        assert!(!rail_peek_wanted(true, true, true, [false, false]));
+        assert!(!rail_peek_wanted(false, true, true, [true, false]));
+        assert!(!rail_peek_wanted(true, false, true, [true, false]));
     }
 
     #[test]
@@ -19343,10 +19483,13 @@ fn dual_pane_allowed(is_picker: bool, is_settings: bool) -> bool {
     !is_picker && !is_settings
 }
 
-/// Whether the Sort & Group menu and the Filter bar apply to `loc`: disk folders and virtual shell folders such as a connected phone
-/// (issue 1084).
+/// Whether the Sort & Group menu and the Filter bar apply to `loc`: disk folders, virtual shell folders such as a connected phone
+/// (issue 1084), and a search started on Home, which has results but no folder (issue 8578).
 fn can_sort_or_filter(loc: &Location) -> bool {
-    loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Shell { .. })
+    loc.path().is_some()
+        || loc.cloud_address().is_some()
+        || matches!(loc, Location::Shell { .. })
+        || matches!(loc, Location::Search { root, .. } if root.as_os_str().is_empty())
 }
 
 /// Whether the toolbar's "Organize folder" can be pressed at `loc` (issue 1887): a folder on the disk. Not in a search, where the list
@@ -19408,7 +19551,8 @@ mod picker_single_pane_tests {
         assert!(can_sort_or_filter(&phone));
         assert!(can_sort_or_filter(&Location::Path(PathBuf::from(r"C:\Photos"))));
         assert!(can_sort_or_filter(&Location::Search { root: PathBuf::from(r"C:\Photos"), query: "jpg".into() }));
-        assert!(!can_sort_or_filter(&Location::Search { root: PathBuf::new(), query: "jpg".into() }));
+        let from_home = Location::Search { root: PathBuf::new(), query: "jpg".into() };
+        assert!(can_sort_or_filter(&from_home), "a search started on Home (issue 8578)");
         assert!(!can_sort_or_filter(&Location::Home));
         assert!(!can_sort_or_filter(&Location::RecycleBin));
         assert!(!can_sort_or_filter(&Location::Settings));
@@ -19417,6 +19561,7 @@ mod picker_single_pane_tests {
         assert!(!filter_button_enabled(false, &Location::Home));
         assert!(filter_button_enabled(true, &Location::Home));
         assert!(filter_button_enabled(false, &phone));
+        assert!(filter_button_enabled(false, &from_home));
     }
 
     /// Issue 1887: the toolbar's "Organize folder" is for a folder on the disk only.
@@ -19849,6 +19994,34 @@ mod dialog_layer_tests {
             assert!((!lays_a_veil(line) || known_veil) && (!layer || known_layer), "workspace.rs:{}: a dialog belongs in `Workspace::dialogs`: {}",
                 n + 1, line.trim());
         }
+    }
+
+    /// The veil of a dialog that stops only the left button leaves the wheel, the right and the middle click and Back to the folder behind it
+    /// (issue 6794, and before it 3048 and 5157: one dialog at a time).
+    #[test]
+    fn every_dialogs_veil_occludes() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&src, &mut files);
+        // (these draw windows of their own; the workspace also has the big preview, which is no dialog)
+        files.retain(|f| !["dock", "look", "shell", "snip", "workspace.rs"].iter().any(|w| f.starts_with(src.join(w))));
+        let (mut found, mut open) = (0, Vec::new());
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            for (n, _) in lines.iter().enumerate().filter(|(_, l)| lays_a_veil(l)) {
+                // the veil's own calls: from its `div()` to its first child
+                let from = lines[..n].iter().rposition(|l| *l == "div()").unwrap_or_else(|| panic!("{}:{}: no `div()` above this veil", path.display(), n + 1));
+                let to = lines[n..].iter().position(|l| l.starts_with(".child(") || *l == ".into_any_element()").map_or(lines.len(), |i| n + i);
+                found += 1;
+                if !lines[from..to].contains(&".occlude()") {
+                    open.push(format!("{}:{}", path.display(), n + 1));
+                }
+            }
+        }
+        assert!(open.is_empty(), "the mouse reaches what lies behind these dialogs, their veil needs `.occlude()`: {open:#?}");
+        // (ten of them today)
+        assert!(found >= 5, "the dialogs' veil is written differently now, and this test no longer finds them ({found})");
     }
 }
 

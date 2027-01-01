@@ -1972,8 +1972,7 @@ fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_h
             let faults = if s.dock_enabled { parts::failure_lines(&parts_status::cached()) } else { Vec::new() };
             let open = HOW_OPEN.load(std::sync::atomic::Ordering::Relaxed);
             d.child(
-                h_flex()
-                    .id("dock-how")
+                rf_ui::a11y::toggle_button(h_flex().id("dock-how"), t!("Nasıl çalışır?"), open)
                     .ml(px(50.))
                     .mb_3()
                     .gap_1()
@@ -2539,8 +2538,7 @@ fn color_picker(p: &Palette, current: &str, set: fn(&mut Settings, String)) -> A
     let mut swatches = h_flex().flex_shrink_0().gap_2().items_center();
     for (i, c) in std::iter::once(0xFFFFFF).chain(crate::settings_view::ACCENT_CHOICES).enumerate() {
         swatches = swatches.child(
-            div()
-                .id(("dock-text-color-choice", i))
+            rf_ui::a11y::radio(div().id(("dock-text-color-choice", i)), rf_win::accent::to_hex(c), chosen == Some(c))
                 .size(px(24.))
                 .rounded_full()
                 .bg(gpui::rgb(c))

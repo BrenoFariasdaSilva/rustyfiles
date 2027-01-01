@@ -377,6 +377,12 @@ fn make_cb(g: &Geometry, look: &Look, src: (u32, u32), region: &Region, check: b
 // Device and shaders
 // ---------------------------------------------------------------------------------------------------------------------------------
 
+/// `RUSTYFILES_NO_D3D11=1`: the live glass finds no usable graphics card, to look at that state on a developer's PC. Read once.
+fn no_d3d11() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("RUSTYFILES_NO_D3D11").is_some())
+}
+
 pub(super) struct Gpu {
     pub dev: ID3D11Device,
     pub ctx: ID3D11DeviceContext,
@@ -385,6 +391,9 @@ pub(super) struct Gpu {
 impl Gpu {
     /// A device on one adapter (the one a monitor is attached to).
     pub(super) unsafe fn on_adapter(ad: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> R<Gpu> {
+        if no_d3d11() {
+            return Err(fail());
+        }
         let adapter: IDXGIAdapter = ad.cast()?;
         Gpu::create(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN)
     }

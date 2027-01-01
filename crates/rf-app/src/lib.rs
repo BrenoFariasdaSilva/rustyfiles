@@ -180,6 +180,7 @@ mod taskbar_preview;
 #[cfg(windows)]
 mod update_splash;
 mod shelf_view;
+mod start_crashes;
 mod status_center;
 mod stopped_drives;
 mod usb_hotkey;
@@ -344,6 +345,7 @@ pub(crate) fn install_panic_log() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         rf_win::handover::trace("panic (see crash.log)");
+        start_crashes::on_panic();
         if let Some(dir) = crate::settings::app_dir() {
             let _ = std::fs::create_dir_all(&dir);
             let bt = std::backtrace::Backtrace::force_capture();
@@ -1139,12 +1141,19 @@ fn wait_for_the_old_one() {
     }
 }
 
+/// A path as an argument or a launch message carries it, without the spaces and quotes around it. Only plain spaces go: `str::trim`
+/// also takes the no-break space, and a folder named with nothing but that one (Alt+255, a folder "without a name" on the desktop)
+/// lost its whole name, so the folder above it opened. Windows allows no plain space at the end of a name.
+pub(crate) fn trim_arg(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_ascii_whitespace()).trim_matches('"')
+}
+
 /// What an argument list asks for when it is nothing but one folder written in full (`D:\Photos`, `\\nas\share`): the text a running
 /// instance is sent for it. Anything else (options, Explorer's `/select,`, shell names, several folders, a relative path) is
 /// `None`, and the whole start-up decides. Pure.
 fn plain_folder_launch(args: &[String]) -> Option<String> {
     let [arg] = args else { return None };
-    let path = arg.trim().trim_matches('"');
+    let path = trim_arg(arg);
     let b = path.as_bytes();
     let in_full = (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')) || path.starts_with(r"\\");
     // (`\\?\` and `\\.\` name devices and namespaces, not folders to open from here)
@@ -1269,6 +1278,8 @@ mod early_handover_tests {
         assert_eq!(plain_folder_launch(&one(r"D:\Photos")).as_deref(), Some(r"D:\Photos"));
         assert_eq!(plain_folder_launch(&one(r#""D:\My Photos\""#)).as_deref(), Some(r"D:\My Photos\"));
         assert_eq!(plain_folder_launch(&one("E:/")).as_deref(), Some("E:/"));
+        // (a name of one no-break space keeps it)
+        assert_eq!(plain_folder_launch(&one("\"D:\\Desktop\\\u{a0}\" ")).as_deref(), Some("D:\\Desktop\\\u{a0}"));
         assert_eq!(plain_folder_launch(&one(r"\\nas\share")).as_deref(), Some(r"\\nas\share"));
     }
 
@@ -1391,7 +1402,7 @@ fn decode_file_uri_arg(s: &str) -> String {
 }
 
 fn select_arg(args: &[String]) -> Option<String> {
-    let clean = |s: &str| Some(decode_file_uri_arg(s.trim().trim_matches('"'))).filter(|s| !s.is_empty());
+    let clean = |s: &str| Some(decode_file_uri_arg(trim_arg(s))).filter(|s| !s.is_empty());
     let first = args.first()?;
     let lower = first.to_ascii_lowercase();
     if lower == "--select" {
@@ -1510,7 +1521,7 @@ pub(crate) fn is_dir_bounded(p: PathBuf, limit: std::time::Duration) -> Option<b
 
 /// A launcher can pass a file URI for every folder (issue 125). Decode the later ones just like the first, before checking the disk.
 fn folder_launch_arg(arg: &str) -> String {
-    full_launch_path(&decode_file_uri_arg(arg.trim().trim_matches('"')))
+    full_launch_path(&decode_file_uri_arg(trim_arg(arg)))
 }
 
 /// Paths checked for being folders side by side, against one deadline: shares that do not answer cost the limit once, not each.
@@ -1878,7 +1889,7 @@ pub fn main() {
     }
     let arg = std::env::args()
         .nth(1)
-        .map(|a| decode_file_uri_arg(a.trim().trim_matches('"')))
+        .map(|a| decode_file_uri_arg(trim_arg(&a)))
         .filter(|a| !a.is_empty());
     let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !dock && !no_window && !background_start && !snip_only);
     // jump list task "New window"
@@ -2064,6 +2075,13 @@ pub fn main() {
                 }
                 #[cfg(windows)]
                 rf_win::default_fm::heal_menu_entry(&me.display().to_string(), t!("rustyfiles'ta aç"), rf_win::default_fm::CLASSES);
+                #[cfg(windows)]
+                if !rf_win::package::is_packaged()
+                    && let Some(guard) = rf_win::shell_switch::guard_next_to(&me)
+                    && rf_win::shell_switch::heal(&guard)
+                {
+                    log::warn!("shell switch re-registered to {}", guard.display());
+                }
             }
         }
         // Open/Save dialogs: a registration of another build is pointed at this one's copy, one whose DLL is gone is removed
@@ -2143,10 +2161,7 @@ pub fn main() {
         Some(Location::RecycleBin) => "shell:RecycleBinFolder".to_string(),
         Some(Location::Shell { parsing, .. }) => format!("{}{parsing}", workspace::SHELL_PREFIX),
         // a search link goes on to the running window as a search link
-        Some(Location::Search { root, query }) => {
-            let enc = |s: &str| s.replace('%', "%25").replace('&', "%26");
-            format!("search-ms:query={}&crumb=location:{}", enc(query), enc(&root.to_string_lossy()))
-        }
+        Some(Location::Search { root, query }) => Location::search_ms_link(root, query),
         _ => String::new(),
     };
     // RUSTYFILES_MULTI_INSTANCE=1 skips forwarding (automated tests run several copies).

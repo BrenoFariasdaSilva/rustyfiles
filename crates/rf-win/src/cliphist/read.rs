@@ -20,6 +20,9 @@ use crate::clipboard::{open, png_format};
 const MAX_PATHS: usize = 500;
 /// A block bigger than this is never copied out of the other program's memory.
 const MAX_BLOCK: usize = 8 << 20;
+/// The bitmap alone may be bigger: it is kept as a PNG. A 1699×1905 screenshot is 12 MB as a bitmap and was dropped unread
+/// (issue 8110, again after the PNG below); this holds a 4K and a 5K screen.
+const MAX_DIB: usize = 64 << 20;
 
 /// What one look at the clipboard found.
 pub enum Outcome {
@@ -34,7 +37,7 @@ unsafe fn block(h: HANDLE, limit: usize) -> Option<Vec<u8>> {
     unsafe {
         let hg = HGLOBAL(h.0);
         let n = GlobalSize(hg);
-        if n == 0 || n > limit.min(MAX_BLOCK) {
+        if n == 0 || n > limit {
             return None;
         }
         let p = GlobalLock(hg) as *const u8;
@@ -144,7 +147,7 @@ pub fn snapshot(owner: HWND, own_write: bool) -> anyhow::Result<Outcome> {
         }
         if IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok()
             && let Ok(h) = GetClipboardData(CF_DIB.0 as u32)
-            && let Some(dib) = block(h, MAX_BLOCK)
+            && let Some(dib) = block(h, MAX_DIB)
         {
             // Other programs can use the clipboard while the listener encodes the picture.
             drop(guard);
@@ -177,6 +180,19 @@ mod tests {
         let image = image::load_from_memory_with_format(png_or_dib, image::ImageFormat::Png).unwrap().to_rgba8();
         assert_eq!(image.dimensions(), (1706, 670));
         assert_eq!(image.get_pixel(0, 669).0, [3, 2, 1, 128]);
+    }
+
+    #[test]
+    fn a_tall_screenshot_and_a_5k_screen_are_read_and_kept() {
+        assert!(MAX_DIB > 40 + 5120 * 2880 * 4);
+        let mut dib = vec![0; 40 + 1699 * 1905 * 4];
+        dib[0] = 40;
+        dib[4..8].copy_from_slice(&1699i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1905i32.to_le_bytes());
+        dib[12] = 1;
+        dib[14] = 32;
+        assert!(dib.len() > MAX_BLOCK && dib.len() <= MAX_DIB);
+        assert!(matches!(history_bitmap(dib, Limits::default().max_image_bytes), Some(Kept::Image { is_png: true, .. })));
     }
 
     #[test]

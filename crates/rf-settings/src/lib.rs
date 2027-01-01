@@ -1818,6 +1818,8 @@ pub struct Settings {
     pub icon_theme: IconThemePref,
     /// Folder name of a freedesktop pack under `%APPDATA%\rustyfiles\icon-themes` (empty = none).
     pub icon_theme_pack: String,
+    /// HyperGlass icons: the folders on rustyfiles' own desktop are drawn as glass over the wallpaper.
+    pub hyperglass_icons: bool,
     /// The icons of the interface itself: buttons, menus, Settings.
     pub interface_icons: InterfaceIcons,
     pub animations: AnimPref,
@@ -3358,6 +3360,7 @@ impl Default for Settings {
             icon_theme: IconThemePref::Windows,
             interface_icons: InterfaceIcons::Lucide,
             icon_theme_pack: String::new(),
+            hyperglass_icons: false,
             animations: AnimPref::System,
             selection_fade_ms: default_selection_fade_ms(),
             folder_animations: FolderAnimPref::Off,
@@ -4462,7 +4465,16 @@ impl Settings {
     /// mistyped enum) falls back to its default instead of resetting every setting. Only a
     /// TOML syntax error fails.
     pub fn parse_lenient(text: &str) -> Result<Settings, toml::de::Error> {
-        let table: toml::Table = toml::from_str(text)?;
+        // (the channel's older name, which the settings are not filled up under: beside the default of the new name it was one field
+        // twice, and the user's choice was dropped as an invalid value, issue 8615)
+        let read = || -> Result<toml::Table, toml::de::Error> {
+            let mut table: toml::Table = toml::from_str(text)?;
+            if let Some(channel) = table.remove("update_channel") {
+                table.entry("beta_updates").or_insert(channel);
+            }
+            Ok(table)
+        };
+        let table = read()?;
         // (before the loop takes the table apart) a file from before the one switch that has the dock on: which parts does it not name?
         let unnamed: Vec<String> = if matches!(table.get("dock_enabled"), Some(toml::Value::Boolean(true))) && !table.contains_key("dock_one_switch") {
             crate::dock_parts::Part::ALL.iter().map(|p| p.field()).filter(|f| !table.contains_key(*f)).map(str::to_string).collect()
@@ -4476,7 +4488,7 @@ impl Settings {
             s.parts_unnamed_in_old_file = unnamed;
             return Ok(s);
         }
-        let table: toml::Table = toml::from_str(text)?;
+        let table = read()?;
         let mut base = toml::Table::try_from(Settings::default()).unwrap_or_default();
         // Only a value that already failed is taken apart: a table that cannot be read as a whole is tried field by field against
         // the defaults already in `base`, so one bad nested value does not take its valid neighbours down with it. Anything that
@@ -4801,6 +4813,21 @@ mod thumbnail_tests {
 #[cfg(test)]
 mod history_excluded_tests {
     use super::Settings;
+
+    /// Issue 8615: a file that names the update channel only by its older name lost the choice.
+    #[test]
+    fn the_update_channel_is_read_under_its_older_name_too() {
+        use super::UpdateChannel;
+        let channel = |text: &str| Settings::parse_lenient(text).unwrap().beta_updates;
+        for name in ["beta_updates", "update_channel"] {
+            assert_eq!(channel(&format!("{name} = \"nightly\"")), UpdateChannel::Nightly, "{name}");
+            assert_eq!(channel(&format!("{name} = \"canary\"")), UpdateChannel::Canary, "{name}");
+            // (also when another value of the file cannot be read)
+            assert_eq!(channel(&format!("{name} = \"canary\"\ntheme = 7")), UpdateChannel::Canary, "{name}");
+            assert_eq!(channel(&format!("{name} = \"no such channel\"")), UpdateChannel::Stable, "{name}");
+        }
+        assert_eq!(channel("beta_updates = \"canary\"\nupdate_channel = \"nightly\""), UpdateChannel::Canary, "the newer name counts");
+    }
 
     /// Issue 5722: empty unless the user adds a folder, also for a file from before the setting; a list survives a save.
     #[test]

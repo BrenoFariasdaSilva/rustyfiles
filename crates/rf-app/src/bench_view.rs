@@ -793,8 +793,8 @@ fn copy_text(window: &Window, cx: &mut App) {
 // ---------------------------------------------------------------- page
 
 fn button(id: impl Into<ElementId>, p: &Palette, icon: L, label: impl Into<SharedString>, primary: bool, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    h_flex()
-        .id(id)
+    let label: SharedString = label.into();
+    rf_ui::a11y::button(h_flex().id(id), label.clone())
         .h(px(32.))
         .px_3()
         .gap_2()
@@ -805,7 +805,7 @@ fn button(id: impl Into<ElementId>, p: &Palette, icon: L, label: impl Into<Share
         .when(!primary, |d| d.bg(p.hover).border_1().border_color(p.border).hover(|s| s.bg(p.pressed)))
         .active(|s| s.opacity(0.8))
         .child(Icon::new(icon).size(icon::SM))
-        .child(label.into())
+        .child(label)
         .on_click(move |_, window, cx| run(window, cx))
         .into_any_element()
 }
@@ -929,8 +929,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 "Ortanca değerler (3 çalıştırma, ısınma turu sayılmaz). Süre: uygulama başlatıldığından pencere içeriği 500 ms boyunca değişmeyene dek. * işaretli değerlerde uygulama zaten çalışıyordu: işlemci pencere açıldıktan sonrasını, bellek tüm süreci gösterir. Bellek, Görev Yöneticisi'nin gösterdiği değerdir."
             )))
             .child(
-                div()
-                    .id("bench-delete")
+                rf_ui::a11y::link(div().id("bench-delete"), t!("Test dosyalarını sil"))
                     .cursor_pointer()
                     .text_color(p.accent)
                     .hover(|s| s.underline())
@@ -949,8 +948,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
 }
 
 fn chip(p: &Palette, id: impl Into<ElementId>, label: &str, on: bool, locked: bool, toggle: impl Fn(&mut App) + 'static) -> AnyElement {
-    h_flex()
-        .id(id)
+    rf_ui::a11y::toggle_button(h_flex().id(id), label.to_string(), on)
         .h(px(28.))
         .px_3()
         .gap_1p5()
@@ -976,8 +974,7 @@ fn race_card(p: &Palette, r: &Results, race: OpenTest, elapsed: f64) -> AnyEleme
         let t = o.test;
         let on = t == race;
         tabs = tabs.child(
-            div()
-                .id(("bench-tab", i))
+            rf_ui::a11y::tab(div().id(("bench-tab", i)), test_label(t), on)
                 .px_3()
                 .h(px(28.))
                 .flex()

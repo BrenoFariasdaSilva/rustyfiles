@@ -302,6 +302,8 @@ pub mod glass {
     pub fn failure() -> Option<String> { None }
     pub fn set_failure(_msg: Option<String>) {}
     pub fn note_failure(_why: &str) {}
+    pub fn chosen(_cx: &mut App) {}
+    pub fn times_chosen() -> u32 { 0 }
     pub fn set_shown(_hwnd: isize, _on: bool) {}
     pub fn shown(_hwnd: isize) -> bool { false }
     pub fn set_liquid_popup(_hwnd: isize, _on: bool) {}

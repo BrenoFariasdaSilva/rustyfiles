@@ -174,6 +174,12 @@ fn quiet_wait_ms(mode: CaptureMode, lens_held: bool) -> u32 {
     if lens_held && mode != CaptureMode::Session { LENS_WAIT_MS } else { QUIET_WAIT_MS }
 }
 
+/// Whether `step` needs a `measure_all` pass before `pump`: always when a newly attached window has no geometry yet, and for hidden
+/// windows only after the loop slept or received `Cmd::Shown` since the `measure_all` at the end of the previous turn.
+fn needs_pre_measure(has_unmeasured: bool, has_hidden: bool, slept_since_measure: bool) -> bool {
+    has_unmeasured || (has_hidden && slept_since_measure)
+}
+
 fn hwnd_of(h: isize) -> HWND {
     HWND(h as *mut c_void)
 }
@@ -1161,6 +1167,8 @@ fn remote_session() -> bool {
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
 
+type AccessTask = Box<dyn FnOnce() + Send>;
+
 struct Engine {
     rx: Receiver<Cmd>,
     /// One D3D11 + DirectComposition device per graphics adapter, so a hybrid-GPU laptop captures and draws every monitor on its own GPU (#4114).
@@ -1193,8 +1201,10 @@ struct Engine {
     /// Why the thread woke (statistics).
     turns: Turns,
     last_access_check: Instant,
-    /// A permission check running on its own thread (see `access_tick`).
+    /// A permission check running on the persistent `rf-glass-access` worker (see `access_tick`).
     access_job: Option<Receiver<Access>>,
+    /// Persistent WinRT-MTA worker that runs `wgc::access` without spawning a thread every 10 s.
+    access_worker: Option<crossbeam_channel::Sender<AccessTask>>,
     /// How many `DwmFlush` calls in a row returned without waiting (see `pace`).
     instant_flushes: u32,
     /// Where the power comes from, as last read, and when (the capture rate follows it).
@@ -1238,6 +1248,8 @@ struct Engine {
     reveal: Option<AffinityReveal>,
     /// Safety deadline while capture exclusion is paused for an in-flight snip (`None` when idle).
     reveal_until: Option<Instant>,
+    /// Whether the loop waited or received `Cmd::Shown` since the last `measure_all` pass.
+    pre_measure: bool,
 }
 
 /// The multithreaded WinRT apartment of the engine thread: entered before any WinRT object is touched, left when the thread ends (also
@@ -1301,6 +1313,7 @@ impl Engine {
             turns: Turns::default(),
             last_access_check: Instant::now(),
             access_job: None,
+            access_worker: None,
             instant_flushes: 0,
             power: wgc::read_power(),
             last_power_check: Instant::now(),
@@ -1323,6 +1336,7 @@ impl Engine {
             input_desktop_waiting: false,
             reveal: None,
             reveal_until: None,
+            pre_measure: true,
         }
     }
 
@@ -1383,6 +1397,7 @@ impl Engine {
             Cmd::Shown { hwnd } => {
                 // A quick hide and show can fall between polls. Recheck the window and resend
                 // its capture exclusion before drawing the returning island (#2780).
+                self.pre_measure = true;
                 if let Some(w) = self.wins.get_mut(&hwnd) {
                     self.dwm.remove(&hwnd);
                     self.excl.set_visible(hwnd, false);
@@ -1468,11 +1483,10 @@ impl Engine {
             // NOT QUIET, BUT NOTHING IN FRONT. The short wait exists to notice a glass window that MOVES (nothing says so: its place is
             // read every turn), and a window that is neither in front nor under the pointer is not being dragged. Everything else it
             // could be owed ends a session's wait by itself: a frame does, a command does (a shape that changes, a lens, a window that
-            // comes to the front or under the pointer), and a draw that is held back has its own deadline (`draw_wait`). Without this
-            // a video beside the dock kept the thread at 125 turns a second for as long as it played: the picture behind the dock's
-            // glass changed, so the second of quiet never came (measured 2026-11-14: 125 turns and 9 400 context switches a second,
-            // 6.5 % of a core, with 12 frames a second actually taken).
-            QUIET_WAIT_MS
+            // comes to the front or under the pointer), and a draw that is held back has its own deadline (`draw_wait`). Match
+            // `BEHIND_QUIET_WAIT_MS` (100 ms, same as `crossproc::SCAN_EVERY`) so a window updating behind the dock does not double
+            // idle engine turns and window scans.
+            rest::BEHIND_QUIET_WAIT_MS
         } else {
             FRAME_WAIT_MS
         }
@@ -1670,6 +1684,7 @@ impl Engine {
             if !self.wait_command(wait) {
                 return false;
             }
+            self.pre_measure = true;
         }
         while let Ok(c) = self.rx.try_recv() {
             self.command(c);
@@ -1687,10 +1702,12 @@ impl Engine {
                 return self.wait_command(deadline.saturating_duration_since(now));
             }
         }
-        // The look after the wait of the last turn is still good when every window is visible and measured; only windows that are not
-        // yet known or are hidden (they may have come back) need a look now.
+        // The look after the wait of the last turn is still good when every window is visible and measured, or when the loop just
+        // measured at the end of the previous turn without sleeping; only unmeasured windows, or hidden windows after a wait or
+        // `Cmd::Shown`, need a look before `pump`.
         let mut lap = Lap::start(self.stats_on);
-        if self.wins.values().any(|w| w.geo.is_none() || !w.visible) {
+        let pre_measure = std::mem::take(&mut self.pre_measure);
+        if needs_pre_measure(self.wins.values().any(|w| w.geo.is_none()), self.wins.values().any(|w| !w.visible), pre_measure) {
             self.measure_all();
         }
         self.update_cover();
@@ -1729,12 +1746,14 @@ impl Engine {
         self.housekeeping();
         lap.mark(&mut self.turns, 4);
         if self.paced() {
+            self.pre_measure = true;
             return self.pace();
         }
         if !waited && !appeared && self.wins.values().any(|w| w.active()) {
             // no AcquireNextFrame wait happened this turn (a duplication is being rebuilt, or failed and backs off, or leaves its frames
             // alone for a while: then exactly that long): never spin
             let wait = self.throttle.take().map_or_else(|| Duration::from_millis(self.frame_wait_ms() as u64), |left| left.max(Duration::from_millis(1)));
+            self.pre_measure = true;
             return self.wait_command(wait);
         }
         true
@@ -1967,7 +1986,9 @@ impl Engine {
         }
         let want = self.wanted_monitors();
         let open: Vec<isize> = self.mons.keys().copied().collect();
-        let change = self.parked.update(&open, &want, Instant::now(), SESSION_GRACE);
+        // (not kept while a full-screen program is in front: see `cover::full_screen_in_front`)
+        let keep = if open.iter().any(|m| !want.contains(m)) && cover::full_screen_in_front() { Duration::ZERO } else { SESSION_GRACE };
+        let change = self.parked.update(&open, &want, Instant::now(), keep);
         for k in change.resumed {
             // back in use after a pause: it was not pumped meanwhile, so its mirror and the frames queued in it are old; a new picture
             // is asked for and nothing is drawn until it is in
@@ -2517,6 +2538,7 @@ impl Engine {
             match job.try_recv() {
                 Ok(Access::Not(why)) => {
                     self.access_job = None;
+                    self.access_worker = None;
                     return Some(why);
                 }
                 Ok(_) | Err(crossbeam_channel::TryRecvError::Disconnected) => self.access_job = None,
@@ -2525,13 +2547,35 @@ impl Engine {
         } else if now.duration_since(self.last_access_check) >= ACCESS_CHECK_EVERY {
             self.last_access_check = now;
             let (tx, rx) = crossbeam_channel::bounded(1);
-            // WinRT needs the thread to be in an apartment; the check ends the thread, nothing is kept
-            let spawned = std::thread::Builder::new().name("rf-glass-access".into()).spawn(move || {
-                let _apartment = Apartment::enter();
+            let task: AccessTask = Box::new(move || {
                 let _ = tx.send(check());
             });
-            if spawned.is_ok() {
-                self.access_job = Some(rx);
+            let pending = match &self.access_worker {
+                Some(worker) => match worker.try_send(task) {
+                    Ok(()) => {
+                        self.access_job = Some(rx);
+                        return None;
+                    }
+                    Err(crossbeam_channel::TrySendError::Full(t)) | Err(crossbeam_channel::TrySendError::Disconnected(t)) => {
+                        self.access_worker = None;
+                        Some(t)
+                    }
+                },
+                None => Some(task),
+            };
+            if let Some(first) = pending {
+                // Lazily start a single persistent worker with an MTA apartment instead of spawning a new OS thread every 10 s.
+                let (job_tx, job_rx) = crossbeam_channel::bounded::<AccessTask>(1);
+                let spawned = std::thread::Builder::new().name("rf-glass-access".into()).spawn(move || {
+                    let _apartment = Apartment::enter();
+                    while let Ok(job) = job_rx.recv() {
+                        job();
+                    }
+                });
+                if spawned.is_ok() && job_tx.try_send(first).is_ok() {
+                    self.access_worker = Some(job_tx);
+                    self.access_job = Some(rx);
+                }
             }
         }
         None
@@ -2654,6 +2698,7 @@ impl Engine {
         self.gfxs.clear();
         self.mon_adapters.clear();
         self.access_job = None;
+        self.access_worker = None;
         self.mode = CaptureMode::Off;
         set_mode(CaptureMode::Off);
         self.excl = Exclusion::default();
@@ -2908,24 +2953,42 @@ mod tests {
         let check = move || {
             started.send(std::thread::current().id()).unwrap();
             wait.recv_timeout(timeout).unwrap();
-            Access::Not("withdrawn".into())
+            Access::Allowed
         };
         assert!(e.access_tick(due, check).is_none());
-        assert_ne!(worker.recv_timeout(timeout).unwrap(), std::thread::current().id());
+        let first_tid = worker.recv_timeout(timeout).unwrap();
+        assert_ne!(first_tid, std::thread::current().id());
         assert!(e.access_job.is_some());
         // Even a second deadline must not replace the check in flight.
         assert!(e.access_tick(next_due, unexpected).is_none());
         release.send(()).unwrap();
 
         let deadline = Instant::now() + timeout;
-        let mut reason = None;
         while e.access_job.is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
-            reason = e.access_tick(next_due, unexpected);
+            assert!(e.access_tick(next_due, unexpected).is_none());
+        }
+        assert!(e.access_job.is_none());
+        assert_eq!(e.last_access_check, due);
+
+        // A second check after an Allowed result reuses the same worker thread instead of spawning a new one.
+        let (started2, worker2) = crossbeam_channel::bounded(1);
+        let third_due = next_due + ACCESS_CHECK_EVERY;
+        assert!(e.access_tick(third_due, move || {
+            started2.send(std::thread::current().id()).unwrap();
+            Access::Not("withdrawn".into())
+        }).is_none());
+        let second_tid = worker2.recv_timeout(timeout).unwrap();
+        assert_eq!(second_tid, first_tid, "access_tick must reuse the persistent worker thread");
+        let deadline2 = Instant::now() + timeout;
+        let mut reason = None;
+        while e.access_job.is_some() && Instant::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(5));
+            reason = e.access_tick(third_due, unexpected);
         }
         assert_eq!(reason.as_deref(), Some("withdrawn"));
         assert!(e.access_job.is_none());
-        assert_eq!(e.last_access_check, due);
+        assert!(e.access_worker.is_none(), "withdrawn permission releases the worker thread");
     }
 
     // --- glass that is seen -----------------------------------------------------------------------------------------------------------
@@ -3251,6 +3314,14 @@ mod tests {
     /// A monitor whose capture is parked is not drawn from until it is resumed: a window that came into view between two looks (it
     /// moved while it was covered) is active before `sync_monitors` has run for it.
     #[test]
+    fn without_a_grace_time_an_unused_session_is_closed_at_once_and_a_used_one_stays() {
+        let mut p = Parking::default();
+        let c = p.update(&[1, 2], &BTreeSet::from([2]), Instant::now(), Duration::ZERO);
+        assert_eq!(c, ParkChange { resumed: vec![], expired: vec![1] });
+        assert!(!p.is_parked(1) && !p.is_parked(2));
+    }
+
+    #[test]
     fn a_parked_capture_is_known_as_parked_until_it_is_wanted_again() {
         let t0 = Instant::now();
         let grace = Duration::from_secs(5);
@@ -3393,7 +3464,7 @@ mod tests {
         a.care = Care::Behind;
         e.wins.insert(1, a);
         e.last_activity = Instant::now();
-        assert_eq!(e.frame_wait_ms(), QUIET_WAIT_MS);
+        assert_eq!(e.frame_wait_ms(), rest::BEHIND_QUIET_WAIT_MS, "the same wait as on a quiet desktop with nothing in front");
         // recently active and something IS in front (the user may be dragging it): the short wait
         let mut b = settled_window(2, geo_at(500, 0, 400, 300, 1));
         b.care = Care::Front;
@@ -3773,5 +3844,14 @@ mod tests {
         assert!(!e.wins.contains_key(&live));
         assert_eq!(super::super::state(live), GlassState::Failed("creating the composition target: real error".into()));
         super::super::forget(live);
+    }
+
+    #[test]
+    fn pre_measure_skips_hidden_windows_when_the_previous_turn_just_measured() {
+        assert!(!super::needs_pre_measure(false, false, false));
+        assert!(!super::needs_pre_measure(false, false, true));
+        assert!(!super::needs_pre_measure(false, true, false), "a hidden dock on another monitor does not re-measure immediately");
+        assert!(super::needs_pre_measure(false, true, true), "hidden windows are rechecked after sleeping or Cmd::Shown");
+        assert!(super::needs_pre_measure(true, false, false), "newly attached windows always measure first");
     }
 }

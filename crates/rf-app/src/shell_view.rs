@@ -334,6 +334,8 @@ fn copy_to_temp(items: &[ShellChild]) -> anyhow::Result<Vec<PathBuf>> {
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let dest = crate::archive_view::temp_root().join(format!("cihaz-{stamp:x}"));
+    // earlier copies that are due go first: with the program running for days nothing else cleaned them (issue 8383)
+    crate::archive_view::clean_temp();
     std::fs::create_dir_all(&dest)?;
     if !rf_win::shellfolder::copy_out(&virtual_items, &dest)? {
         return Ok(Vec::new());

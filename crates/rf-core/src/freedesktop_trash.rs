@@ -352,8 +352,13 @@ impl Trash {
         if let Err(e) = move_path(path, &dest) {
             // The record was made but the item did not move: take the record
             // back rather than leaving an info file no listing can explain.
-            let _ = std::fs::remove_file(&info_path);
-            return Err(e);
+            // (A folder that is in the trash whole but could not be deleted
+            // from its drive keeps it: nothing else would list it, issue #8540.)
+            if std::fs::symlink_metadata(&dest).is_err() {
+                let _ = std::fs::remove_file(&info_path);
+                return Err(e);
+            }
+            return Err(std::io::Error::new(e.kind(), format!("the folder is in the trash, but a part of it is still on its drive: {e}")));
         }
         Ok(dest)
     }
@@ -628,7 +633,13 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
             // `symlink_metadata`, not `is_dir`: a link to a folder is removed
             // as a link, never as the folder it points at.
             let is_dir = std::fs::symlink_metadata(from).map(|m| m.is_dir()).unwrap_or(false);
-            if is_dir { std::fs::remove_dir_all(from) } else { std::fs::remove_file(from) }
+            let gone = if is_dir { remove_folder(from) } else { std::fs::remove_file(from) };
+            // A file that could not be deleted is still whole at `from`, so its copy goes. A folder may have lost a part of
+            // its files first: their only copy is then at `to`, and stays (issue #8540).
+            if gone.is_err() && !is_dir {
+                let _ = std::fs::remove_file(to);
+            }
+            gone
         }
         Err(e) => Err(e),
     }
@@ -1142,6 +1153,47 @@ mod linux_tests {
         assert_eq!(std::fs::read_dir(trash.info_dir()).unwrap().count(), 0, "nor a record of it");
         let _ = remove_folder(&drive);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_from_another_drive_is_never_lost_when_it_cannot_be_deleted_there() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (trash, root) = test_trash("cross-delete");
+        let drive = Path::new("/dev/shm").join(format!("rf-freedesktop-trash-cross-delete-{}", std::process::id()));
+        let _ = remove_folder(&drive);
+        if running_as_root() || fs::create_dir_all(&drive).is_err() || fs::metadata(&drive).unwrap().dev() == fs::metadata(&root).unwrap().dev() {
+            return;
+        }
+        let mode = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        // a folder with a read-only one in it goes to the trash, as it does on one drive, and comes back
+        let module = drive.join("module");
+        write_file(&module.join("a.go"), "package a");
+        write_file(&module.join("sub/b.go"), "package b");
+        mode(&module.join("sub"), 0o555);
+        trash.trash(std::slice::from_ref(&module)).pop().unwrap().1.unwrap();
+        assert!(!module.exists());
+        trash.restore(&trash.list().unwrap()).pop().unwrap().1.unwrap();
+        assert_eq!(fs::read(module.join("sub/b.go")).unwrap(), b"package b");
+        assert!(trash.list().unwrap().is_empty());
+        // one whose files can be deleted and that cannot itself: the trash has the files, so it lists them
+        let kept = drive.join("project");
+        write_file(&kept.join("notes.txt"), "text");
+        let file = drive.join("letter.txt");
+        write_file(&file, "text");
+        mode(&drive, 0o555);
+        let e = trash.trash(std::slice::from_ref(&kept)).pop().unwrap().1.unwrap_err();
+        assert!(e.to_string().contains("still on its drive"), "{e}");
+        let listed = trash.list().unwrap();
+        assert_eq!(listed.iter().map(|i| i.original_path.clone()).collect::<Vec<_>>(), [kept]);
+        assert_eq!(fs::read(listed[0].trashed_path.join("notes.txt")).unwrap(), b"text");
+        // a file that cannot be deleted is still at its place, so the trash keeps no copy of it
+        let e = trash.trash(std::slice::from_ref(&file)).pop().unwrap().1.unwrap_err();
+        assert!(!e.to_string().contains("in the trash"), "{e}");
+        assert_eq!(fs::read(&file).unwrap(), b"text");
+        assert_eq!(trash.list().unwrap().len(), 1);
+        assert_eq!(fs::read_dir(trash.files_dir()).unwrap().count(), 1);
+        let _ = remove_folder(&drive);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

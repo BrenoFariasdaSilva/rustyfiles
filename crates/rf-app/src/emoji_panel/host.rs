@@ -64,6 +64,8 @@ fn current(generation: u64, cx: &App) -> bool {
 fn valid(s: &Session, cx: &App) -> bool {
     let enabled = match s.origin {
         View::Emoji => keylayer::emoji_enabled(cx) && s.shared.emoji_on(),
+        // a session never opens for voice typing: Windows is asked for it instead (issue 8314)
+        View::Dictation => false,
         View::Clipboard => clip_panel::status(cx) == clip_panel::Status::Ready,
     };
     enabled && s.language == rf_i18n::active().code() && !s.shared.standing_down()
@@ -76,7 +78,7 @@ enum Press { Close, Switch, Open, Windows }
 
 fn press(tab: Option<Tab>, view: View, ours: bool) -> Press {
     if !ours { Press::Windows }
-    else if tab == Some(Tab::shortcut(view)) { Press::Close }
+    else if tab.is_some() && tab == Tab::shortcut(view) { Press::Close }
     else if tab.is_some() { Press::Switch }
     else { Press::Open }
 }
@@ -103,7 +105,7 @@ pub(crate) fn toggle(view: View, ours: bool, shared: Arc<Shared>, cx: &mut App) 
             if s.shown.is_some() && valid(s, cx) {
                 // Win+V can beat the names and the IME probe. Keep the same
                 // window and list until it is safe to take the first letter.
-                if tab == Tab::Emoji && !s.emoji_ready {
+                if tab == Some(Tab::Emoji) && !s.emoji_ready {
                     let handle = cx.global::<Popup>().handle;
                     if handle.update(cx, |v, _, _| v.loading()).unwrap_or(false) {
                         cx.global_mut::<Session>().waiting_for_emoji = true;
@@ -112,7 +114,7 @@ pub(crate) fn toggle(view: View, ours: bool, shared: Arc<Shared>, cx: &mut App) 
                 }
                 let handle = cx.global::<Popup>().handle;
                 cx.global_mut::<Session>().origin = view;
-                if handle.update(cx, |v, _, cx| v.select(tab, false, cx)).unwrap_or(false) {
+                if let Some(tab) = tab && handle.update(cx, |v, _, cx| v.select(tab, false, cx)).unwrap_or(false) {
                     return;
                 }
             }
@@ -130,7 +132,8 @@ pub(crate) fn toggle(view: View, ours: bool, shared: Arc<Shared>, cx: &mut App) 
     let target = rf_win::window::foreground();
     let (input, mut keys) = mpsc::channel(rf_win::winkey::queue::CAPACITY);
     cx.set_global(Session { generation, target, shared, shown: None, input, pending_edits: 0,
-        origin: view, tab, route: next_route(), emoji_ready: false, waiting_for_emoji: false, language: rf_i18n::active().code() });
+        // (a view with no tab of ours is asked of Windows above and never opens a session)
+        origin: view, tab: tab.unwrap_or(Tab::Emoji), route: next_route(), emoji_ready: false, waiting_for_emoji: false, language: rf_i18n::active().code() });
     if target == 0 {
         fallback("no window in front", generation, target, cx);
         return;
@@ -599,6 +602,14 @@ mod tests {
         assert!(!should_dismiss_after_choice(true, &emoji));
         assert!(!should_dismiss_after_choice(true, &symbol));
         assert!(should_dismiss_after_choice(true, &clip));
+    }
+
+    #[test]
+    fn voice_typing_is_always_asked_of_windows() {
+        // issue 8314: Win+H has no panel of ours, open or shut
+        assert_eq!(press(None, View::Dictation, false), Press::Windows);
+        assert_eq!(press(Some(Tab::Emoji), View::Dictation, false), Press::Windows);
+        assert_eq!(press(Some(Tab::Clipboard), View::Dictation, false), Press::Windows);
     }
 
     #[test]

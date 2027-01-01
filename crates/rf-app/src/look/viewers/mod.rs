@@ -1,6 +1,7 @@
 //! Görüntüleyiciler. Öncelikler QuickLook'unkiler: Resim 0, Video −3, Arşiv −5, Metin −5,
 //! Bilgi kartı en son. Eşit öncelikte kayıt sırası geçerli (arşiv metinden önce).
 
+mod animation;
 pub mod archive;
 /// (not in `all`: made for two files, see `LookManager::compare`)
 pub mod compare;

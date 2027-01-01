@@ -39,7 +39,9 @@ pub fn store_update_available() -> anyhow::Result<bool> {
 /// jump lists, the Open/Save dialog's DLL and the browser add-on's host. For a packaged copy that is the Store edition's launcher
 /// outside the package ([`store_launcher`]), else the app execution alias (`%LOCALAPPDATA%\Microsoft\WindowsApps\rustyfiles.exe`,
 /// AppxManifest.xml): the package's own folder under WindowsApps changes with every Store update, and other programs may not start
-/// an exe there by its path. Anything else: `exe` itself.
+/// an exe there by its path. For non-packaged copies installed under a versioned folder with a sibling `current` junction/symlink
+/// (such as Scoop's `<app>\<version>\...` beside `<app>\current`), returns the `current` path so registrations survive updates.
+/// Anything else: `exe` itself.
 pub fn launch_path(exe: &std::path::Path) -> std::path::PathBuf {
     if is_packaged() {
         if let Some(launcher) = store_launcher() {
@@ -51,7 +53,32 @@ pub fn launch_path(exe: &std::path::Path) -> std::path::PathBuf {
             return alias;
         }
     }
-    exe.to_path_buf()
+    stable_install_path(exe)
+}
+
+/// Rewrites a path inside a versioned directory (`<root>\<version>\<rest>`) to `<root>\current\<rest>` when a sibling `current`
+/// directory resolves to the same real directory as `<root>\<version>`. Package managers such as Scoop keep each version in its own
+/// folder and point a `current` junction at the active one; storing the `current` path keeps registry entries valid across updates.
+pub fn stable_install_path(path: &std::path::Path) -> std::path::PathBuf {
+    for ancestor in path.ancestors().skip(1) {
+        let Some(name) = ancestor.file_name() else { continue };
+        if name.eq_ignore_ascii_case("current") {
+            continue;
+        }
+        let Some(parent) = ancestor.parent() else { continue };
+        let current = parent.join("current");
+        let Ok(cur_real) = std::fs::canonicalize(&current) else { continue };
+        let Ok(anc_real) = std::fs::canonicalize(ancestor) else { continue };
+        if cur_real == anc_real
+            && let Ok(rest) = path.strip_prefix(ancestor)
+        {
+            let candidate = current.join(rest);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 fn local_app_data() -> Option<std::path::PathBuf> {

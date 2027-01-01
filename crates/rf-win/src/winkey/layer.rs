@@ -22,7 +22,7 @@
 //!    sends no mask key.
 //! 7. Stood down (or switched off) in the middle of a chord: the chord is closed and the interface is told (`Lost`) so that it closes
 //!    the switcher; the releases of what was swallowed are still swallowed.
-//! 8. Win+E, Win+D, Win+R, Win+I, Win+., Win+V and Win+Shift+S (`Shared::combos_on`, only while no Explorer is the shell): the press of E, D, . or V, with a Windows key
+//! 8. Win+E, Win+D, Win+R, Win+I, Win+., Win+V, Win+H and Win+Shift+S (`Shared::combos_on`, only while no Explorer is the shell): the press of E, D, . or V, with a Windows key
 //!    alone down before it (or of S, with Shift also down and nothing else), is swallowed and posted; its auto-repeats are swallowed; its release is swallowed because its press was (also after the
 //!    layer stood down); ONE mask key is sent for the hold, so that Windows' own Start does not open when the Windows key comes up
 //!    (the system never saw a key between the press and the release). Beside Explorer only the enabled panel shortcuts use this route.
@@ -52,7 +52,7 @@
 use std::sync::Arc;
 
 use super::keys::KeyBits;
-use super::machine::{VK_D, VK_E, VK_I, VK_LWIN, VK_X, VK_OEM_PERIOD, VK_R, VK_RWIN, VK_S, VK_SPACE, VK_V, WinMachine, WinOutcome, is_shift, is_win};
+use super::machine::{VK_D, VK_E, VK_H, VK_I, VK_LWIN, VK_X, VK_OEM_PERIOD, VK_R, VK_RWIN, VK_S, VK_SPACE, VK_V, WinMachine, WinOutcome, is_shift, is_win};
 use super::mask::MaskSender;
 use super::shared::PanelMode;
 use super::queue::{ClipKey, EmojiEdit, EmojiKey, Posted};
@@ -105,7 +105,7 @@ pub struct KeyLayer {
     /// None while up, otherwise whether we took the first press. Repeats and release follow it.
     remote_keys: [Option<bool>; 5],
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
-    combo_down: [bool; 23],
+    combo_down: [bool; 24],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
     combo_masked: bool,
     /// The clipboard panel's keys whose press was swallowed and whose release is still to come, indexed by `ClipKey::index`.
@@ -145,7 +145,7 @@ impl KeyLayer {
             pre_win_down: KeyBits::default(),
             remote_win: [false; 2],
             remote_keys: [None; 5],
-            combo_down: [false; 23],
+            combo_down: [false; 24],
             combo_masked: false,
             clip_down: [None; ClipKey::ALL.len()],
             clip_once: [false; ClipKey::ALL.len()],
@@ -221,7 +221,7 @@ impl KeyLayer {
         self.held.rwin = false;
         self.shared.set_believed(self.held.tracked());
         self.combo_masked = false;
-        self.combo_down = [false; 23];
+        self.combo_down = [false; 24];
         self.phys_down.clear();
         self.pre_win_down.clear();
     }
@@ -371,7 +371,7 @@ impl KeyLayer {
         // A fresh physical Windows-key hold cannot still carry an unreleased shortcut key from a previous hold whose
         // release was lost (for example over an elevated window): clear any leftover slot so Win+D/Win+E fires cleanly.
         if k.down && !k.injected() && !k.late && is_win(k.vk) && !self.win.any_down() {
-            self.combo_down = [false; 23];
+            self.combo_down = [false; 24];
         }
 
         // ---- the keys of Win+E / Win+D that were taken: their repeats and their release follow their press, whatever state the layer is in
@@ -406,7 +406,7 @@ impl KeyLayer {
         if k.late {
             if win_active && !k.injected() && is_win(k.vk) && k.down {
                 if !self.win.any_down() {
-                    self.combo_down = [false; 23];
+                    self.combo_down = [false; 24];
                     self.snapshot_pre_win();
                 }
                 self.phys_down.set(k.vk, true);
@@ -432,7 +432,7 @@ impl KeyLayer {
             let panel_key = if own_panel { !stand_down } else { shell_combos };
             // About to decide on a chord with a Windows key believed down: ask the keyboard once.
             // If neither Windows key is down, the belief is stale, so let the typing pass.
-            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (panel_key || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE | super::machine::VK_TAB)) &&
+            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (panel_key || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_H | VK_SPACE | super::machine::VK_TAB)) &&
                 self.win.any_down() && let Some(p) = &self.probe && !p.down(VK_LWIN) && !p.down(VK_RWIN) {
                 self.forget_win_held();
                 self.phys_down.set(k.vk, true);
@@ -820,8 +820,8 @@ impl KeyLayer {
         // Windows, until Alt is released. Without this the next Tab of the same hold was ours: by then Windows' own switcher is the
         // window in front, the stand-down is over, and our switcher opened behind Windows' and took the keys from it (reported on
         // Windows 10, 2026-12-18: "on the second press rustyfiles' Alt+Tab appears behind Windows'").
-        // (not for a stale beat: the interface was stuck for a moment, no other switcher opened, and ours comes back with the beat)
-        if stand_down && !self.shared.stale() && input.key == Key::Tab && k.flags & LLKHF_ALTDOWN != 0 && !input.injected {
+        // A stale heartbeat also passes the first Tab to Windows. Keep that choice until Alt is released.
+        if stand_down && input.key == Key::Tab && k.flags & LLKHF_ALTDOWN != 0 && !input.injected {
             self.given_up = true;
         }
         // A press while the chord is not ours to run: it passes. If a chord was open, it ends here.
@@ -889,6 +889,8 @@ fn combo_slot(vk: u32) -> Option<usize> {
         // (Win+A and Win+N: the dock's control centre and notifications)
         super::machine::VK_A => Some(21),
         super::machine::VK_N => Some(22),
+        // (Win+H with no Explorer: voice typing, issue 8314)
+        VK_H => Some(23),
         _ => None,
     }
 }
@@ -1286,14 +1288,19 @@ mod tests {
     }
 
     #[test]
-    fn the_layer_comes_back_when_the_heartbeat_does() {
+    fn after_a_stale_heartbeat_the_switcher_returns_on_the_next_alt_hold() {
         let mut r = rig();
         r.clock.set(10_000 + STALE_AFTER_MS + 1);
         r.alt_down();
         assert!(!r.tab_down());
         r.tab_up();
         r.shared.beat(false);
-        assert!(r.tab_down(), "Alt+Tab is ours again");
+        assert!(!r.tab_down(), "Windows still owns this Alt hold");
+        r.tab_up();
+        assert!(r.posted().is_empty());
+        r.alt_up();
+        r.alt_down();
+        assert!(r.tab_down(), "Alt+Tab is ours again on the next hold");
     }
 
     #[test]

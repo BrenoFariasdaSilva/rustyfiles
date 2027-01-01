@@ -119,15 +119,21 @@ pub fn drag_out(owner: HWND, ui_thread: u32, items: &[PathBuf]) -> anyhow::Resul
 }
 
 /// [`drag_out`] with a picture of our own (straight BGRA) and the point of it the pointer holds. Without one, or when Windows does not
-/// take it, the drag has Windows' own picture (issue 6418).
-pub fn drag_out_with_picture(owner: HWND, ui_thread: u32, items: &[PathBuf], picture: Option<(crate::thumbs::Bgra, (i32, i32))>) -> anyhow::Result<DROPEFFECT> {
+/// take it, the drag has Windows' own picture (issue 6418). `copy_only`: the target may not move the files (see [`drag_out_copy_only`]).
+pub fn drag_out_with_picture(owner: HWND, ui_thread: u32, items: &[PathBuf], picture: Option<(crate::thumbs::Bgra, (i32, i32))>, copy_only: bool) -> anyhow::Result<DROPEFFECT> {
     let data = data_object(items)?;
     if let Some((bgra, grab)) = picture
         && let Err(e) = set_picture(&data, &bgra, grab)
     {
         log::warn!("drag: our own picture was not taken: {e:#}");
     }
-    drag_data(owner, ui_thread, data, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)
+    if !copy_only {
+        return drag_data(owner, ui_thread, data, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+    }
+    mark_copy_only(items, DRAG_LIMIT);
+    let r = drag_data(owner, ui_thread, data, DROPEFFECT_COPY | DROPEFFECT_LINK);
+    mark_copy_only(items, AFTER_DRAG);
+    r
 }
 
 /// Puts `bgra` into `data` as the picture of its drag. The pixels go in as they are: Windows multiplies them by their alpha itself.

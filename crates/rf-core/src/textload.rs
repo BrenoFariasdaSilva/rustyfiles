@@ -70,6 +70,13 @@ fn guess(bytes: &[u8], hint: Option<&[u8]>) -> &'static Encoding {
     d.guess(hint, true)
 }
 
+/// Whether the lines of a text end with a CR alone, as on an old Mac and in Excel for Mac's "CSV (Macintosh)": its beginning has CRs
+/// and no LF. (One at the very end of the beginning can be half of a CRLF.) Such a text was shown as one long line (#8587).
+fn ends_lines_with_cr(enc: &'static Encoding, head: &[u8]) -> bool {
+    let before_end = &head[..head.len().saturating_sub(1)];
+    enc != UTF_16LE && enc != UTF_16BE && memchr::memchr(b'\r', before_end).is_some() && memchr::memchr(b'\n', head).is_none()
+}
+
 /// Baytları tanınan kodlamayla çözer.
 pub fn detect_and_decode(bytes: &[u8]) -> (String, &'static str) {
     let head = &bytes[..bytes.len().min(SNIFF)];
@@ -81,7 +88,7 @@ pub fn detect_and_decode(bytes: &[u8]) -> (String, &'static str) {
         enc = guess(bytes, hint);
     }
     let (s, _) = enc.decode_without_bom_handling(&bytes[bom..]);
-    (s.into_owned(), enc.name())
+    (if ends_lines_with_cr(enc, head) { s.replace('\r', "\n") } else { s.into_owned() }, enc.name())
 }
 
 /// Satır satır okunan metin dosyası. Satır başları arka planda dizinlenir; dizinlenmiş her
@@ -98,6 +105,8 @@ pub struct TextFile {
     late: OnceLock<&'static Encoding>,
     /// Everything indexed so far is plain English letters, which are the same in every code page.
     plain: AtomicBool,
+    /// [`ends_lines_with_cr`]
+    cr: bool,
     start: u64,
     len: u64,
     /// Satır başlarının bayt konumları (ilk öğe veri başlangıcı).
@@ -128,6 +137,7 @@ impl TextFile {
             hint,
             late: OnceLock::new(),
             plain: AtomicBool::new(enc == UTF_8 && bom == 0 && head.is_ascii()),
+            cr: ends_lines_with_cr(enc, &head),
             start: bom as u64,
             len,
             starts: RwLock::new(vec![bom as u64]),
@@ -200,6 +210,7 @@ impl TextFile {
         self.look_for_old_letters(&buf, next >= self.len);
         let mut found = Vec::new();
         match self.wide() {
+            None if self.cr => found.extend(memchr::memchr2_iter(b'\r', b'\n', &buf).map(|i| from + i as u64 + 1)),
             None => found.extend(memchr::memchr_iter(b'\n', &buf).map(|i| from + i as u64 + 1)),
             Some(le) => {
                 for i in memchr::memchr_iter(b'\n', &buf) {
@@ -362,6 +373,30 @@ mod tests {
         let mut utf8 = "plain\n".repeat(20_000) + "çay ve şeker";
         utf8.push('ş');
         assert_eq!(detect_and_decode(utf8.as_bytes()), (utf8.clone(), "UTF-8"));
+    }
+
+    #[test]
+    fn lines_that_end_with_a_cr_alone_are_lines() {
+        let path = std::env::temp_dir().join(format!("rf-textload-cr-{}.txt", std::process::id()));
+        let lines = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let f = TextFile::open(&path).unwrap();
+            f.index_all();
+            (0..f.line_count()).map(|i| f.line(i).unwrap()).collect::<Vec<_>>()
+        };
+        // Excel for Mac's "CSV (Macintosh)" (#8587), in an old code page too
+        assert_eq!(lines(b"Name;City\rAna;Porto\rIvo;Split\r"), ["Name;City", "Ana;Porto", "Ivo;Split"]);
+        assert_eq!(lines(b"\xfe\xfd\xf0 a\rb"), ["şığ a", "b"]);
+        assert_eq!(lines(&b"0123456789\r".repeat(10_000)).len(), 10_000);
+        // the whole text has the same lines
+        assert_eq!(detect_and_decode(b"Name;City\rAna;Porto\r").0, "Name;City\nAna;Porto\n");
+        // a text with other line breaks keeps its CRs, also one whose first line break stands where the beginning ends
+        assert_eq!(lines(b"10%\r20%\r100%\r\ndone\n"), ["10%\r20%\r100%", "done"]);
+        assert_eq!(detect_and_decode(b"a\r\nb\r\n").0, "a\r\nb\r\n");
+        let long = [vec![b'x'; SNIFF - 1], b"\r\nb\r\n".to_vec()].concat();
+        assert_eq!(lines(&long).len(), 2);
+        assert!(detect_and_decode(&long).0.ends_with("x\r\nb\r\n"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

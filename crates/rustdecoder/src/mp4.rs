@@ -839,6 +839,11 @@ fn parse_trak(b: &[u8], movie_timescale: u32, fragmented: bool) -> Result<(Track
     if let Some(stsd) = child(&stbl, b"stsd") {
         parse_stsd(stsd, &mut t)?;
     }
+    // (the sample entry has 16 bits for the rate, and 0 stands there for one that does not fit, such as 96 kHz: the track's own clock
+    // says it, #8675)
+    if kind == Kind::Audio && t.sample_rate == 0 {
+        t.sample_rate = timescale;
+    }
     let table = match t.codec {
         Codec::Pcm { bits, .. } if kind == Kind::Audio => pcm_chunks(&stbl, t.channels as u64 * bits.div_ceil(8) as u64),
         _ => samples(&stbl),
@@ -933,6 +938,9 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
             let mut rate = c.u32()? >> 16;
             let mut lpcm_flags = 0u32;
             match version {
+                // (ffmpeg 8 writes version 1 for a rate above 65535 Hz: half of it in the entry, the whole one in an `srat` box, which stands
+                // where QuickTime has its 16 bytes, #8675)
+                1 if e.get(32..36) == Some(b"srat") => {}
                 1 => c.skip(16)?,
                 2 => {
                     c.skip(4)?;
@@ -952,6 +960,9 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
                 t.fourcc = PCM_U8;
             }
             let kids = children(c.rest()).unwrap_or_default();
+            if let Some(&[a, b, c, d]) = child(&kids, b"srat").and_then(|x| x.get(4..8)) {
+                t.sample_rate = u32::from_be_bytes([a, b, c, d]);
+            }
             t.codec = match &fourcc {
                 b"mp4a" => match esds(&kids) {
                     // object type 0x6B: MPEG-1 audio, 0x69: MPEG-2 audio (Layer III in practice)
@@ -979,7 +990,10 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Result<()> {
                 // QuickTime LPCM: flags 1 = float, 2 = big endian
                 b"lpcm" => Codec::Pcm { bits, float: lpcm_flags & 1 != 0, big_endian: lpcm_flags & 2 != 0 },
                 b"ipcm" | b"fpcm" => {
-                    let le = child(&kids, b"pcmC").and_then(|p| p.get(4)).is_some_and(|f| f & 1 != 0);
+                    let pcmc = child(&kids, b"pcmC").unwrap_or_default();
+                    let le = pcmc.get(4).is_some_and(|f| f & 1 != 0);
+                    // (the sample entry says 16 for any size: 24-bit sound was read as 16-bit and played as noise, #8670)
+                    let bits = pcmc.get(5).map_or(bits, |&b| u16::from(b));
                     Codec::Pcm { bits, float: &fourcc == b"fpcm", big_endian: !le }
                 }
                 _ => Codec::Other,

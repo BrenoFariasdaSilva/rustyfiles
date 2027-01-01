@@ -166,6 +166,7 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
     match rf_ui::root::open(options, cx, move |window, cx| {
         // it often lies over a main window: with glass behind it, the glass must not bend its picture
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
+        rf_win::menu_theme::follow(crate::look::window::hwnd_of(window));
         cx.new(|cx| {
             let mut v = PropsView::new(paths, images, window, cx);
             v.locked = locked;
@@ -1654,8 +1655,7 @@ impl PropsView {
         ];
         let open = self.advanced_open;
         rows.push(
-            h_flex()
-                .id("adv")
+            rf_ui::a11y::toggle_button(h_flex().id("adv"), t!("Gelişmiş öznitelikler"), open)
                 .gap_1p5()
                 .py(px(6.))
                 .items_center()
@@ -2097,8 +2097,7 @@ impl PropsView {
             let on = k == sel;
             let group = e.sid.starts_with("S-1-5-32-") || e.sid == "S-1-1-0" || e.sid == "S-1-5-11" || e.sid.starts_with("S-1-15-");
             list.push(
-                h_flex()
-                    .id(("ace", k))
+                rf_ui::a11y::option(h_flex().id(("ace", k)), e.name.clone(), on)
                     .gap_2()
                     .px_2()
                     .py(px(5.))
@@ -2304,8 +2303,7 @@ impl PropsView {
         for (k, g) in s.list.iter().enumerate() {
             let on = k == sel;
             list.push(
-                h_flex()
-                    .id(("sig", k))
+                rf_ui::a11y::option(h_flex().id(("sig", k)), g.signer.clone(), on)
                     .px_1()
                     .py(px(5.))
                     .rounded(px(4.))
@@ -2580,8 +2578,7 @@ fn value_cell(p: &Palette, group: SharedString, v: String) -> AnyElement {
         .child(div().flex_1().min_w_0().child(v))
         .when(!copy.trim().is_empty(), |d| {
             d.child(
-                div()
-                    .id(id)
+                rf_ui::a11y::button(div().id(id), t!("Kopyala"))
                     .flex_shrink_0()
                     .p(px(3.))
                     .rounded(theme::RADIUS_SM)
@@ -2682,8 +2679,7 @@ fn default_app_row(app: &rf_win::openwith::App, current: bool, ext: &str, view: 
 }
 
 fn link_button(p: &Palette, id: &'static str, icon: L, label: &'static str) -> Stateful<Div> {
-    h_flex()
-        .id(id)
+    rf_ui::a11y::link(h_flex().id(id), label)
         .gap_1p5()
         .items_center()
         .flex_shrink_0()
@@ -2731,8 +2727,7 @@ fn check_row(
         None => (Some(p.accent), Some(L::Minus)),
         Some(false) => (None, None),
     };
-    h_flex()
-        .id(id)
+    rf_ui::a11y::checkbox(h_flex().id(id), label, on == Some(true))
         .gap_3()
         .py(px(7.))
         .items_center()
@@ -2823,8 +2818,7 @@ impl Render for PropsView {
         let show_tabs = pages.len() > 1;
         let tab_btn = |pg: Page, label: &'static str| {
             let on = pg == self.page;
-            div()
-                .id(label)
+            rf_ui::a11y::tab(div().id(label), label, on)
                 .flex_1()
                 .h(px(32.))
                 .px_2()
@@ -2883,8 +2877,7 @@ impl Render for PropsView {
         };
 
         let button = |id: &'static str, label: &'static str, primary: bool| {
-            div()
-                .id(id)
+            rf_ui::a11y::button(div().id(id), label)
                 .min_w(px(88.))
                 .h(px(32.))
                 .px_4()

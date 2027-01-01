@@ -1029,6 +1029,28 @@ pub fn exclude_from_capture(hwnd: isize, on: bool) {
     }
 }
 
+/// Whether a graphics card of this PC that has a screen can draw the glass (a Direct3D 11 device at feature level 11_0), asked the way
+/// the engine asks. Makes a device and lets it go again, which takes a moment: not for the interface thread. With no answer from
+/// Windows about the cards it says yes, and the engine finds out.
+pub fn card_available() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return true };
+        let (mut i, mut asked) = (0, false);
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            if adapter.EnumOutputs(0).is_err() {
+                continue;
+            }
+            asked = true;
+            if gpu::Gpu::on_adapter(&adapter).is_ok() {
+                return true;
+            }
+        }
+        !asked
+    }
+}
+
 /// Draws the same glass the live path draws, through the same renderer code, over a picture the caller gives, into a private texture,
 /// and returns its pixels as premultiplied BGRA, `rect` sized. Creates no window and no swap chain; tries a hardware device first and
 /// falls back to WARP (a CI runner has no GPU). The look is the default one ([`LookParams::DEFAULT`]), not the process-wide one. A

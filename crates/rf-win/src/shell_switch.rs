@@ -28,8 +28,10 @@ pub fn has_shell_app_runtime() -> bool {
 }
 
 /// The guard next to `exe` (rustyfiles.exe), when there is one: a build without it (a development build) cannot offer the switch.
+/// Normalized through [`crate::package::stable_install_path`] so versioned installs (e.g. Scoop) register their `current` path.
 pub fn guard_next_to(exe: &Path) -> Option<PathBuf> {
-    Some(exe.parent()?.join(GUARD_FILE)).filter(|g| g.is_file())
+    let guard = exe.parent()?.join(GUARD_FILE);
+    guard.is_file().then(|| crate::package::stable_install_path(&guard))
 }
 
 /// The value written for `guard`: its path in quotes (a path with spaces is one program to Winlogon then).
@@ -37,10 +39,64 @@ pub fn value_for(guard: &Path) -> String {
     format!("\"{}\"", guard.display())
 }
 
-/// Whether `value` (the `Shell` value as read) names `guard`, quoted or not, in any letter case.
+/// Whether `value` (the `Shell` value as read) names `guard`, quoted or not, in any letter case, or resolves to the same file
+/// through a directory junction/symlink (such as Scoop's `current` link).
 pub fn names_guard(value: &str, guard: &Path) -> bool {
     let v = value.trim().trim_matches('"');
-    v.eq_ignore_ascii_case(&guard.display().to_string())
+    if v.eq_ignore_ascii_case(&guard.display().to_string()) {
+        return true;
+    }
+    same_file(Path::new(v), guard)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    let Ok(ra) = std::fs::canonicalize(a) else { return false };
+    let Ok(rb) = std::fs::canonicalize(b) else { return false };
+    ra == rb
+}
+
+/// Whether `cur` and `guard` live under the same versioned-package root whose active directory is a `current` junction/symlink
+/// (e.g. `<root>\1.3.6-beta.1\current\rustyfiles-shellguard.exe` vs `<root>\current\current\rustyfiles-shellguard.exe`).
+fn same_versioned_root(cur: &Path, guard: &Path) -> bool {
+    for ancestor in guard.ancestors().skip(1) {
+        if ancestor.file_name().is_some_and(|n| n.eq_ignore_ascii_case("current"))
+            && let Some(root) = ancestor.parent()
+            && std::fs::symlink_metadata(ancestor).is_ok_and(|m| m.file_type().is_symlink() || {
+                use std::os::windows::fs::MetadataExt;
+                m.file_attributes() & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            })
+            && cur.starts_with(root)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an existing `Winlogon\Shell` value should be rewritten to `guard`: only when it already names our guard, differs from
+/// `value_for(guard)`, and either its target vanished, points to the same file via a versioned path, or sits in a sibling version
+/// folder under the same `current`-linked package root.
+pub fn should_heal(current_value: &str, guard: &Path) -> bool {
+    if !is_ours(current_value) {
+        return false;
+    }
+    let trimmed = current_value.trim().trim_matches('"');
+    let want = guard.display().to_string();
+    if trimmed.eq_ignore_ascii_case(&want) {
+        return false;
+    }
+    let cur = Path::new(trimmed);
+    !cur.is_file() || same_file(cur, guard) || same_versioned_root(cur, guard)
+}
+
+/// Re-points a stale or version-pinned `Winlogon\Shell` entry to `guard` (analogous to `default_fm::heal`). Returns `true` when
+/// the registry value was updated.
+pub fn heal(guard: &Path) -> bool {
+    let Some(cur) = current() else { return false };
+    if !should_heal(&cur, guard) {
+        return false;
+    }
+    set(guard, true).is_ok()
 }
 
 /// The user's `Shell` value now, when there is one.
@@ -227,5 +283,51 @@ mod tests {
         assert_eq!(shell_app_runtime_path_in(None), Path::new(r"C:\Windows\System32\ShellAppRuntime.exe"));
         assert_eq!(shell_app_runtime_path_in(Some(OsStr::new(""))), Path::new(r"C:\Windows\System32\ShellAppRuntime.exe"));
         assert_eq!(shell_app_runtime_path_in(Some(OsStr::new(r"D:\Win"))), Path::new(r"D:\Win\System32\ShellAppRuntime.exe"));
+    }
+
+    #[test]
+    fn should_heal_rewrites_missing_or_sibling_versioned_guard_but_leaves_other_shells_alone() {
+        let root = std::env::temp_dir().join(format!("rf-shell-heal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let v1 = root.join("1.3.6-beta.1").join("current");
+        let v3 = root.join("1.3.6-beta.3").join("current");
+        let other = root.join("other-install");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v3).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let g_v1 = v1.join(GUARD_FILE);
+        let g_v3 = v3.join(GUARD_FILE);
+        let g_other = other.join(GUARD_FILE);
+        std::fs::write(&g_v1, b"v1").unwrap();
+        std::fs::write(&g_v3, b"v3").unwrap();
+        std::fs::write(&g_other, b"other").unwrap();
+
+        // Create a Windows directory junction `root\current -> root\1.3.6-beta.3` (no admin needed, same as Scoop).
+        let junction = root.join("current");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(root.join("1.3.6-beta.3"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        let g_current = junction.join("current").join(GUARD_FILE);
+        // Stable install path rewrites the active versioned path to `current`, but not an older version.
+        assert_eq!(crate::package::stable_install_path(&g_v3), g_current);
+        assert_eq!(crate::package::stable_install_path(&g_v1), g_v1);
+        // `names_guard` recognizes the `current` junction and the active versioned path as the same guard.
+        assert!(names_guard(&value_for(&g_current), &g_v3));
+        assert!(names_guard(&value_for(&g_v3), &g_current));
+        // `should_heal` updates: (1) active versioned path -> `current`, (2) sibling older version -> `current`, (3) missing guard -> `current`.
+        assert!(should_heal(&value_for(&g_v3), &g_current));
+        assert!(should_heal(&value_for(&g_v1), &g_current));
+        assert!(should_heal(r#""Z:\gone\rustyfiles-shellguard.exe""#, &g_current));
+        // `should_heal` does NOT touch: already exact, explorer.exe, or an unrelated existing install.
+        assert!(!should_heal(&value_for(&g_current), &g_current));
+        assert!(!should_heal("explorer.exe", &g_current));
+        assert!(!should_heal(&value_for(&g_other), &g_v3));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

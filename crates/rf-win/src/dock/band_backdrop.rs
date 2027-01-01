@@ -896,6 +896,20 @@ fn configure_dwm(h: HWND) {
     }
 }
 
+/// Puts a bar that was just made behind the island. A new window starts as the FIRST of the always-on-top ones, over the islands, so it
+/// is sent behind them while a full-screen program is in front on another monitor too (`suppressed`): `update_existing` leaves the order
+/// alone as long as that lasts, and the bar lay over the icons until the program was left. That moves nothing to the front; only with no
+/// island to stand behind would it, and that waits.
+fn first_place(h: HWND, behind_hwnd: isize, suppressed: bool) {
+    let after = insert_after(behind_hwnd);
+    if suppressed && (after == HWND_TOPMOST || !crate::window::is_topmost(behind_hwnd)) {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
 fn create_glass(spec: Spec) -> Option<Win> {
     static CLASS_ONCE: Once = Once::new();
     let hinst = register_class(&CLASS_ONCE, CLASS_GLASS)?;
@@ -906,15 +920,10 @@ fn create_glass(spec: Spec) -> Option<Win> {
         let h = CreateWindowExW(ex, CLASS_GLASS, w!(""), WS_POPUP, r.left, r.top, r.width(), r.height(), None, None, Some(hinst.into()), None).ok()?;
         configure_dwm(h);
         let hwnd = h.0 as isize;
-        if island::topmost_suppressed() {
-            let _ = SetWindowPos(h, None, r.left, r.top, r.width(), r.height(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        } else {
-            let after = insert_after(spec.behind_hwnd);
-            let _ = SetWindowPos(h, Some(after), r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        }
+        let suppressed = island::topmost_suppressed();
+        first_place(h, spec.behind_hwnd, suppressed);
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        first_place(h, spec.behind_hwnd, suppressed);
         if !crate::glass::attach_with(hwnd, glass_options_for(spec)) {
             let _ = DestroyWindow(h);
             return None;
@@ -934,11 +943,10 @@ fn create_layered(spec: Spec) -> Option<Win> {
         configure_dwm(h);
         paint_layered_full(h, spec);
         apply_shape_region(h, spec);
+        let suppressed = island::topmost_suppressed();
+        first_place(h, spec.behind_hwnd, suppressed);
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        if !island::topmost_suppressed() {
-            let after = insert_after(spec.behind_hwnd);
-            let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        }
+        first_place(h, spec.behind_hwnd, suppressed);
         Some(Win { mon: spec.mon, hwnd: h.0 as isize, kind: SurfaceKind::Layered, spec })
     }
 }
@@ -1093,6 +1101,28 @@ mod tests {
         assert_eq!(kind_for(Style::Blur, true, true), SurfaceKind::Layered);
         assert_eq!(kind_for(Style::Solid, true, false), SurfaceKind::Layered);
         assert_eq!(kind_for(Style::MergeBar, false, false), SurfaceKind::Layered);
+    }
+
+    /// A bar made while a full-screen program is in front on another monitor stands behind the islands from the start. Real windows, far
+    /// off the screen.
+    #[test]
+    fn a_new_bar_stands_behind_the_islands_during_a_full_screen_program_too() {
+        let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = || unsafe { CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP, -30000, -30000, 10, 10, None, None, None, None) }.unwrap();
+        for suppressed in [false, true] {
+            let (island, bar) = (window(), window());
+            assert!(island::is_above(bar.0 as isize, island.0 as isize), "a new window starts over the ones that are there");
+            first_place(bar, island.0 as isize, suppressed);
+            assert!(island::is_above(island.0 as isize, bar.0 as isize), "suppressed: {suppressed}");
+            assert!(crate::window::is_topmost(bar.0 as isize));
+            // with no island to stand behind it is not brought to the front of the program
+            let other = window();
+            first_place(bar, 0, true);
+            assert!(island::is_above(other.0 as isize, bar.0 as isize));
+            for h in [other, bar, island] {
+                let _ = unsafe { DestroyWindow(h) };
+            }
+        }
     }
 
     /// A bar that lost its always-on-top place gets it back at the next look, right behind the islands. Real windows, far off the screen.

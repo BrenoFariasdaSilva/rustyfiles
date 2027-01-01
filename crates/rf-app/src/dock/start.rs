@@ -757,11 +757,18 @@ impl StartView {
     pub fn show_power_menu(&mut self, cx: &mut Context<Self>) {
         if self.open() && self.shown {
             self.app_menu = None;
-            self.power_hi = 0;
-            self.set_power(PowerMenu::Open, cx);
+            self.open_power_at_shut_down(cx);
         } else {
             self.power_on_shown = true;
         }
+    }
+
+    /// The power menu as Alt+F4 opens it: "Shut down" is the row Enter takes, as in the box Windows shows for these keys. (Opened with
+    /// its button, the menu begins at the top.)
+    fn open_power_at_shut_down(&mut self, cx: &mut Context<Self>) {
+        self.set_power(PowerMenu::Open, cx);
+        self.power_hi = power::shut_down_row(&self.power_items);
+        cx.notify();
     }
 
     /// Opens the text-box right-click menu for the search field at `screen_pos` (logical screen coords).
@@ -786,8 +793,7 @@ impl StartView {
         self.sync_placeholder(window, cx);
         self.focus_field(window, cx);
         if std::mem::take(&mut self.power_on_shown) {
-            self.power_hi = 0;
-            self.set_power(PowerMenu::Open, cx);
+            self.open_power_at_shut_down(cx);
         }
         cx.notify();
     }
@@ -1251,7 +1257,7 @@ impl StartView {
         Self::let_it_come_forward();
         std::thread::spawn(move || {
             // (the path is not logged: it can be a document from the user's recent files)
-            super::panel_parts::open_now("start: a file or folder could not be opened", move || rf_win::openrules::open(&path));
+            super::panel_parts::open_now("start: a file or folder could not be opened", move || rf_win::openrules::open_and_note(&path));
         });
     }
 
@@ -2237,8 +2243,7 @@ impl StartView {
                 Entry::Item(Item { target: Target::App { id, name }, .. }) => Some(AppEntry { id: id.clone(), name: name.clone() }),
                 _ => None,
             };
-            let mut row = h_flex()
-                .id(("start-result", ix))
+            let mut row = rf_ui::a11y::option(h_flex().id(("start-result", ix)), title.clone(), sel)
                 .group("start-result")
                 .relative()
                 .h(px(RESULT_H))
@@ -2254,14 +2259,13 @@ impl StartView {
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_sm().truncate().child(title))
+                        .child(div().text_sm().truncate().child(title.clone()))
                         .when(!detail.is_empty(), |d| d.child(div().text_xs().text_color(tertiary).truncate().child(detail))),
                 )
                 // The small arrow at the row's end: this row's details beside the list, without opening it (a click on the row itself
                 // opens it). It shows on the row under the pointer and stays on the selected one, pointing at the pane.
                 .child(
-                    div()
-                        .id(("start-result-more", ix))
+                    rf_ui::a11y::button(div().id(("start-result-more", ix)), title.clone())
                         .size(px(24.))
                         .flex_shrink_0()
                         .flex()
@@ -2364,8 +2368,7 @@ impl StartView {
         let head = super::grow_host::head_layout(cx).map(|l| l.head);
         let power_right = head.map_or(PAD, |h| h.side);
         let item = move |id: (&'static str, usize), icon: L, label: &'static str, hot: bool| {
-            h_flex()
-                .id(id)
+            rf_ui::a11y::menu_item(h_flex().id(id), label, true, None, None, hot)
                 .h(px(MENU_ROW))
                 .px(px(10.))
                 .gap_3()
@@ -2459,8 +2462,7 @@ impl StartView {
                 let yes_on = self.confirm_yes;
                 let field = pal.field_fill().hsla();
                 let answer = |id: &'static str, label: &'static str, yes: bool, hot: bool, faint: bool, cx: &mut Context<Self>| {
-                    div()
-                        .id(id)
+                    rf_ui::a11y::menu_button(div().id(id), label, !faint)
                         .flex_1()
                         .h(px(34.))
                         .flex()

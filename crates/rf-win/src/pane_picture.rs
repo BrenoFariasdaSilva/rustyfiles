@@ -132,8 +132,13 @@ fn embedded_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode,
 
 // WIC can change channel values even when converting the Windows standard
 // sRGB profile to EXIF sRGB. Match the whole profile, never its display name.
-fn already_srgb(profile: &IWICColorContext) -> bool {
+pub(crate) fn is_windows_srgb_profile(bytes: &[u8]) -> bool {
     use sha2::{Digest, Sha256};
+    bytes.len() == 3144
+        && format!("{:x}", Sha256::digest(bytes)) == "2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e"
+}
+
+fn already_srgb(profile: &IWICColorContext) -> bool {
     unsafe {
         if profile.GetType() == Ok(windows::Win32::Graphics::Imaging::WICColorContextExifColorSpace) {
             return profile.GetExifColorSpace() == Ok(1);
@@ -141,7 +146,7 @@ fn already_srgb(profile: &IWICColorContext) -> bool {
         let mut bytes = [0; 3144];
         let mut len = 0;
         profile.GetProfileBytes(&mut bytes, &mut len).is_ok() && len as usize == bytes.len()
-            && format!("{:x}", Sha256::digest(bytes)) == "2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e"
+            && is_windows_srgb_profile(&bytes)
     }
 }
 
@@ -202,16 +207,18 @@ pub fn source_colour(path: &Path) -> Option<String> {
 }
 
 // The camera and Photoshop readers have already unpacked their pixels. Keep the source
-// precision until WIC has applied the document profile, then return straight RGBA.
+// precision until WIC has applied the document profile, then return straight RGBA. With a CMYK profile `rgb` holds four
+// 8-bit parts a pixel, 0 for no ink.
 pub(crate) fn profile_to_srgb(bytes: &[u8], width: u32, height: u32, rgb: &[u8], bits: u16) -> Option<Vec<u8>> {
-    use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat48bppRGB};
-    let format = match bits {
-        8 => GUID_WICPixelFormat24bppRGB,
-        16 => GUID_WICPixelFormat48bppRGB,
+    use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat48bppRGB};
+    let (format, pixel) = match (bytes.get(16..20)?, bits) {
+        (b"RGB ", 8) => (GUID_WICPixelFormat24bppRGB, 3),
+        (b"RGB ", 16) => (GUID_WICPixelFormat48bppRGB, 6),
+        (b"CMYK", 8) => (GUID_WICPixelFormat32bppCMYK, 4),
         _ => return None,
     };
-    let stride = width.checked_mul(3 * u32::from(bits / 8))?;
-    if !(128..=4 << 20).contains(&bytes.len()) || &bytes[16..20] != b"RGB "
+    let stride = width.checked_mul(pixel)?;
+    if !(128..=4 << 20).contains(&bytes.len())
         || rgb.is_empty() || stride.checked_mul(height)? as usize != rgb.len()
     {
         return None;
