@@ -943,6 +943,8 @@ struct Tab {
     last_front: u64,
     /// When it was last used, for "Next / Previous tab in recently used order".
     used: TabUse,
+    /// The sidebar's folder tree as this tab left it (`Settings::sidebar_tree_per_tab`).
+    tree: sidebar_tree::TabTree,
 }
 
 /// When a tab was last used (issue 5967). Kept in the tab, so that moving, closing or splitting tabs cannot mix the order up.
@@ -967,6 +969,7 @@ impl Tab {
             back_to: None,
             last_front: now_secs(),
             used: TabUse::default(),
+            tree: Default::default(),
         }
     }
 
@@ -6338,6 +6341,7 @@ impl Workspace {
         for tree in self.side_tree.views() {
             tree.update(cx, |t, cx| t.release_paths(paths, cx));
         }
+        self.tabs.iter_mut().for_each(|t| t.tree.release_paths(paths));
     }
 
     fn release_drive(&mut self, letter: char, cx: &mut Context<Self>) {
@@ -6357,6 +6361,7 @@ impl Workspace {
         for tree in self.side_tree.views() {
             tree.update(cx, |t, cx| t.release_drive(letter, cx));
         }
+        self.tabs.iter_mut().for_each(|t| t.tree.release_drive(letter));
         self.preview.update(cx, |pv, cx| pv.release_drive(letter, cx));
         self.images.update(cx, |c, _| c.cancel_pending());
         cx.notify();

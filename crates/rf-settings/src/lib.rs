@@ -2368,6 +2368,9 @@ pub struct Settings {
     pub sidebar_tree_close_others: bool,
     /// Following a pinned folder reveals it under Folders instead of selecting the shortcut (issue 7670).
     pub sidebar_tree_follow_pins: bool,
+    /// Each tab has its own open folders, selection and scroll position in the tree, as Explorer's tabs do (discussion 8743). Off by
+    /// default: one tree for all the window's tabs.
+    pub sidebar_tree_per_tab: bool,
     /// The pinned folders always show, without their heading, and each has an arrow that opens its subfolders in place. Off by default.
     pub sidebar_pins_tree: bool,
     /// Text typed into the address field that names no place that exists is tried as a program (`cmd`, `wt`, `"C:\Tools\x.exe" /s`) and
@@ -3584,6 +3587,7 @@ impl Default for Settings {
             sidebar_tree_follow: true,
             sidebar_tree_close_others: false,
             sidebar_tree_follow_pins: false,
+            sidebar_tree_per_tab: false,
             sidebar_pins_tree: false,
             address_commands: true,
             address_real_names: false,
@@ -4886,6 +4890,16 @@ fn closing_the_other_branches_of_the_tree_is_opt_in() {
     s.sidebar_tree_close_others = true;
     let saved = toml::to_string_pretty(&s).unwrap();
     assert!(Settings::parse_lenient(&saved).unwrap().sidebar_tree_close_others);
+}
+
+#[cfg(test)]
+#[test]
+fn a_tree_for_each_tab_is_opt_in() {
+    let mut s = Settings::parse_lenient("sidebar_tree = true").unwrap();
+    assert!(!s.sidebar_tree_per_tab);
+    s.sidebar_tree_per_tab = true;
+    let saved = toml::to_string_pretty(&s).unwrap();
+    assert!(Settings::parse_lenient(&saved).unwrap().sidebar_tree_per_tab);
 }
 
 #[cfg(test)]
