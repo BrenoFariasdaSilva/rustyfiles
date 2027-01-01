@@ -537,7 +537,21 @@ pub fn image_names(cat: Category, ext: &str) -> Vec<&'static str> {
     if cat == Category::Folder && ext.is_empty() {
         FOLDER_NAMES.to_vec()
     } else {
-        vec![freedesktop_name(cat, ext)]
+        // Packs differ in the names they ship. Prefer a specific match, then the category's icon.
+        match ext {
+            "rar" => vec!["application-x-rar", "application-vnd.rar", "package-x-generic"],
+            "flac" => vec!["audio-flac", "audio-x-flac", "audio-x-generic"],
+            "mp3" => vec!["audio-mpeg", "audio-x-generic"],
+            "mp4" => vec!["video-mp4", "video-x-generic"],
+            _ => {
+                let name = freedesktop_name(cat, ext);
+                if cat == Category::Archive && name != "package-x-generic" {
+                    vec![name, "package-x-generic"]
+                } else {
+                    vec![name]
+                }
+            }
+        }
     }
 }
 
@@ -781,6 +795,17 @@ mod tests {
     #[test]
     fn default_keeps_shell_icons() {
         assert!(image(IconThemePref::Windows, "", Category::Folder, "", 16).is_none());
+    }
+
+    #[test]
+    fn a_file_uses_its_specific_icon_before_the_pack_default() {
+        assert_eq!(image_names(Category::Archive, "rar"), ["application-x-rar", "application-vnd.rar", "package-x-generic"]);
+        assert_eq!(image_names(Category::Archive, "zip"), ["application-zip", "package-x-generic"]);
+        assert_eq!(image_names(Category::Audio, "flac"), ["audio-flac", "audio-x-flac", "audio-x-generic"]);
+        assert_eq!(image_names(Category::Audio, "mp3"), ["audio-mpeg", "audio-x-generic"]);
+        assert_eq!(image_names(Category::Video, "mp4"), ["video-mp4", "video-x-generic"]);
+        assert_eq!(image_names(Category::Audio, "wav"), ["audio-x-generic"]);
+        assert_eq!(image_names(Category::Folder, ""), FOLDER_NAMES);
     }
 
     #[test]

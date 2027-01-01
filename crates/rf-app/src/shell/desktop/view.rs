@@ -1501,7 +1501,7 @@ impl DesktopView {
                 self.images.update(cx, |c, cx| {
                     if thumbs && !it.cloud_placeholder {
                         // Even a small preview shows the same folder pictures. Fit the shell's answer on the worker.
-                        c.thumbnail_fit(&dir, &e, frame.tl.icon, px, cx)
+                        c.thumbnail_fit(&dir, &e, frame.tl.icon, px, cx).or_else(|| c.file_placeholder(&dir, &e, px, false, cx))
                     } else {
                         // The list's 32 px icon was stretched even at 100 % (a medium desktop icon is 48 px).
                         c.icon_sized(&dir, &e, px, cx)

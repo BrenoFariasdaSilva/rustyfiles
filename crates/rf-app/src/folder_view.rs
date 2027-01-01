@@ -9130,14 +9130,14 @@ impl FolderView {
             // (kept by the item's object id, size and time: a refresh of the folder keeps it, see `image_cache::device_thumb_key`)
             self.images.update(cx, |c, cx| c.device_thumb(&parsing, size, modified, crate::image_cache::ui_px(thumb_px), cx))
         });
-        // Settings › "Windows' icons while pictures load": until the tile's own picture comes, Windows' icon for the type (one for
-        // every plain folder, one per file type) instead of ours
-        // (an item with no folder, a phone's, has no Windows icon to wait for: ours stays, issue 5740)
-        let placeholder = thumb.is_none() && parent.is_some() && cx.global::<crate::settings::Settings>().windows_placeholder_icons.applies(e.is_dir());
-        let thumb = if placeholder {
-            parent.and_then(|d| self.images.update(cx, |c, cx| c.windows_icon(d, e, thumb_px, cx)))
+        // Keep the placeholder out of the thumbnail layout, including its size and video badge.
+        let (thumb, placeholder) = if thumb.is_none() && let Some(d) = parent {
+            let windows = cx.global::<crate::settings::Settings>().windows_placeholder_icons.applies(e.is_dir());
+            let icon = self.images.update(cx, |c, cx| c.file_placeholder(d, e, thumb_px, windows, cx));
+            let placeholder = windows || icon.is_some();
+            (icon, placeholder)
         } else {
-            thumb
+            (thumb, false)
         };
         // An online-only picture drawn with its thumbnail is not faded, as in File Explorer (issue 1745): faded, every photo of a
         // folder kept in the cloud looked washed out beside the downloaded ones. Hidden and cut files still fade, and so does an
