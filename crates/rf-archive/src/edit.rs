@@ -699,9 +699,13 @@ fn edit_part(archive: &Path) -> io::Result<(PathBuf, fs::File)> {
 
 /// Waits until the finished part file is on the disk, so the rename over the archive cannot
 /// outrun its data (issue 9011). Opened for writing without truncating: the writers that made
-/// it have already closed it.
+/// it have already closed it. A share that has no such call (some network and FUSE ones) says so:
+/// the archive is saved there as before.
 fn sync_part(part: &Path) -> io::Result<()> {
-    fs::OpenOptions::new().write(true).open(part)?.sync_all()
+    match fs::OpenOptions::new().write(true).open(part)?.sync_all() {
+        Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) || cfg!(windows) && e.raw_os_error() == Some(1) => Ok(()),
+        other => other,
+    }
 }
 
 /// Waits until the rename itself is on the disk. Best effort, and only where a folder can be
