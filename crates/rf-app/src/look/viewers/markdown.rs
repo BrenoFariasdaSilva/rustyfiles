@@ -139,6 +139,7 @@ pub(crate) fn github_alerts(md: &str) -> String {
 pub(crate) fn html_blocks_as_text(md: &str) -> String {
     let mut out = String::with_capacity(md.len());
     let (mut fence, mut in_block, mut in_comment, mut prev_blank) = (None::<(char, usize)>, false, false, true);
+    let mut lists = HtmlLists::default();
     for line in md.lines() {
         let t = line.trim_start();
         let lead = line.len() - t.len();
@@ -152,14 +153,15 @@ pub(crate) fn html_blocks_as_text(md: &str) -> String {
             in_block = false;
         } else if in_block || in_comment || (lead < 4 && starts_html_block(t, prev_blank)) {
             in_block = true;
-            let text = strip_tags(line, &mut in_comment);
-            let text = text.trim();
-            if !text.is_empty() {
-                out.push_str(text);
-                out.push('\n');
+            for part in list_parts(line) {
+                let text = lists.strip(part, &mut in_comment);
+                lists.push_line(&text, &mut out);
             }
             prev_blank = false;
             continue;
+        }
+        if !t.is_empty() {
+            lists.leave_items();
         }
         prev_blank = t.is_empty();
         out.push_str(line);
@@ -182,9 +184,10 @@ pub(crate) fn html_blocks_as_text(md: &str) -> String {
 pub(crate) fn html_page_as_text(html: &str) -> String {
     // a line break before each block-level tag, so that a heading or a paragraph is a line of its own
     const BREAK_BEFORE: &[&str] = &[
-        "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr", "br", "table", "ul", "ol", "blockquote", "section", "article", "pre",
-        "hr", "header", "footer", "nav", "main", "aside", "figure", "figcaption", "dt", "dd", "details", "summary",
+        "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "br", "table", "blockquote", "section", "article", "pre", "hr", "header", "footer", "nav", "main", "aside", "figure", "figcaption", "dt", "dd", "details", "summary",
     ];
+    // (a list's lines follow each other)
+    const LINE_BEFORE: &[&str] = &["li", "ul", "ol"];
     let mut spaced = String::with_capacity(html.len() + html.len() / 16);
     let mut rest = html;
     while let Some(i) = rest.find('<') {
@@ -194,6 +197,8 @@ pub(crate) fn html_page_as_text(html: &str) -> String {
         let name: String = after.chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
         if BREAK_BEFORE.contains(&name.as_str()) {
             spaced.push_str("\n\n");
+        } else if LINE_BEFORE.contains(&name.as_str()) {
+            spaced.push('\n');
         }
         spaced.push('<');
         rest = &rest[i + 1..];
@@ -206,23 +211,131 @@ pub(crate) fn html_page_as_text(html: &str) -> String {
     spaced.push_str(rest);
     let mut out = String::with_capacity(spaced.len());
     let mut in_comment = false;
-    let mut blank = true;
+    let mut lists = HtmlLists::default();
+    let mut blank = false;
     for line in spaced.lines() {
-        let text = strip_tags(line, &mut in_comment);
-        // (a line indented by the page's source would read as a Markdown code block: the indentation goes)
+        let text = lists.strip(line, &mut in_comment);
+        if text.trim().is_empty() {
+            blank = true;
+            continue;
+        }
+        if blank && !out.is_empty() && !lists.at_item() {
+            lists.gap = true;
+        }
+        blank = false;
+        lists.push_line(&text, &mut out);
+    }
+    if blank && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// The HTML lists a line stands in, so that their items get the bullets and numbers of Markdown.
+#[derive(Default)]
+struct HtmlLists {
+    /// From the outermost in: the number of the next item (`None` in a `<ul>`), and how far the text of the open item is indented.
+    open: Vec<(Option<u32>, usize)>,
+    /// The bullet or number of an item whose text has not come yet.
+    marker: Option<String>,
+    /// A blank line has to come before the next line: it starts a list, or a paragraph.
+    gap: bool,
+    /// A list has just ended: a blank line has to come before the next line, unless that is an item too.
+    ended: bool,
+}
+
+impl HtmlLists {
+    /// Lists deeper than this are shown at this depth: a broken page can open thousands of them.
+    const DEEPEST: usize = 16;
+
+    /// [`strip_tags`] for a line that has a list's tag at its start at most (see [`list_parts`]).
+    fn strip(&mut self, line: &str, in_comment: &mut bool) -> String {
+        if !*in_comment && let Some((name, closing, tag)) = list_tag(line.trim_start()) {
+            match (name, closing) {
+                ("li", false) => {
+                    let marker = match self.open.last_mut() {
+                        Some((next, indent)) => {
+                            *indent = 0;
+                            let n = attr(tag, "value").and_then(|v| v.parse().ok()).or(*next);
+                            if next.is_some() {
+                                *next = n.map(|n: u32| n.saturating_add(1));
+                            }
+                            next.and(n)
+                        }
+                        None => None,
+                    };
+                    self.marker = Some(marker.map_or("- ".to_string(), |n| format!("{n}. ")));
+                }
+                (_, false) => {
+                    let first = (name == "ol").then(|| attr(tag, "start").and_then(|v| v.parse().ok()).unwrap_or(1));
+                    // (in Markdown, only a list that starts at 1 may follow a line of text)
+                    self.gap |= self.open.is_empty() || first.is_some_and(|n| n != 1);
+                    self.open.push((first, 0));
+                }
+                ("li", true) => {}
+                (_, true) => {
+                    self.marker = None;
+                    self.ended |= self.open.pop().is_some();
+                }
+            }
+        }
+        strip_tags(line, in_comment)
+    }
+
+    /// Whether the next line starts an item.
+    fn at_item(&self) -> bool {
+        self.marker.is_some()
+    }
+
+    /// The Markdown between the HTML ended the items: an item that comes now is indented no more.
+    fn leave_items(&mut self) {
+        self.open.iter_mut().for_each(|(_, indent)| *indent = 0);
+        (self.marker, self.gap, self.ended) = (None, false, false);
+    }
+
+    /// Adds a line of text, as an item or within one where it is in a list. (The indentation it has in the HTML goes: Markdown would
+    /// read it as a code block.)
+    fn push_line(&mut self, text: &str, out: &mut String) {
         let text = text.trim();
         if text.is_empty() {
-            if !blank {
-                out.push('\n');
-                blank = true;
+            return;
+        }
+        if (self.gap || self.ended && self.marker.is_none()) && !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        (self.gap, self.ended) = (false, false);
+        out.extend(std::iter::repeat_n(' ', self.open.iter().take(Self::DEEPEST).map(|(_, indent)| indent).sum()));
+        if let Some(marker) = self.marker.take() {
+            out.push_str(&marker);
+            if let Some((_, indent)) = self.open.last_mut() {
+                *indent = marker.len();
             }
-            continue;
         }
         out.push_str(text);
         out.push('\n');
-        blank = false;
     }
-    out
+}
+
+/// The tag of a list or an item that `t` starts with: its name, whether it closes, and its text.
+fn list_tag(t: &str) -> Option<(&'static str, bool, &str)> {
+    let (tag, _) = t.strip_prefix('<')?.split_once(['<', '>']).filter(|(tag, _)| t[tag.len() + 1..].starts_with('>'))?;
+    let name = tag.strip_prefix('/').unwrap_or(tag);
+    let name = name.split(|c: char| !c.is_ascii_alphanumeric()).next()?;
+    ["ul", "ol", "li"].into_iter().find(|n| n.eq_ignore_ascii_case(name)).map(|n| (n, tag.starts_with('/'), tag))
+}
+
+/// A line of HTML cut before each tag of a list or an item.
+fn list_parts(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut from = 0;
+    for (i, _) in line.match_indices('<') {
+        if i > from && list_tag(&line[i..]).is_some() {
+            parts.push(&line[from..i]);
+            from = i;
+        }
+    }
+    parts.push(&line[from..]);
+    parts
 }
 
 /// Whether a line opens an HTML block: a comment, or a tag at the start of a line. A tag of the block kind (`<p>`, `<div>`, a
@@ -555,6 +668,20 @@ mod tests {
         // a line that only begins like the end does not end it, and code in one line begins none
         assert_eq!(tame("```\n```js\n<p>kept</p>\n```\n"), "```\n```js\n<p>kept</p>\n```\n");
         assert_eq!(tame("```a```\n\n<p>text</p>\n"), "```a```\n\ntext\n");
+    }
+
+    #[test]
+    fn html_lists_keep_their_bullets_and_numbers() {
+        assert_eq!(tame("Features:\n<ul>\n  <li>One</li>\n  <li><b>Two</b>\n    words</li>\n</ul>\nAfter\n"), "Features:\n\n- One\n- **Two**\n  words\n\nAfter\n");
+        assert_eq!(tame("<ol><li>a</li><li>b</li></ol>\n\nAfter"), "1. a\n2. b\n\nAfter");
+        assert_eq!(tame("<ol start=\"9\">\n<li>a\n<ul><li>x</li><li>y</li></ul></li>\n<li>b\n<ul><li>z</li></ul></li></ol>"), "9. a\n   - x\n   - y\n10. b\n    - z");
+        assert_eq!(tame("<!-- <ul><li>no</li></ul> -->\n<p>text</p>\n"), "text\n");
+        // Markdown between the HTML stays as it is
+        assert_eq!(tame("<ul>\n<li>\n\n**a**\n\n</li>\n</ul>\n\nAfter\n"), "\n**a**\n\n\nAfter\n");
+        let page = "<p>Before</p>\n<ul>\n  <li><p>One</p>\n  <p>more</p></li>\n  <li>Two\n    <ol><li>x</li>\n <li>y</li></ol>\n  </li>\n</ul>\n<p>After</p>";
+        // a broken page that opens list after list
+        assert!(super::html_page_as_text(&"<ul><li>a".repeat(1000)).lines().all(|l| l.trim_start() == "- a" && l.len() < 40));
+        assert_eq!(super::html_page_as_text(page), "Before\n\n- One\n\n  more\n- Two\n  1. x\n  2. y\n\nAfter\n\n");
     }
 
     #[test]
