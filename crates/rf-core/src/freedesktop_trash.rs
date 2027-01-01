@@ -614,26 +614,34 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-            if let Err(e) = copy_tree(from, to) {
-                // The copy did not finish, so the half-copied tree at `to`
-                // is not the item: take it back rather than leaving an
-                // orphan in the trash (or a partial file at the restore
-                // path, which would block every later restore attempt).
-                // `to` did not exist before the copy: trashing reserves
-                // the name first, and restoring refuses a taken path.
-                let is_dir = std::fs::symlink_metadata(to).map(|m| m.is_dir()).unwrap_or(false);
-                if is_dir {
-                    // (a read-only folder in it can have been copied already)
-                    let _ = remove_folder(to);
-                } else {
-                    let _ = std::fs::remove_file(to);
+            // (not one source file is deleted before every one of them is on the other disk, and none that changed since it was read)
+            let whole = copy_tree(from, to).and_then(|copied| match copied.iter().find(|(p, as_read)| !as_read.is_still(p)) {
+                Some((p, _)) => Err(std::io::Error::other(format!("{} changed while it was copied", p.display()))),
+                None => Ok(copied),
+            });
+            let copied = match whole {
+                Ok(copied) => copied,
+                Err(e) => {
+                    // The copy did not finish, so the half-copied tree at `to`
+                    // is not the item: take it back rather than leaving an
+                    // orphan in the trash (or a partial file at the restore
+                    // path, which would block every later restore attempt).
+                    // `to` did not exist before the copy: trashing reserves
+                    // the name first, and restoring refuses a taken path.
+                    let is_dir = std::fs::symlink_metadata(to).map(|m| m.is_dir()).unwrap_or(false);
+                    if is_dir {
+                        // (a read-only folder in it can have been copied already)
+                        let _ = remove_folder(to);
+                    } else {
+                        let _ = std::fs::remove_file(to);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
+            };
             // `symlink_metadata`, not `is_dir`: a link to a folder is removed
             // as a link, never as the folder it points at.
             let is_dir = std::fs::symlink_metadata(from).map(|m| m.is_dir()).unwrap_or(false);
-            let gone = if is_dir { remove_folder(from) } else { std::fs::remove_file(from) };
+            let gone = remove_copied(from, &copied);
             // A file that could not be deleted is still whole at `from`, so its copy goes. A folder may have lost a part of
             // its files first: their only copy is then at `to`, and stays (issue #8540).
             if gone.is_err() && !is_dir {
@@ -642,6 +650,58 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
             gone
         }
         Err(e) => Err(e),
+    }
+}
+
+/// A file as it was when its copy began; of a folder only that it is one.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq)]
+struct AsRead(Option<(u64, Option<std::time::SystemTime>)>);
+
+#[cfg(target_os = "linux")]
+impl AsRead {
+    fn of(meta: &std::fs::Metadata) -> AsRead {
+        AsRead((!meta.is_dir()).then(|| (meta.len(), meta.modified().ok())))
+    }
+
+    fn is_still(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| *self == AsRead::of(&m))
+    }
+}
+
+/// Deletes what was copied from `from`, and only that: a file saved there or changed during the copy was deleted with the rest, and was
+/// not in the trash (issue 9007). Such a file stays, with the folders it is in, and is the error.
+#[cfg(target_os = "linux")]
+fn remove_copied(from: &Path, copied: &[(PathBuf, AsRead)]) -> std::io::Result<()> {
+    let remove = |path: &Path, as_read: &AsRead| {
+        if !as_read.is_still(path) {
+            return Err(std::io::Error::other(format!("{} changed while it was copied", path.display())));
+        }
+        if as_read.0.is_none() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) }
+    };
+    let (mut writable, mut first_err) = (false, None);
+    for (path, as_read) in copied {
+        let mut gone = remove(path, as_read);
+        // (nothing can be taken out of a read-only folder, see `remove_folder`)
+        if !writable && gone.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+            writable = true;
+            make_writable(from);
+            gone = remove(path, as_read);
+        }
+        if let Err(e) = gone {
+            first_err.get_or_insert(e);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+/// Waits until a copied file is on the disk: the original is deleted next, and a power cut left an empty copy (issue 9007). A file
+/// system that has no such call says so.
+#[cfg(target_os = "linux")]
+fn on_disk(copy: &Path) -> std::io::Result<()> {
+    match std::fs::File::open(copy).and_then(|f| f.sync_all()) {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput) => Ok(()),
+        other => other,
     }
 }
 
@@ -655,34 +715,44 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
 /// hangs the trash (or restore) instead of failing it, and a device such
 /// as `/dev/zero` would be read forever.
 /// The copy has the dates and permissions of the item, as a rename on one device
-/// keeps them.
+/// keeps them. What was copied is given back, what is in a folder before the folder.
 #[cfg(target_os = "linux")]
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<Vec<(PathBuf, AsRead)>> {
+    let mut copied = Vec::new();
+    copy_into(from, to, &mut copied)?;
+    Ok(copied)
+}
+
+#[cfg(target_os = "linux")]
+fn copy_into(from: &Path, to: &Path, copied: &mut Vec<(PathBuf, AsRead)>) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(from)?;
     if meta.file_type().is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
     } else if meta.is_dir() {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         // (closed to others from the start, and open to its owner so that it can be filled)
         std::fs::DirBuilder::new().mode(meta.permissions().mode() & 0o777 | 0o700).create(to)?;
         for entry in std::fs::read_dir(from)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+            copy_into(&entry.path(), &to.join(entry.file_name()), copied)?;
         }
         // (last: every item put in changes the date, and a read-only folder takes none)
         keep_dates(to, &meta);
         let _ = std::fs::set_permissions(to, meta.permissions());
-        Ok(())
+        // (the names in it; best effort, as every file in it is on the disk)
+        let _ = on_disk(to);
     } else if meta.is_file() {
         std::fs::copy(from, to)?;
         keep_dates(to, &meta);
-        Ok(())
+        on_disk(to)?;
     } else {
-        Err(std::io::Error::new(
+        return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             format!("{} is not a regular file, so it cannot be copied to another device", from.display()),
-        ))
+        ));
     }
+    copied.push((from.to_path_buf(), AsRead::of(&meta)));
+    Ok(())
 }
 
 /// Best effort: a copy without its date is still the item.
@@ -1153,6 +1223,25 @@ mod linux_tests {
         assert_eq!(std::fs::read_dir(trash.info_dir()).unwrap().count(), 0, "nor a record of it");
         let _ = remove_folder(&drive);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue 9007: what was saved in the folder while it was copied was deleted with it.
+    #[test]
+    fn only_what_was_copied_leaves_the_other_drive() {
+        let (_, root) = test_trash("cross-changed");
+        let dir = root.join("work");
+        write_file(&dir.join("sub/a.txt"), "a");
+        write_file(&dir.join("b.txt"), "b");
+        let copied = copy_tree(&dir, &root.join("copy")).unwrap();
+        assert_eq!(copied.len(), 4);
+        assert!(copied.iter().all(|(p, as_read)| as_read.is_still(p)));
+        write_file(&dir.join("sub/new.txt"), "new");
+        write_file(&dir.join("b.txt"), "changed");
+        remove_copied(&dir, &copied).unwrap_err();
+        assert!(!dir.join("sub/a.txt").exists());
+        assert_eq!(fs::read(dir.join("sub/new.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"changed");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
