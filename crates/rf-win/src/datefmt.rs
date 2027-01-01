@@ -70,6 +70,13 @@ fn date_then_time(date: &str, time: &str) -> String {
     if from_the_right(time) { format!("\u{200e}{date}\u{200e} \u{200f}{time}") } else { format!("{date} {time}") }
 }
 
+/// Today's short date in the calendar chosen in Windows, for a clock that shows `time` over it: with a time written from the right
+/// the date is read from the right too, as in [`short_date_time`].
+pub(crate) fn today_beside(time: &str) -> Option<String> {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    date_with_pattern(&st, user_short_date_pattern().as_deref(), from_the_right(time))
+}
+
 /// "11/17/2026" (or whatever the regional format says): the short date alone, for a day heading or a date with no time after it.
 pub fn short_date(dt: &DateTime<Local>) -> Option<String> {
     let st = system_time(dt);

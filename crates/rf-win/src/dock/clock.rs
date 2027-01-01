@@ -310,7 +310,7 @@ pub fn system_lines(seconds: bool) -> ClockLines {
         f.time = super::calendar::with_seconds(&f.time);
     }
     let t = local_time();
-    if f.date.contains("ddd") || f.date.contains("MMM") {
+    let mut lines = if f.date.contains("ddd") || f.date.contains("MMM") {
         let names = locale_names();
         ClockLines {
             time: format_pattern_named(&f.time, &t, &f.am, &f.pm, Some(&names)),
@@ -318,12 +318,36 @@ pub fn system_lines(seconds: bool) -> ClockLines {
         }
     } else {
         lines(&t, &f)
+    };
+    // (the patterns above are filled in with the Gregorian day: with the Solar Hijri calendar chosen in Windows the clock said
+    // 01/01/2027 where Windows' taskbar says 1405, issue 8949)
+    if !locale_string(windows::Win32::Globalization::LOCALE_ICALENDARTYPE).is_none_or(|c| is_gregorian(&c))
+        && let Some(date) = crate::datefmt::today_beside(&lines.time)
+    {
+        lines.date = date;
     }
+    lines
+}
+
+/// Whether a calendar of Windows' (`CALID`, in digits) counts the days as the Gregorian one does: that one itself and its forms in
+/// other languages. Not so: Japanese eras (3), Taiwan (4), Korea (5), Hijri (6), Thai (7), Hebrew (8), Solar Hijri (22), Um Al Qura (23).
+fn is_gregorian(calendar: &str) -> bool {
+    !matches!(calendar.trim().parse(), Ok(3..=8u32 | 13..))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_calendars_that_count_other_days_are_left_to_windows() {
+        for same in ["1", "2", "9", "10", "11", "12", "", "x"] {
+            assert!(is_gregorian(same), "{same}");
+        }
+        for other in ["3", "4", "5", "6", "7", "8", "22", "23"] {
+            assert!(!is_gregorian(other), "{other}");
+        }
+    }
 
     fn at(h: u8, m: u8) -> ClockTime {
         ClockTime { year: 2026, month: 11, day: 12, hour: h, minute: m, second: 7, millisecond: 250 }
