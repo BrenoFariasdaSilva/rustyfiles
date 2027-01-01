@@ -917,8 +917,10 @@ impl RealBar {
             DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
         };
         d.rc = windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom };
-        // On a timeout d.rc still holds our request.
-        (unsafe { bar_message(msg, &mut d) } != 0).then(|| rect_of(d.rc))
+        // On a timeout d.rc still holds our request. (Where shell32's own call is used the answer can get lost in our own tray
+        // window, see WHY NOT `SHAppBarMessage`: no miss then, or the band would never count as set there.)
+        let answered = unsafe { bar_message(msg, &mut d) } != 0 || DIRECT.load(Ordering::Relaxed) == 2;
+        answered.then(|| rect_of(d.rc))
     }
 }
 
