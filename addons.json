@@ -241,7 +241,7 @@
     {
       "id": "rustyisland",
       "name": "rustyisland",
-      "version": "1.0.6",
+      "version": "1.0.7",
       "license": "MIT",
       "by": "community",
       "author": "CHEYCKIT",
@@ -250,9 +250,9 @@
       "icon": "https://raw.githubusercontent.com/CHEYCKIT/rustyisland/main/assets/rustyisland.svg",
       "files": {
         "x64": {
-          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v1.0.6/rustyisland-1.0.6-x64.zip",
-          "sha256": "f4e10af5b925c910667d4f9bcdc09b1ad3a2be8b7ef51b4086c5901fc634ed32",
-          "size": 7260833
+          "url": "https://github.com/CHEYCKIT/rustyisland/releases/download/v1.0.7/rustyisland-1.0.7-x64.zip",
+          "sha256": "9eb8252f89a0747b90988ca62d312d8ccc6f9dcced60526821a475346bf69703",
+          "size": 7262389
         }
       },
       "summary": "A notch at the top of the screen: Windows notifications, music controls and a clipboard history",
