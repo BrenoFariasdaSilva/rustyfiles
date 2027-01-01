@@ -2792,11 +2792,20 @@ pub mod foldersize {
 
         /// Forgets `dir` and every folder above it (a change inside one moves all their sizes), not the ones beside them.
         pub fn invalidate_up(&self, dir: &Path) {
+            self.invalidate_up_many(&[dir]);
+        }
+
+        /// [`invalidate_up`](Self::invalidate_up) for many folders at once: each folder above any of them is forgotten once,
+        /// however many of them share it.
+        pub fn invalidate_up_many(&self, dirs: &[impl AsRef<Path>]) {
             let mut removed = false;
             if let Ok(mut g) = self.inner.lock() {
-                for a in dir.ancestors() {
-                    if g.map.remove(a).is_some() {
-                        removed = true;
+                let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::new();
+                for dir in dirs {
+                    for a in dir.as_ref().ancestors() {
+                        if seen.insert(a) && g.map.remove(a).is_some() {
+                            removed = true;
+                        }
                     }
                 }
             }
