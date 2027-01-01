@@ -404,6 +404,24 @@ fn checker(dark: bool) -> Arc<RenderImage> {
     })
 }
 
+/// From this many pixels on, pictures are decoded one at a time (about 160 MB once decoded).
+const HEAVY_PIXELS: u64 = 40_000_000;
+
+fn is_heavy((w, h): (u32, u32)) -> bool {
+    u64::from(w) * u64::from(h) >= HEAVY_PIXELS
+}
+
+/// The right to decode a very large picture, held until it is decoded; nothing for any other picture.
+///
+/// WHY. A decoder cannot be stopped half way. Stepping through 15000 x 15000 pictures left one running for every picture passed, each
+/// with hundreds of MB, until the memory was gone (issue 8952). A picture that is passed while it waits here is never decoded: its
+/// view drops the task.
+async fn turn_to_decode(path: &Path, dims: Option<(f32, f32)>) -> Option<futures::lock::MutexGuard<'static, ()>> {
+    static TURN: futures::lock::Mutex<()> = futures::lock::Mutex::new(());
+    let dims = dims.map(|(w, h)| (w as u32, h as u32)).or_else(|| rf_win::look::decode::dimensions(path))?;
+    if is_heavy(dims) { Some(TURN.lock().await) } else { None }
+}
+
 impl ImageView {
     fn new(path: PathBuf, dims: Option<(u32, u32)>, raw: bool, active: Rc<Cell<bool>>, cx: &mut Context<Self>) -> Self {
         let mut v = Self {
@@ -498,7 +516,9 @@ impl ImageView {
         }));
         let path = self.path.clone();
         let decode = if raw { decode_picture } else { decode_full };
+        let dims = self.dims;
         let full = cx.background_spawn(async move {
+            let _turn = turn_to_decode(&path, dims).await;
             match ready_to_play(&path) {
                 Some(film) => Ok(film),
                 None => decode(&path, MAX_SIDE).map(ready),
@@ -991,6 +1011,22 @@ mod tests {
 
     fn probe(path: std::path::PathBuf) -> Probe {
         Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true }
+    }
+
+    /// Issue 8952: of two very large pictures the second waits, one that is passed meanwhile gives its place up, and a picture of an
+    /// ordinary size never waits.
+    #[test]
+    fn very_large_pictures_are_decoded_one_at_a_time() {
+        use futures::FutureExt;
+        let path = std::path::Path::new("no such picture.png");
+        let first = super::turn_to_decode(path, Some((15000., 15000.))).now_or_never().flatten();
+        assert!(first.is_some());
+        let mut passed = Box::pin(super::turn_to_decode(path, Some((15000., 15000.))));
+        assert!(passed.as_mut().now_or_never().is_none());
+        assert!(super::turn_to_decode(path, Some((6000., 4000.))).now_or_never().is_some_and(|turn| turn.is_none()));
+        drop(passed);
+        drop(first);
+        assert!(super::turn_to_decode(path, Some((15000., 15000.))).now_or_never().flatten().is_some());
     }
 
     /// The 3×2 picture `1 2 3 / 4 5 6` turned, as its width, its height and the first byte of each pixel.
