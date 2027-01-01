@@ -161,6 +161,11 @@ fn check_arrival(src: &Path, dst: &mut PathBuf, replace: Option<(u64, u64)>) -> 
 /// A part left by an unplug or in use by another copy must survive a retry (issue 5632).
 /// Claim the name and create the private file in one step. Leave room for the number within 255 bytes.
 fn create_part(dst: &Path, verify: Verify) -> std::io::Result<(PathBuf, std::fs::File)> {
+    claim_part(dst, |path| std::fs::OpenOptions::new().read(verify != Verify::Off).write(true).create_new(true).mode(0o600).open(path))
+}
+
+/// Makes a part beside `dst` with `make`, under the first name that is free.
+fn claim_part<T>(dst: &Path, make: impl Fn(&Path) -> std::io::Result<T>) -> std::io::Result<(PathBuf, T)> {
     let name = dst.file_name().unwrap_or_default().to_string_lossy();
     let mut end = name.len().min(240);
     while !name.is_char_boundary(end) {
@@ -170,8 +175,8 @@ fn create_part(dst: &Path, verify: Verify) -> std::io::Result<(PathBuf, std::fs:
     for n in 0..1000 {
         let part = if n == 0 { format!(".{stem}.rf-part") } else { format!(".{stem}.{n}.rf-part") };
         let path = dst.with_file_name(part);
-        match std::fs::OpenOptions::new().read(verify != Verify::Off).write(true).create_new(true).mode(0o600).open(&path) {
-            Ok(file) => return Ok((path, file)),
+        match make(&path) {
+            Ok(made) => return Ok((path, made)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -236,10 +241,16 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     let md = std::fs::symlink_metadata(src)?;
     if md.file_type().is_symlink() {
         let target = std::fs::read_link(src)?;
-        if exists(dst) {
-            std::fs::remove_file(dst)?;
+        if !exists(dst) {
+            std::os::unix::fs::symlink(target, dst)?;
+            return Ok(true);
         }
-        std::os::unix::fs::symlink(target, dst)?;
+        // Made beside the old file and renamed over it: a stick with exFAT takes no links, and the old file was gone by the time it
+        // said so (issue 9014).
+        let (tmp, ()) = claim_part(dst, |path| std::os::unix::fs::symlink(&target, path))?;
+        std::fs::rename(&tmp, dst).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
         return Ok(true);
     }
     // (opening a pipe waits for a program to write to it, and a device may never end)
@@ -839,13 +850,33 @@ fn delete_tree(p: &Path, run: &mut Run) -> bool {
     true
 }
 
+/// The place in `p`, or `p` itself, where one of `mounts` is mounted.
+fn mounted_in<'a>(p: &Path, mounts: &'a [crate::devices::Mount]) -> Option<&'a Path> {
+    // (a link is deleted as a link, so only its folder is followed)
+    let real = p.parent().and_then(|d| std::fs::canonicalize(d).ok()).zip(p.file_name()).map(|(d, n)| d.join(n));
+    let p = real.as_deref().unwrap_or(p);
+    mounts.iter().map(|m| m.point.as_path()).find(|m| m.starts_with(p))
+}
+
 pub fn delete_permanent(paths: &[PathBuf], tracker: &Tracker) -> anyhow::Result<bool> {
+    let mounts = crate::devices::parse_mountinfo(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+    delete_all(paths, &mounts, tracker)
+}
+
+fn delete_all(paths: &[PathBuf], mounts: &[crate::devices::Mount], tracker: &Tracker) -> anyhow::Result<bool> {
     let mut totals = Totals::default();
     for p in paths {
-        measure(p, &mut totals);
+        if mounted_in(p, mounts).is_none() {
+            measure(p, &mut totals);
+        }
     }
     let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new() };
     for p in paths {
+        // Nothing of such a folder is deleted: the walk went on into the other drive and emptied that too (issue 9017).
+        if let Some(place) = mounted_in(p, mounts) {
+            run.fail(p, &std::io::Error::other(format!("another drive is mounted at {}; eject it first", place.display())));
+            continue;
+        }
         if !delete_tree(p, &mut run) {
             return Ok(false);
         }
@@ -1501,6 +1532,45 @@ mod tests {
         assert!(transfer(Transfer::Copy, &[d.join("a")], &d.join("out"), &tracker()).unwrap());
         assert!(date(&d.join("out/a")) > old);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue 9017: the files of a stick mounted in the folder were deleted with it.
+    #[test]
+    fn a_folder_with_another_drive_in_it_is_not_deleted() {
+        let d = std::fs::canonicalize(scratch("mounted")).unwrap();
+        std::fs::create_dir_all(d.join("work/a stick")).unwrap();
+        std::fs::create_dir_all(d.join("work 2")).unwrap();
+        std::fs::write(d.join("work/a stick/photo"), b"x").unwrap();
+        std::fs::write(d.join("work/mine"), b"x").unwrap();
+        std::os::unix::fs::symlink(d.join("work"), d.join("link")).unwrap();
+        let line = format!("50 27 8:17 / {} rw - ext4 /dev/sdb1 rw", d.join("work/a stick").display().to_string().replace("a stick", "a\\040stick"));
+        let mounts = crate::devices::parse_mountinfo(&line);
+        let t = tracker();
+        let all = [d.join("work"), d.join("work/a stick"), d.join("work 2"), d.join("link")];
+        let e = delete_all(&all, &mounts, &t).unwrap_err().to_string();
+        assert!(e.contains("another drive"), "{e}");
+        assert!(d.join("work/a stick/photo").exists() && d.join("work/mine").exists());
+        assert!(!d.join("work 2").exists() && !exists(&d.join("link")), "the others go, and a link to such a folder too");
+        assert_eq!(t.failures.lock().unwrap().len(), 2);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Issue 9014: the old file went before the link was made.
+    #[test]
+    fn a_link_takes_the_place_of_a_file_in_one_step() {
+        let d = scratch("link-over");
+        std::fs::create_dir(d.join("out")).unwrap();
+        std::os::unix::fs::symlink("somewhere", d.join("x")).unwrap();
+        std::fs::write(d.join("out/x"), b"old").unwrap();
+        // (a part another copy left keeps its name)
+        std::fs::write(d.join("out/.x.rf-part"), b"part").unwrap();
+        let mut t = tracker();
+        t.ask = Some(Box::new(|c| Some(vec![Resolve::Replace; c.len()])));
+        assert!(transfer(Transfer::Copy, &[d.join("x")], &d.join("out"), &t).unwrap());
+        assert_eq!(std::fs::read_link(d.join("out/x")).unwrap(), Path::new("somewhere"));
+        assert_eq!(std::fs::read(d.join("out/.x.rf-part")).unwrap(), b"part");
+        assert_eq!(std::fs::read_dir(d.join("out")).unwrap().count(), 2, "no part of ours is left");
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
