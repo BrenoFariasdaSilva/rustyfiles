@@ -150,11 +150,11 @@ fn list_dir_here(
         return Err(ListError::ServerSilent);
     }
     if !network {
-        return look_through(dir, batch_size, cancelled, on_batch, true);
+        return look_through(dir, batch_size, cancelled, on_batch, true, network);
     }
     let looks = ask_the_share(cancelled, &mut |ms| std::thread::sleep(std::time::Duration::from_millis(ms)), &mut |last| {
         let mut given = false;
-        let answer = look_through(dir, batch_size, cancelled, &mut |b| { given = true; on_batch(b) }, last);
+        let answer = look_through(dir, batch_size, cancelled, &mut |b| { given = true; on_batch(b) }, last, network);
         (answer, given)
     });
     if let Some(e) = &looks.first_error {
@@ -223,12 +223,14 @@ fn win32_code(e: &windows::core::Error) -> u32 {
 }
 
 /// One look through `dir`. `last`: no other look follows, so what was read before a failure is handed over.
+/// `network` is the answer `list_dir_here` already asked for, so the drive is not asked twice.
 fn look_through(
     dir: &Path,
     batch_size: usize,
     cancelled: &dyn Fn() -> bool,
     on_batch: &mut dyn FnMut(Vec<Entry>),
     last: bool,
+    network: bool,
 ) -> Result<usize, ListError> {
     let _see = SeePlaceholders::new();
     let mut pattern = long_path(dir);
@@ -271,12 +273,12 @@ fn look_through(
     let mut total = 0usize;
     let mut batch = Vec::with_capacity(batch_size.min(4096));
     // on network folders that would be a round trip per folder: skipped there
-    let localize = !crate::localized::is_network(dir);
+    let localize = !network;
     // (issue 4222: a folder that is on this device loses the Cloud Files tag its files keep, so
-    // items listed inside a registered sync root count as synced by where they stand)
-    let roots = sync_root_paths();
-    let folded_roots = folded_paths(&roots);
-    let folded_dir = folded_path(dir);
+    // items listed inside a registered sync root count as synced by where they stand; with no
+    // sync roots there is nothing to compare, so the folder is not folded either)
+    let folded_roots = folded_sync_roots();
+    let folded_dir = if folded_roots.is_empty() { String::new() } else { folded_path(dir) };
     let in_sync = inside_folded_dir(&folded_dir, &folded_roots);
     let child_roots = ChildSyncRoots::new(dir, &folded_dir, &folded_roots);
     let result = loop {
@@ -381,9 +383,7 @@ pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
     }
     let Some(mut e) = to_entry(&data) else { return Ok(None) };
     // (issue 4222: as in `list_dir`, where the item stands can make it a synced one)
-    let roots = sync_root_paths();
-    let folded_roots = folded_paths(&roots);
-    if inside_folded_sync_root(dir, &folded_roots) || child_is_sync_root(dir, &e.name, &folded_roots) {
+    if synced_by_where_it_stands(dir, &e.name, &folded_sync_roots()) {
         e.cloud = true;
     }
     if e.is_dir() && e.attrs & (attrs::READONLY | attrs::SYSTEM) != 0 && !crate::localized::is_network(dir) {
@@ -505,12 +505,14 @@ pub(crate) fn is_cloud_tag(tag: u32) -> bool {
     tag & !SUBTYPE_BITS == IO_REPARSE_TAG_CLOUD
 }
 
-/// The registered sync roots, read again at most once a minute: a listing is asked for often and
-/// the roots change only when a sync program is set up or removed.
-fn sync_root_paths() -> Vec<std::path::PathBuf> {
+/// The registered sync roots, folded as paths are compared here, read again at most once a
+/// minute: a listing is asked for often and the roots change only when a sync program is set up
+/// or removed. The folded roots are shared, so a listing or a changed name takes a reference
+/// instead of a fresh copy of every root, folded again.
+fn folded_sync_roots() -> std::sync::Arc<[String]> {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    static CACHE: Mutex<Option<(Instant, Vec<std::path::PathBuf>)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(Instant, std::sync::Arc<[String]>)>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((at, roots)) = &*cache {
         if at.elapsed() < Duration::from_secs(60) {
@@ -518,8 +520,20 @@ fn sync_root_paths() -> Vec<std::path::PathBuf> {
         }
     }
     let roots: Vec<std::path::PathBuf> = crate::syncroots::list().into_iter().map(|r| r.path).collect();
-    *cache = Some((Instant::now(), roots.clone()));
-    roots
+    let folded: std::sync::Arc<[String]> = folded_paths(&roots).into();
+    *cache = Some((Instant::now(), folded.clone()));
+    folded
+}
+
+/// Whether the entry `name` in `dir` counts as synced by where it stands (issue 4222): `dir` is a
+/// registered sync root or stands inside one, or the entry itself is a root. The folder is folded
+/// once for both checks, and not at all when there are no sync roots.
+fn synced_by_where_it_stands(dir: &Path, name: &str, folded_roots: &[String]) -> bool {
+    if folded_roots.is_empty() {
+        return false;
+    }
+    let folded_dir = folded_path(dir);
+    inside_folded_dir(&folded_dir, folded_roots) || ChildSyncRoots::new(dir, &folded_dir, folded_roots).contains(name)
 }
 
 /// A path as paths are compared here: one separator, no long path prefix, no trailing separator,
@@ -536,6 +550,7 @@ fn folded_paths(roots: &[std::path::PathBuf]) -> Vec<String> {
 
 /// Whether the entry `name` in `dir` is itself a registered sync root (the root folder listed
 /// inside its parent). The roots are folded once for the whole listing.
+#[cfg(test)]
 fn child_is_sync_root(dir: &Path, name: &str, folded_roots: &[String]) -> bool {
     ChildSyncRoots::new(dir, &folded_path(dir), folded_roots).contains(name)
 }
@@ -615,6 +630,7 @@ fn inside_sync_root(dir: &Path, roots: &[std::path::PathBuf]) -> bool {
 /// synced by where they stand: a plain folder beside a sync root does not (issue 2613) and an old
 /// pinned attribute outside one does not either (issue 3437). The roots are already folded: a
 /// listing asks this of every entry and does not rewrite the drive's roots for each one.
+#[cfg(test)]
 fn inside_folded_sync_root(dir: &Path, folded_roots: &[String]) -> bool {
     inside_folded_dir(&folded_path(dir), folded_roots)
 }
@@ -820,6 +836,22 @@ mod tests {
         let network = folded_paths(&[std::path::PathBuf::from(r"\\server\share\me\OneDrive")]);
         assert!(child_is_sync_root(Path::new(r"\\server\share\me"), "OneDrive", &network));
         assert!(!child_is_sync_root(Path::new(r"\\server\share\me"), "Other", &network));
+    }
+
+    /// A changed name is told synced by where it stands, as in a listing: a child of a sync root,
+    /// the root itself listed in its parent, and nothing beside or away from a root. With no sync
+    /// roots nothing counts.
+    #[test]
+    fn a_changed_name_counts_as_synced_by_where_it_stands() {
+        let folded = folded_paths(&[std::path::PathBuf::from(r"C:\Users\me\OneDrive")]);
+        assert!(synced_by_where_it_stands(Path::new(r"C:\Users\me\OneDrive"), "Photos", &folded));
+        assert!(synced_by_where_it_stands(Path::new(r"c:\users\me\onedrive\Photos"), "2026.jpg", &folded));
+        assert!(synced_by_where_it_stands(Path::new(r"C:\Users\me"), "OneDrive", &folded));
+        assert!(synced_by_where_it_stands(Path::new(r"C:\Users\me"), "onedrive", &folded));
+        assert!(!synced_by_where_it_stands(Path::new(r"C:\Users\me"), "Documents", &folded));
+        assert!(!synced_by_where_it_stands(Path::new(r"C:\Users\me\OneDrive old"), "Photos", &folded));
+        assert!(!synced_by_where_it_stands(Path::new(r"C:\Windows"), "OneDrive", &folded));
+        assert!(!synced_by_where_it_stands(Path::new(r"C:\Users\me"), "OneDrive", &[]));
     }
 
     #[test]
