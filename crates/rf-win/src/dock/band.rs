@@ -13,8 +13,8 @@
 //!    free, `ABM_SETPOS` is sent again, at most [`MAX_REASSERT`] times in a row (something that keeps taking the band away on purpose,
 //!    such as a taskbar that is being hidden, must not be fought for ever; a new announcement or a changed rectangle starts over).
 //!
-//! Registering can also fail right after the announcement (the taskbar window exists, its toolbar list may not yet): [`Applied::RegisterFailed`]
-//! lets the caller try again a little later, [`MAX_REGISTER_TRIES`] times at most.
+//! Explorer may miss the registration at sign-in or a position request when a display wakes. Both use the same bounded retry;
+//! after [`Applied::PositionFailed`] the registration is still held.
 //!
 //! Everything here is pure; the real calls are in `system.rs` behind [`AppBarCalls`], and the tests use a fake that models Explorer.
 
@@ -54,9 +54,9 @@ pub trait AppBarCalls {
     /// `ABM_NEW`. False: Explorer did not take the registration.
     fn register(&mut self) -> bool;
     /// `ABM_QUERYPOS` for `edge` (the whole bottom edge of the monitor): the rectangle after the system took away what other toolbars hold.
-    fn query(&mut self, edge: Rect) -> Rect;
-    /// `ABM_SETPOS`.
-    fn set_pos(&mut self, rc: Rect);
+    fn query(&mut self, edge: Rect) -> Option<Rect>;
+    /// `ABM_SETPOS`. False: Explorer did not confirm the position.
+    fn set_pos(&mut self, rc: Rect) -> bool;
     /// `ABM_REMOVE`.
     fn remove(&mut self);
 }
@@ -72,6 +72,8 @@ pub enum Applied {
     Released,
     /// Explorer refused the registration: try again later.
     RegisterFailed,
+    /// Ask for the position again, keeping the registration.
+    PositionFailed,
 }
 
 /// Whether the work area leaves the band free: the band sits at the bottom edge, so the work area must end where it starts.
@@ -101,9 +103,15 @@ impl Band {
         self.registered
     }
 
-    /// The band set last.
+    /// The last confirmed position, if still known.
     pub fn granted(&self) -> Option<Rect> {
         self.granted
+    }
+
+    fn position_failed(&mut self) -> Applied {
+        // After a display wakes, the old, shorter work area also passes in_effect. Ask Explorer to set the band again.
+        self.granted = None;
+        Applied::PositionFailed
     }
 
     /// `TaskbarCreated` arrived: the registration and the grant are gone with the old taskbar. Forget them, so that the next
@@ -160,7 +168,10 @@ impl Band {
         }
         // the whole edge is asked for; the system takes away what the Windows taskbar (and any toolbar that came first) holds,
         // then the band is cut to its thickness at the dock's edge of what is left (the logical bottom)
-        let mut logical = edge_axes(api.query(monitor), edge);
+        let Some(available) = api.query(monitor) else {
+            return self.position_failed();
+        };
+        let mut logical = edge_axes(available, edge);
         logical.top = logical.bottom - thickness;
         let rc = edge_axes_back(logical, edge);
         if self.granted != Some(rc) {
@@ -173,7 +184,9 @@ impl Band {
         } else {
             self.reasserts += 1;
         }
-        api.set_pos(rc);
+        if !api.set_pos(rc) {
+            return self.position_failed();
+        }
         self.granted = Some(rc);
         Applied::Set(rc)
     }
@@ -195,11 +208,17 @@ mod tests {
         calls: Vec<&'static str>,
         /// Whether `ABM_SETPOS` takes effect on the work area (false: something takes the band away again at once).
         honours: bool,
+        taskbar: i32,
+        query_times_out: bool,
+        set_times_out: bool,
     }
 
     impl Fake {
         fn new() -> Fake {
-            Fake { explorer_has_us: false, accept_new: true, work: Rect::new(0, 0, 2560, 1440 - TASKBAR), calls: Vec::new(), honours: true }
+            Fake {
+                explorer_has_us: false, accept_new: true, work: Rect::new(0, 0, 2560, 1440 - TASKBAR), calls: Vec::new(),
+                honours: true, taskbar: TASKBAR, query_times_out: false, set_times_out: false,
+            }
         }
         /// Explorer restarted: it forgot our registration and set the work area from its taskbar alone.
         fn restart(&mut self) {
@@ -222,17 +241,21 @@ mod tests {
             }
             self.accept_new
         }
-        fn query(&mut self, edge: Rect) -> Rect {
+        fn query(&mut self, edge: Rect) -> Option<Rect> {
             self.calls.push("query");
             assert!(self.explorer_has_us, "a query without a registration");
-            Rect { bottom: edge.bottom - TASKBAR, ..edge }
+            (!self.query_times_out).then_some(Rect { bottom: edge.bottom - self.taskbar, ..edge })
         }
-        fn set_pos(&mut self, rc: Rect) {
+        fn set_pos(&mut self, rc: Rect) -> bool {
             self.calls.push("setpos");
             assert!(self.explorer_has_us, "a setpos without a registration");
+            if self.set_times_out {
+                return false;
+            }
             if self.honours {
                 self.work.bottom = rc.top;
             }
+            true
         }
         fn remove(&mut self) {
             self.calls.push("remove");
@@ -247,11 +270,11 @@ mod tests {
 
         impl AppBarCalls for RightBar {
             fn register(&mut self) -> bool { self.0.register() }
-            fn query(&mut self, rc: Rect) -> Rect {
-                edge_axes(self.0.query(edge_axes(rc, DockEdge::Right)), DockEdge::Right)
+            fn query(&mut self, rc: Rect) -> Option<Rect> {
+                self.0.query(edge_axes(rc, DockEdge::Right)).map(|r| edge_axes(r, DockEdge::Right))
             }
-            fn set_pos(&mut self, rc: Rect) {
-                self.0.set_pos(edge_axes(rc, DockEdge::Right));
+            fn set_pos(&mut self, rc: Rect) -> bool {
+                self.0.set_pos(edge_axes(rc, DockEdge::Right))
             }
             fn remove(&mut self) { self.0.remove(); }
         }
@@ -348,6 +371,56 @@ mod tests {
         assert_eq!(f.calls, ["query", "setpos"], "no new registration (we still have one), but the position is sent again");
         assert_eq!(f.work.bottom, 1440 - TASKBAR - BAND);
         assert_eq!(go(&mut b, &mut f, Some(BAND)), Applied::Unchanged, "and then it is left alone");
+    }
+
+    #[test]
+    fn maximized_windows_get_the_full_height_back_after_explorer_misses_a_display_change() {
+        let (mut b, mut f) = (Band::new(), Fake::new());
+        let small = Rect::new(0, 0, 1920, 768);
+        let full = Rect::new(0, 0, 1920, 1080);
+        f.taskbar = 0;
+        f.work = small;
+        let apply = |b: &mut Band, f: &mut Fake, screen| {
+            let work = f.work;
+            b.apply(f, Some(48), Some((screen, work)))
+        };
+        apply(&mut b, &mut f, small);
+        assert_eq!(f.work.bottom, 720);
+        f.set_times_out = true;
+        assert_eq!(apply(&mut b, &mut f, full), Applied::PositionFailed);
+        assert_eq!(b.granted(), None);
+        assert_eq!(f.work.bottom, 720);
+        f.set_times_out = false;
+        assert_eq!(apply(&mut b, &mut f, full), Applied::Set(Rect::new(0, 1032, 1920, 1080)));
+        assert_eq!(f.work.bottom, 1032);
+        assert_eq!(f.count("new"), 1);
+        assert_eq!(apply(&mut b, &mut f, full), Applied::Unchanged);
+    }
+
+    #[test]
+    fn a_missed_query_never_puts_the_dock_over_another_toolbar() {
+        let (mut b, mut f) = (Band::new(), Fake::new());
+        f.query_times_out = true;
+        assert_eq!(go(&mut b, &mut f, Some(BAND)), Applied::PositionFailed);
+        assert_eq!(f.calls, ["new", "query"]);
+        assert_eq!(b.granted(), None);
+        f.query_times_out = false;
+        assert_eq!(go(&mut b, &mut f, Some(BAND)), Applied::Set(Rect::new(0, 1440 - TASKBAR - BAND, 2560, 1440 - TASKBAR)));
+        assert_eq!(f.calls, ["new", "query", "query", "setpos"]);
+    }
+
+    #[test]
+    fn a_missed_query_during_a_resize_does_not_leave_the_old_height_in_effect() {
+        let (mut b, mut f) = (Band::new(), Fake::new());
+        let initial = go(&mut b, &mut f, Some(BAND));
+        f.work.bottom = 720;
+        f.query_times_out = true;
+        assert_eq!(go(&mut b, &mut f, Some(BAND)), Applied::PositionFailed);
+        assert_eq!(f.count("setpos"), 1);
+        f.query_times_out = false;
+        assert_eq!(go(&mut b, &mut f, Some(BAND)), initial);
+        assert_eq!(f.work.bottom, 1440 - TASKBAR - BAND);
+        assert_eq!(f.count("new"), 1);
     }
 
     #[test]
