@@ -427,6 +427,8 @@ fn spawn_helper() -> io::Result<Conn> {
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
+    // (a program that a thumbnail provider in the helper starts must end with it, issue 8072)
+    let mut job = rf_win::helper::family_job(&child).map_err(|e| log::warn!("thumbnail helper: no job ({e})")).ok();
     let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
         (Some(i), Some(o)) => (i, o),
         _ => {
@@ -451,6 +453,7 @@ fn spawn_helper() -> io::Result<Conn> {
         tx: Box::new(stdin),
         rx,
         kill: Box::new(move || {
+            drop(job.take());
             let _ = child.kill();
             let _ = child.wait();
         }),
