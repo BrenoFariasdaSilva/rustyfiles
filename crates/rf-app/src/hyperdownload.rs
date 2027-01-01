@@ -827,7 +827,7 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
                 }
                 match s.status.as_str() {
                     "complete" => {
-                        // the Downloads page's "Finished" list (the add-on forgets it once its result is taken)
+                        // the Downloads page's "Finished" list (keep the result in the add-on so hyperdownload-window's Finished list keeps browser downloads)
                         let torrent = v.get("hdKind").and_then(Value::as_str) == Some("torrent");
                         let tname = v.pointer("/bittorrent/info/name").and_then(Value::as_str).map(str::to_string);
                         let tdir = v.get("dir").and_then(Value::as_str).map(PathBuf::from);
@@ -849,7 +849,6 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
                                 finished_ms: crate::hd_history::now_ms(),
                             });
                         }
-                        let _ = rpc.call("aria2.removeDownloadResult", vec![json!(gid)]);
                         if let Some(p) = s.path {
                             t.results.lock().unwrap().push((PathBuf::from(&url), p));
                         }
