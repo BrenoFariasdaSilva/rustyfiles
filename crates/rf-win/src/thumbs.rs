@@ -375,11 +375,31 @@ const FOREIGN_LOOK: usize = 2000;
 /// Whether a file directly in `folder` (the shell does not look deeper) has an extension that `foreign` says yes to.
 fn holds_foreign(folder: &Path, foreign: impl Fn(&str) -> bool) -> bool {
     let Ok(entries) = std::fs::read_dir(folder) else { return false };
-    entries.flatten().enumerate().any(|(i, e)| {
-        i >= FOREIGN_LOOK
-            || Path::new(&e.file_name()).extension().and_then(|x| x.to_str()).is_some_and(|x| x.len() <= 32 && foreign(&x.to_ascii_lowercase()))
-                && e.file_type().is_ok_and(|t| !t.is_dir())
-    })
+    // Each type is asked about once in a folder: a folder of JPEGs otherwise lowercases the same extension and takes the
+    // provider map's lock for every file, to learn the same answer up to `FOREIGN_LOOK` times.
+    let mut answered: Vec<(String, bool)> = Vec::new();
+    for (i, e) in entries.flatten().enumerate() {
+        if i >= FOREIGN_LOOK {
+            return true;
+        }
+        let name = e.file_name();
+        let Some(ext) = Path::new(&name).extension().and_then(|x| x.to_str()).filter(|x| x.len() <= 32) else { continue };
+        // The kept names are lowercased, and `eq_ignore_ascii_case` folds only ASCII, so a repeat in any case finds its
+        // answer without a new string and a non-ASCII extension is told from another exactly as the lowercasing told it.
+        let yes = match answered.iter().find(|(seen, _)| seen.eq_ignore_ascii_case(ext)) {
+            Some((_, yes)) => *yes,
+            None => {
+                let lowered = ext.to_ascii_lowercase();
+                let yes = foreign(&lowered);
+                answered.push((lowered, yes));
+                yes
+            }
+        };
+        if yes && e.file_type().is_ok_and(|t| !t.is_dir()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The folder of [`stand_in`]s.
@@ -2453,6 +2473,35 @@ mod tests {
         assert!(holds());
         assert!(!super::holds_foreign(&dir, |_| false));
         assert!(!super::holds_foreign(&dir.join("not there"), |_| true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder picture is checked by file type, not by file: many files of a few types in mixed case ask about each type
+    /// once, and a file of a foreign type among them is still found.
+    #[test]
+    fn each_file_type_in_a_folder_is_asked_about_once() {
+        let dir = std::env::temp_dir().join(format!("rf-foreign-types-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a folder.PDF")).unwrap();
+        for i in 0..50 {
+            std::fs::write(dir.join(format!("{i}.{}", ["JPG", "jpg", "JpG"][i % 3])), b"").unwrap();
+        }
+        std::fs::write(dir.join("b.PNG"), b"").unwrap();
+        std::fs::write(dir.join("c.png"), b"").unwrap();
+        std::fs::write(dir.join("d.txt"), b"").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let foreign = |e: &str| {
+            asked.borrow_mut().push(e.to_string());
+            e == "pdf"
+        };
+        assert!(!super::holds_foreign(&dir, &foreign), "only a folder of the foreign type");
+        let mut seen = asked.borrow().clone();
+        seen.sort();
+        assert_eq!(seen, ["jpg", "pdf", "png", "txt"], "each type once, in lower case");
+        std::fs::write(dir.join("z.PdF"), b"").unwrap();
+        asked.borrow_mut().clear();
+        assert!(super::holds_foreign(&dir, &foreign), "a file of the foreign type among the plain ones");
+        assert_eq!(asked.borrow().iter().filter(|e| *e == "pdf").count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
