@@ -81,8 +81,21 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Mail> {
         let ms = d.to_timestamp() * 1000;
         rf_core::format::datetime_full(ms)
     });
+    // Some programs send an empty plain text beside the HTML one: the message is only in the HTML then.
+    let all_in_html = m.text_body().all(|p| p.in_html_body() || p.text().is_some_and(|t| t.trim().is_empty()));
+    let parts: Vec<_> = if all_in_html { m.html_body().collect() } else { m.text_body().collect() };
     // (a picture in the middle of a plain mail splits its text into parts, and they are all the message)
-    let body = m.text_bodies().map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let body = parts
+        .iter()
+        .filter_map(|p| match p.kind() {
+            mail_parser::PartKind::Text => p.text(),
+            mail_parser::PartKind::Html => p.text().map(|html| mail_parser::decoders::html::html_to_text(&html).into()),
+            _ => None,
+        })
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     Some(Mail {
         subject: m.subject().unwrap_or_default().into(),
         from: addresses(m.from()).into(),
@@ -324,6 +337,20 @@ Content-Type: text/plain; charset=utf-8\r\n\
 
         viewer.cleanup();
         assert!(viewer.loaded.is_none());
+    }
+
+    /// Newsletters and some mail programs send a plain text with nothing in it beside the HTML one.
+    #[test]
+    fn a_mail_with_an_empty_plain_text_shows_its_html_text() {
+        let alternative = "--a\r\nContent-Type: text/plain\r\n\r\n \r\n\r\n--a\r\nContent-Type: text/html\r\n\r\n<p>Your order is on its way.</p>\r\n--a--\r\n";
+        let raw = format!("Subject: Order\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n{alternative}");
+        assert_eq!(&*super::parse(raw.as_bytes()).expect("parses").body, "Your order is on its way.");
+        // the line a mailing list adds below is not the whole message
+        let raw = format!(
+            "Subject: Order\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n{alternative}\
+\r\n--b\r\nContent-Type: text/plain\r\n\r\nSent to the list\r\n--b--\r\n"
+        );
+        assert_eq!(&*super::parse(raw.as_bytes()).expect("parses").body, "Your order is on its way.\n\nSent to the list");
     }
 
     #[test]
