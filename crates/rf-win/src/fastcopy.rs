@@ -539,23 +539,28 @@ fn order(jobs: Vec<Job>) -> Vec<Job> {
     let mut folders: Vec<std::collections::VecDeque<Job>> = Vec::new();
     let mut at: std::collections::HashMap<PathBuf, usize> = Default::default();
     for j in small {
-        let parent = j.dst.parent().map(Path::to_path_buf).unwrap_or_default();
-        let ix = *at.entry(parent).or_insert_with(|| {
-            folders.push(Default::default());
-            folders.len() - 1
-        });
+        let parent = j.dst.parent().unwrap_or(Path::new(""));
+        let ix = match at.get(parent) {
+            Some(&ix) => ix,
+            None => {
+                let ix = folders.len();
+                folders.push(Default::default());
+                at.insert(parent.to_path_buf(), ix);
+                ix
+            }
+        };
         folders[ix].push_back(j);
     }
     let mut out = big;
-    loop {
-        let before = out.len();
-        for q in folders.iter_mut() {
-            if let Some(j) = q.pop_front() {
-                out.push(j);
-            }
+    // Only folders that still hold files take a turn. Checking every folder on every round
+    // costs rounds times folders when one folder holds most of the files.
+    let mut live: std::collections::VecDeque<usize> = (0..folders.len()).collect();
+    while let Some(ix) = live.pop_front() {
+        if let Some(j) = folders[ix].pop_front() {
+            out.push(j);
         }
-        if out.len() == before {
-            break;
+        if !folders[ix].is_empty() {
+            live.push_back(ix);
         }
     }
     out
@@ -3982,6 +3987,17 @@ mod tests {
         let jobs = vec![j("a", "1", 10), j("a", "2", 10), j("a", "3", 10), j("b", "1", 10), j("b", "2", 10), j("c", "big", 100 << 20)];
         let order: Vec<String> = order(jobs).iter().map(|j| j.dst.to_string_lossy().replace('\\', "/")).collect();
         assert_eq!(order, ["d/c/big", "d/a/1", "d/b/1", "d/a/2", "d/b/2", "d/a/3"]);
+    }
+
+    #[test]
+    fn order_keeps_the_spread_when_one_folder_holds_most_small_files() {
+        let j = |d: &str, f: &str, size: u64| Job { src: PathBuf::from(format!("s/{d}/{f}")), dst: PathBuf::from(format!("d/{d}/{f}")), size, op: Op::Copy, replace: false, resume: false };
+        let mut jobs: Vec<Job> = (1..=5).map(|n| j("a", &n.to_string(), 10)).collect();
+        for d in ["b", "c", "d", "e", "f", "g", "h", "i"] {
+            jobs.push(j(d, "1", 10));
+        }
+        let order: Vec<String> = order(jobs).iter().map(|j| j.dst.to_string_lossy().replace('\\', "/")).collect();
+        assert_eq!(order, ["d/a/1", "d/b/1", "d/c/1", "d/d/1", "d/e/1", "d/f/1", "d/g/1", "d/h/1", "d/i/1", "d/a/2", "d/a/3", "d/a/4", "d/a/5"]);
     }
 
     #[test]
