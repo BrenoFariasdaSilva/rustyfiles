@@ -955,6 +955,7 @@ fn title_word(w: &str, turkish: bool) -> String {
 }
 
 fn title_with(s: &str, turkish: bool) -> String {
+    use unicode_normalization::char::is_combining_mark;
     let mut out = String::with_capacity(s.len());
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
@@ -967,6 +968,9 @@ fn title_with(s: &str, turkish: bool) -> String {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c.is_alphanumeric() {
+            word.push(c);
+        } else if is_combining_mark(c) && word.ends_with(|p: char| p.is_alphabetic() || is_combining_mark(p)) {
+            // a Mac writes é as e and an accent, and the accent does not end the word (not after a digit: "1️⃣photo" is "1️⃣Photo")
             word.push(c);
         } else if is_apostrophe(c) && !word.is_empty() && chars.peek().is_some_and(|n| n.is_alphanumeric()) {
             word.push(c);
@@ -1808,6 +1812,14 @@ mod tests {
         assert_eq!(title_with("MA'AM HAWAI'I", true), "Ma'am Hawai'i", "any case of the source");
         // a name is still capitalized
         assert_eq!(title_with("d'angelo o'brien l'oreal", true), "D'Angelo O'Brien L'Oreal");
+    }
+
+    /// Names from a Mac have their accents as separate characters: "résumé" became "RéSumé".
+    #[test]
+    fn a_separate_accent_keeps_its_word_together_in_title_case() {
+        assert_eq!(title_with("re\u{301}sume\u{301} CAFE\u{301}'S", false), "Re\u{301}sume\u{301} Cafe\u{301}'s");
+        assert_eq!(title_with("a\u{308}pfel u\u{308}ber vie\u{323}\u{302}t", false), "A\u{308}pfel U\u{308}ber Vie\u{323}\u{302}t");
+        assert_eq!(title_with("1\u{fe0f}\u{20e3}photo", false), "1\u{fe0f}\u{20e3}Photo", "a number in a box is not a part of the word");
     }
 
     #[test]
