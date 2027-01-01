@@ -452,8 +452,16 @@ impl DayCtx {
     /// before 1970 (issue 2615).
     fn local(&self, ms: i64) -> Option<chrono::NaiveDateTime> {
         use chrono::TimeZone;
-        chrono::Local.timestamp_millis_opt(ms).single().filter(|_| ms != 0).map(|t| t.naive_local())
+        chrono::Local.timestamp_millis_opt(ms).single().filter(|_| ms != 0).map(|t| calendar_time(&t))
     }
+}
+
+/// The local time of `t`, or its UTC time where the zone's offset no longer fits in the calendar: `naive_local` panics in the
+/// last hours of the year 262142 east of UTC, and one file with such a date closed the program on Linux (issue 9005).
+fn calendar_time<Tz: chrono::TimeZone>(t: &chrono::DateTime<Tz>) -> chrono::NaiveDateTime {
+    use chrono::Offset;
+    let zone = chrono::Duration::seconds(t.offset().fix().local_minus_utc().into());
+    t.naive_utc().checked_add_signed(zone).unwrap_or_else(|| t.naive_utc())
 }
 
 /// "Today / yesterday / this week / last week ..." of a time, newest first.
@@ -21337,6 +21345,19 @@ mod date_group_tests {
             .map(|t| super::relative_day(t.timestamp_millis(), now).0)
             .collect();
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    }
+
+    /// Issue 9005: a file dated in the last hours of the year 262142 closed the program east of UTC, where that local time is
+    /// past the end of the calendar.
+    #[test]
+    fn a_date_at_the_end_of_the_calendar_still_gets_a_group() {
+        let end = chrono::NaiveDateTime::MAX.and_utc();
+        let east = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
+        assert_eq!(super::calendar_time(&end.with_timezone(&east)), chrono::NaiveDateTime::MAX, "the calendar's last moment stands in");
+        assert_eq!(super::relative_day(end.timestamp_millis(), at(2026, 12, 5)).1, "Gelecekte");
+        // a date the zone's offset has room for keeps it
+        let noon = at(2026, 12, 5);
+        assert_eq!(super::calendar_time(&noon), noon.naive_local());
     }
 }
 
