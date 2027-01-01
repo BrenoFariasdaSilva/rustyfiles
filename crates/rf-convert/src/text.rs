@@ -320,7 +320,7 @@ const MAX_INDENT: usize = 32;
 
 /// Reads the tag `name` when it is `<sup>` or `<sub>`: what stands between it and its end becomes raised or lowered signs in `out`.
 /// `open` is the level and the place of the one that is open.
-fn level_tag(name: &str, closing: bool, out: &mut String, open: &mut Option<(Level, usize)>) {
+pub fn level_tag(name: &str, closing: bool, out: &mut String, open: &mut Option<(Level, usize)>) {
     let level = match name {
         "sup" => Level::Above,
         "sub" => Level::Below,
