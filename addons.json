@@ -848,27 +848,27 @@
     {
       "id": "mrpicker",
       "name": "mrpicker",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "license": "MIT",
       "by": "community",
       "author": "MrNizzy",
       "source": "https://github.com/MrNizzy/mrpicker",
-      "icon": "https://github.com/MrNizzy/mrpicker/releases/download/v0.1.0/mrpicker.png",
+      "icon": "https://github.com/MrNizzy/mrpicker/releases/download/v0.2.0/mrpicker.png",
       "experimental": true,
       "uninstall": "--uninstall",
-      "summary": "PowerToys-style screen color picker for rustyfiles.",
-      "description": "Pick any pixel on screen with a global hotkey (Ctrl+Alt+C by default) and copy its value as HEX, RGB or HSL. A dimmed full-screen overlay with a magnifier loupe follows the cursor without stealing focus from the app you came from. mrpicker stays in the tray, keeps a 20-colour history, and its settings window follows the rustyfiles look and language.",
-      "usage": "Press Ctrl+Alt+C (or left-click the tray icon, or choose Pick color in the tray menu) to open the magnifier overlay, then left-click to copy the sampled colour. Press Esc or right-click to cancel. Open Settings from the tray menu to change the hotkey, default format, history, autostart and language. CLI: --pick, --settings, --resident, --quit, --uninstall, --theme <system|light|dark|black>, --lang <code>.",
+      "summary": "PowerToys-style screen color picker for rustyfiles with a Material 3 Expressive UI, colour palettes, Harmony orbit with click-to-reference selection and an OKLCH/HSV colour picker.",
+      "description": "Pick any pixel on screen with a global hotkey (Ctrl+Alt+C by default) and copy its value as HEX, RGB or HSL. A dimmed full-screen overlay with a magnifier loupe follows the cursor without stealing focus; every pick is auto-saved to the target palette. The overlay opens picker-only with menus hidden; holding Alt reveals the Material 3 Expressive menus over the picker: the palette panel uses 48 px swatch tiles with a selected check, and with H the Harmony orbit surrounds a central reference swatch with 10 schemes: clicking or arrow/digit-selecting any derived token makes it the new reference and regenerates the harmony, Enter/Space copies the reference, and clickable Copy reference / Add reference / Add all to palette pills plus 10 clickable scheme chips drive the rest; releasing Alt hides the menus while the picker remains. The expressive Settings window (560x700) and ColorPicker dialog (OKLCH/HSV) follow the rustyfiles look and language, with a 20-colour history and Tabler outline icons. An in-app onboarding tour (repeatable from Settings or the tray) explains the picker, Alt menus, palette, Harmony and ColorPicker.",
+      "usage": "Press Ctrl+Alt+C (or left-click the tray icon, or choose Pick color in the tray menu) to open the picker overlay (dimmed snapshot + magnifier loupe) with the menus hidden. Left-click the screen while menus are hidden to copy the sampled colour, save it to the target palette and close. Hold Alt to reveal the Material 3 Expressive menus over the picker: the fixed palette panel (48 px swatch tiles with selected check, 8x4 paged up to 64 colours). With Alt held, left-click a swatch or use the panel: Tab/Shift+Tab or the wheel switches palettes, arrows select a swatch, Enter/Space copies it, digits 1-9/0 copy swatches 1-10, and clicking a swatch copies it; palette copies keep the overlay open for multiple copies. With Alt held, H opens the Material 3 Expressive Harmony orbit (reference swatch centred, 10 schemes): clicking a derived token or selecting it with arrows/digits 1-9/0 makes it the new reference and regenerates the orbit (clicking the reference itself is a no-op), Enter/Space copies the reference, and the clickable pills Copy reference, Add reference and Add all to <palette> or A add colours; Tab/Shift+Tab, the wheel or the 10 clickable scheme chips cycle schemes; H or Esc returns to the picker. Release Alt to hide the menus and keep the picker (with menus hidden the loupe follows the cursor freely and its hint shows the active mode and Alt: menus); while menus are hidden, screen clicks sample directly (in Harmony they update the reference and stay open). Press Esc or right-click to close. Open Settings > Palettes to create, edit, rename, delete or select the target palette, use the expressive ColorPicker dialog beside HEX (OKLCH | HSV, previews, HEX validation, RGB/HSL/OKLCH readouts, Add colour/Apply, Cancel), and change the hotkey, default format, history, autostart and language in the expressive 560x700 Settings window. On first Settings open the 5-step onboarding tour appears automatically; repeat it any time from Show tour in General or the tray Show tour item. CLI: --pick, --settings, --resident, --quit, --uninstall, --theme <system|light|dark|black>, --lang <code>.",
       "files": {
         "x64": {
-          "url": "https://github.com/MrNizzy/mrpicker/releases/download/v0.1.0/mrpicker-0.1.0-x64.zip",
-          "sha256": "f751bfe976a3f6918906175e610c35886ebbf688402c1e949dedb3e5cafead91",
-          "size": 455805
+          "url": "https://github.com/MrNizzy/mrpicker/releases/download/v0.2.0/mrpicker-0.2.0-x64.zip",
+          "sha256": "6faa65be006bc3e022200ec67a3ba3bb8afda2330be64b278ab7bb6931e7831e",
+          "size": 633609
         },
         "arm64": {
-          "url": "https://github.com/MrNizzy/mrpicker/releases/download/v0.1.0/mrpicker-0.1.0-arm64.zip",
-          "sha256": "07d0d4a132a6170d11375d832e4a5b7f963d3151eadd573f790f444726fdbd60",
-          "size": 433998
+          "url": "https://github.com/MrNizzy/mrpicker/releases/download/v0.2.0/mrpicker-0.2.0-arm64.zip",
+          "sha256": "433a120ebb1cb1421e2bedf69a73bfe94bd5802571f6c7fc4a874fa21c60f9fd",
+          "size": 597306
         }
       },
       "locales": {
