@@ -406,7 +406,7 @@ pub fn markdown(text: &str, base: Option<&Path>) -> Document {
     let text = text.replace("\r\n", "\n");
     let mut options = markdown::ParseOptions::gfm();
     options.constructs.frontmatter = true;
-    let tree = markdown::to_mdast(&text, &options).unwrap_or_else(|_| Node::Root(markdown::mdast::Root { children: Vec::new(), position: None }));
+    let tree = markdown::to_mdast(&crate::text::heading_signs(&text), &options).unwrap_or_else(|_| Node::Root(markdown::mdast::Root { children: Vec::new(), position: None }));
     let mut cx = MdCx { addresses: HashMap::new(), base, lost: Lost::default(), depth: 0 };
     md_addresses(&tree, &mut cx.addresses);
     let mut blocks = Vec::new();

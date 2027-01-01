@@ -39,7 +39,7 @@ pub use doc::{
 };
 pub use equation::equation_text;
 pub use pdf::PicturePdf;
-pub use text::{TextFormat, convert_text_file, level_tag, text_targets};
+pub use text::{TextFormat, convert_text_file, heading_signs, level_tag, text_targets};
 pub use video::{Encoders, VideoJob, VideoOptions, VideoQuality, VideoTarget, is_video, video_targets};
 
 use std::io::{Cursor, Write};

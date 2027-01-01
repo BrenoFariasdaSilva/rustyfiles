@@ -140,13 +140,13 @@ pub fn convert_text(text: &str, from: TextFormat, to: TextFormat, title: &str) -
             options.parse.constructs.frontmatter = true;
             // (the page itself forbids scripts: see `page`)
             options.compile.allow_dangerous_html = true;
-            let body = markdown::to_html_with_options(&text, &options).map_err(|m| anyhow::anyhow!("{m}"))?;
+            let body = markdown::to_html_with_options(&heading_signs(&text), &options).map_err(|m| anyhow::anyhow!("{m}"))?;
             page(title, &body)
         }
         (TextFormat::Md, TextFormat::Txt) => {
             let mut options = markdown::ParseOptions::gfm();
             options.constructs.frontmatter = true;
-            let mut tree = markdown::to_mdast(&text, &options).map_err(|m| anyhow::anyhow!("{m}"))?;
+            let mut tree = markdown::to_mdast(&heading_signs(&text), &options).map_err(|m| anyhow::anyhow!("{m}"))?;
             let mut addresses = std::collections::HashMap::new();
             link_addresses(&tree, &mut addresses);
             resolve_links(&mut tree, &addresses);
@@ -157,6 +157,56 @@ pub fn convert_text(text: &str, from: TextFormat, to: TextFormat, title: &str) -
         (TextFormat::Html, TextFormat::Txt) => html_to_plain(&text),
         (a, b) => anyhow::bail!("{} cannot be turned into {}", a.label(), b.label()),
     })
+}
+
+/// Markdown whose headings keep a `#` at the start of their text (`## #1 rule`).
+///
+/// WHY: the parser drops it, so the heading reads "1 rule" (markdown-rs #276). With a backslash before it, it stays.
+pub fn heading_signs(md: &str) -> std::borrow::Cow<'_, str> {
+    // (`#`, a space and another `#`: hardly any file has that, and the others are not parsed twice)
+    let signs = md.match_indices('#').any(|(i, _)| {
+        let rest = md[i + 1..].trim_start_matches([' ', '\t']);
+        rest.starts_with('#') && rest.len() < md.len() - i - 1
+    });
+    if !signs {
+        return md.into();
+    }
+    // (the parser can panic on a file, markdown-rs #275: who reads the text deals with that)
+    let tree = std::panic::catch_unwind(|| {
+        let mut options = markdown::ParseOptions::gfm();
+        options.constructs.frontmatter = true;
+        markdown::to_mdast(md, &options)
+    });
+    let Ok(Ok(tree)) = tree else { return md.into() };
+    let mut at = Vec::new();
+    signs_in_headings(&tree, md, &mut at);
+    let mut out = String::with_capacity(md.len() + at.len());
+    let mut from = 0;
+    for i in at {
+        out.push_str(&md[from..i]);
+        out.push('\\');
+        from = i;
+    }
+    out.push_str(&md[from..]);
+    out.into()
+}
+
+/// Where the text of each heading begins that starts with a `#`, in the order of the text.
+fn signs_in_headings(node: &markdown::mdast::Node, md: &str, out: &mut Vec<usize>) {
+    if let markdown::mdast::Node::Heading(h) = node {
+        let Some(line) = h.position.as_ref().and_then(|p| md.get(p.start.offset..p.end.offset)) else { return };
+        let marked = line.trim_start_matches('#');
+        let text = marked.trim_start_matches([' ', '\t']);
+        // (`# #` is an empty heading with its end marked)
+        let only_end = text.trim_start_matches('#').trim().is_empty();
+        if marked.len() < line.len() && text.len() < marked.len() && text.starts_with('#') && !only_end {
+            out.extend(h.position.as_ref().map(|p| p.end.offset - text.len()));
+        }
+        return;
+    }
+    for c in node.children().into_iter().flatten() {
+        signs_in_headings(c, md, out);
+    }
 }
 
 /// One text file converted: `source` read, turned into `to`, written next to it under a free name. Gives the new file.
@@ -1203,5 +1253,20 @@ mod tests {
         assert!(std::fs::read_to_string(&made).unwrap().contains("<h1>Hi</h1>"));
         assert_eq!(std::fs::read_to_string(dir.join("notes.html")).unwrap(), "taken");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A heading such as "#1 rule" lost its `#` in every conversion.
+    #[test]
+    fn a_heading_that_begins_with_a_number_sign_keeps_it() {
+        let md = "## #1 rule\n\n> # ##tag **b** #\n\n- #\t# a\n\nText # # b\n\n# #\n\n## a #\n\n```\n# # code\n```\n";
+        assert_eq!(heading_signs(md), "## \\#1 rule\n\n> # \\##tag **b** #\n\n- #\t\\# a\n\nText # # b\n\n# #\n\n## a #\n\n```\n# # code\n```\n");
+        assert!(matches!(heading_signs("# One\n\n## Two ##\n"), std::borrow::Cow::Borrowed(_)));
+        let html = convert_text(md, TextFormat::Md, TextFormat::Html, "t").unwrap();
+        for part in ["<h2>#1 rule</h2>", "<h1>##tag <strong>b</strong></h1>", "<h1># a</h1>", "<p>Text # # b</p>", "<h2>a</h2>", "# # code"] {
+            assert!(html.contains(part), "{part}: {html}");
+        }
+        assert!(convert_text(md, TextFormat::Md, TextFormat::Txt, "t").unwrap().starts_with("#1 rule\n"));
+        let doc = crate::doc_read::markdown(md, None);
+        assert!(matches!(&doc.blocks[0], crate::doc::Block::Heading(2, s) if crate::doc::spans_text(s) == "#1 rule"));
     }
 }

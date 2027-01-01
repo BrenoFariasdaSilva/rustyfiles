@@ -17,7 +17,7 @@ pub struct MarkdownViewer {
 }
 
 pub(crate) fn parse(source: &str) -> Markdown {
-    Markdown::parse(&html_blocks_as_text(&github_alerts(source)), open_link, raised)
+    Markdown::parse(&rf_convert::heading_signs(&html_blocks_as_text(&github_alerts(source))), open_link, raised)
 }
 
 /// The text of a `<sup>` or `<sub>` in a line of Markdown: `10<sup>2</sup>` is 10², not 102.
