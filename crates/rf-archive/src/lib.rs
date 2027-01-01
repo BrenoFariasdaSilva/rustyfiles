@@ -2596,7 +2596,7 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
         let mut children: Vec<_> = fs::read_dir(dir)
             .and_then(|d| d.collect::<io::Result<_>>())
             .with_context(|| crate::tr::tr("Klasör okunamadı: {path}").replace("{path}", &dir.display().to_string()))?;
-        children.sort_by_key(|e| e.file_name());
+        children.sort_by_cached_key(|e| e.file_name());
         for c in children {
             let mut p = c.path();
             if misread(&c.file_name().to_string_lossy()) {
@@ -4747,6 +4747,38 @@ mod tests {
             assert_eq!(added.collect::<Vec<_>>(), want, "added, {format:?}, password {pw:?}");
         }
         let _ = fs::remove_dir_all(&out);
+    }
+
+    /// A folder is packed in name order, folder by folder: names that differ only in letter case where both can exist, a name
+    /// Windows misreads beside the one it is taken for, and links (one of them broken) where links are packed.
+    #[test]
+    fn a_folder_is_packed_in_name_order() {
+        let out = tmp("pack-order");
+        let root = out.join("pack");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        for name in ["sub/z.txt", "b.txt", "Studio Inc", "sub/m.txt", "A.txt"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        // (written under its exact name, trailing dot and all)
+        let dotted = if cfg!(windows) { PathBuf::from(format!(r"\\?\{}", root.join("Studio Inc.").display())) } else { root.join("Studio Inc.") };
+        fs::write(&dotted, "dotted").unwrap();
+        let mut want = vec!["pack", "pack/A.txt", "pack/Studio Inc", "pack/Studio Inc."];
+        if cfg!(not(windows)) {
+            // (where letter case counts, "A.txt" and "a.txt" are two files, packed in that order)
+            fs::write(root.join("a.txt"), "lower").unwrap();
+            want.push("pack/a.txt");
+        }
+        want.push("pack/b.txt");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("b.txt", root.join("link")).unwrap();
+            std::os::unix::fs::symlink("not here", root.join("gone")).unwrap();
+            want.extend(["pack/gone", "pack/link"]);
+        }
+        want.extend(["pack/sub", "pack/sub/m.txt", "pack/sub/z.txt"]);
+        let items = collect(std::slice::from_ref(&root), &[]).unwrap();
+        assert_eq!(items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), want);
+        let _ = fs::remove_dir_all(if cfg!(windows) { PathBuf::from(format!(r"\\?\{}", out.display())) } else { out });
     }
 
     #[test]
