@@ -198,7 +198,9 @@ impl Prefs {
             reserve: s.dock_reserve,
             maximized_backdrop: if s.dock_unified { crate::settings::DockMaximizedBackdrop::Off } else { s.dock_maximized_backdrop },
             backdrop_always: s.dock_backdrop_always && !s.dock_unified,
-            hide_maximized: s.dock_backdrop_hide_maximized,
+            // (the solid bar while a window is maximised is a One bar setting: left on in One island it made the islands
+            // plain with rounded ends over the glass pill, dark wedges at the joint, issue 8948)
+            hide_maximized: s.dock_backdrop_hide_maximized && !s.dock_unified,
             position: s.dock_position.edge(),
             city: s.dock_weather_city.trim().to_string(),
             location: s.dock_weather_location,
@@ -4671,6 +4673,14 @@ mod tests {
         ] {
             assert_eq!(Prefs::of(&other).bar_line_side(), None);
         }
+    }
+
+    /// "Solid bar while a window is maximised" counts only outside One island, like the bar settings beside it (issue 8948).
+    #[test]
+    fn the_solid_bar_while_maximised_does_not_count_in_one_island() {
+        let on = Settings { dock_backdrop_hide_maximized: true, ..Default::default() };
+        assert!(Prefs::of(&on).hide_maximized);
+        assert!(!Prefs::of(&Settings { dock_unified: true, ..on }).hide_maximized);
     }
 
     /// The space the layout is given between the left island and the apps (issue 3158): the chosen one with the apps on the left as
