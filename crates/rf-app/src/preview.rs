@@ -1271,7 +1271,10 @@ impl Preview {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(Icon::new(icons::icon_for(cat)).size(px(160.)).text_color(theme::kind_color(cat, p.dark)))
+                    .child(match self.images.update(cx, |c, cx| c.file_placeholder(&dir, &e, 256, false, cx)) {
+                        Some(icon) => img(icon).size(px(160.)).object_fit(ObjectFit::Contain).into_any_element(),
+                        None => Icon::new(icons::icon_for(cat)).size(px(160.)).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
+                    })
                     .into_any_element(),
             }
         };
@@ -3105,8 +3108,8 @@ impl Preview {
             let preview_win_icons = !has_text && peek_cat.is_none() && peek.is_none() && cx.global::<crate::settings::Settings>().effective_windows_preview_icons().applies(e.is_dir());
             // (a program's, a shortcut's or a `.url`'s own icon is the file's own picture, not a placeholder for one still loading: it comes
             //  from `thumb_or_hold` whatever this setting says, so it is not asked for twice — issue 3290)
-            let windows_icon = if !has_text && peek_cat.is_none() && peek.is_none() && thumb.is_none() && preview_win_icons && !icons::has_own_icon(&e) {
-                self.images.update(cx, |c, cx| c.windows_icon(&dir, &e, 256, cx))
+            let placeholder = if !has_text && peek.is_none() && thumb.is_none() && !icons::has_own_icon(&e) {
+                self.images.update(cx, |c, cx| c.file_placeholder(&dir, &e, 256, preview_win_icons, cx))
             } else {
                 None
             };
@@ -3128,7 +3131,7 @@ impl Preview {
                     .child(code_text(text, None, window, cx))
                     .into_any_element()
             } else {
-                match (thumb, windows_icon) {
+                match (thumb, placeholder) {
                     (Some(im), _) => img(im).w_full().map(|i| if fill { i.h_full() } else { i.h(px(image_h)) }).object_fit(ObjectFit::Contain).into_any_element(),
                     (None, Some(icon)) => img(icon).size(px(128.)).object_fit(ObjectFit::Contain).into_any_element(),
                     (None, None) if preview_win_icons => div().size(px(96.)).flex_shrink_0().into_any_element(),

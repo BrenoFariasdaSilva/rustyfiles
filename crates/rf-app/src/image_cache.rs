@@ -1504,6 +1504,19 @@ impl ImageCache {
         self.map.get(&key)?.source_for(image.as_ref()?)
     }
 
+    /// Ask for a file type's pack icon only after the content request has started. The icon stays out of the
+    /// thumbnail slot, so cover art can replace it and a failed preview can still be retried.
+    pub fn file_placeholder(&mut self, dir: &Path, e: &Entry, size: u32, windows: bool, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        if !e.is_dir() && !crate::icons::has_own_icon(e) {
+            match self.themed_picture_async(dir, e, false, size.min(256), cx) {
+                PackPicture::Ready(icon) => return Some(icon),
+                PackPicture::Pending => return None,
+                PackPicture::Native => {}
+            }
+        }
+        if windows { self.windows_icon(dir, e, size, cx) } else { None }
+    }
+
     /// Settings › "Windows' icons while pictures load". Windows' own icon for what `e` is, at `size`: a plain folder's, or a file
     /// type's, is one picture for all of them (made once, then at hand); a program's, a shortcut's or a customised folder's is its own.
     /// What a tile shows until its own picture comes, and the preview pane for what has none.
