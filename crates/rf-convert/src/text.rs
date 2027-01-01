@@ -851,7 +851,7 @@ fn numbered(code: u32) -> Option<char> {
 
 /// The character references of HTML that pages use: the five of XML, the ones HTML 4 has a name for, the other Turkish letters, and
 /// every one by number. An unknown one stays as written.
-pub(crate) fn decode_entities(s: &str) -> String {
+pub fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
@@ -860,7 +860,8 @@ pub(crate) fn decode_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let end = rest[1..].find(';').map(|e| e + 1).filter(|&e| e <= 12);
+        // (only as far as a name can go: a long file can have many a & and no ;)
+        let end = rest.bytes().take(13).position(|b| b == b';');
         let Some(end) = end else {
             out.push('&');
             rest = &rest[1..];
