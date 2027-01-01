@@ -246,6 +246,12 @@ fn turn_pixels(path: &Path, clockwise: bool) -> Result<()> {
         let decoder = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(std::fs::File::open(path)?))?;
         ensure!(decoder.into_frames().take(2).count() < 2, "an animated GIF cannot be turned");
     }
+    if format == ImageFormat::Png {
+        // (only the first picture is read below, and it would be written over all of them, issue 9001. A file with another
+        // format's name is no animated PNG, and is read by its content as before)
+        let png = image::codecs::png::PngDecoder::new(std::io::BufReader::new(std::fs::File::open(path)?));
+        ensure!(!png.is_ok_and(|d| d.is_apng().unwrap_or(false)), "an animated PNG cannot be turned");
+    }
     let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     image::Limits::default().reserve(decoder.total_bytes())?;
     let profile = decoder.icc_profile().ok().flatten();
@@ -554,6 +560,25 @@ mod tests {
         picture().save(&plain).unwrap();
         rotate(&plain, true).unwrap();
         assert_eq!(profile(&plain), None);
+    }
+
+    /// Issue 9001: only the first picture was read, and written over all of them.
+    #[test]
+    fn an_animated_png_is_refused_and_left_as_it_is() {
+        let s = Scratch::new("apng");
+        let many = s.file("many.png");
+        let mut enc = png::Encoder::new(std::fs::File::create(&many).unwrap(), 2, 1);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_animated(2, 0).unwrap();
+        let mut w = enc.write_header().unwrap();
+        for shade in [10, 200] {
+            w.write_image_data(&[shade; 6]).unwrap();
+        }
+        w.finish().unwrap();
+        let before = std::fs::read(&many).unwrap();
+        let err = rotate(&many, true).unwrap_err();
+        assert!(format!("{err:#}").contains("animated"), "{err:#}");
+        assert_eq!(std::fs::read(&many).unwrap(), before);
     }
 
     #[test]
