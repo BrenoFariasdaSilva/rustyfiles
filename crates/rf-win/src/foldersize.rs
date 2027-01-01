@@ -18,7 +18,7 @@
 //! ([`SizeState::Provisional`]) and every provisional folder is measured again when it is asked
 //! for; the fresh result replaces the guess.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -757,10 +757,37 @@ impl FolderSizeCache {
     /// Forgets `dir`, every cached folder below it and each folder above it (only their own entries: a folder beside them keeps its
     /// size). A change deep inside a folder does not move its last-write time, so its size would still answer from the cache.
     pub fn invalidate_up(&self, dir: &Path) {
-        let k = key(dir);
-        let prefix = format!("{k}\\");
-        let above: Vec<String> = dir.ancestors().skip(1).map(key).collect();
-        self.map.lock().retain(|p, _| *p != k && !p.starts_with(&prefix) && !above.contains(p));
+        self.invalidate_up_many(&[dir]);
+    }
+
+    /// [`invalidate_up`](Self::invalidate_up) for many folders at once, in one pass over the cache: a copy that touched hundreds of
+    /// folders used to scan every remembered size once per folder.
+    pub fn invalidate_up_many(&self, dirs: &[impl AsRef<Path>]) {
+        if dirs.is_empty() {
+            return;
+        }
+        let mut folders: HashSet<String> = HashSet::with_capacity(dirs.len());
+        let mut exact: HashSet<String> = HashSet::new();
+        for dir in dirs {
+            let dir = dir.as_ref();
+            let k = key(dir);
+            exact.insert(k.clone());
+            folders.insert(k);
+            exact.extend(dir.ancestors().skip(1).map(key));
+        }
+        // a cached folder goes when it is one of the folders, above one, or below one: below means one of the folders is
+        // the part of its key before a separator, so a folder beside it that only begins with the same letters stays.
+        // Only a prefix as long as one of the folders can be that folder, and only a key as long as a folder or a
+        // folder above one can be either, so most keys cost one hash, not several
+        let mut lengths: Vec<usize> = folders.iter().map(|f| f.len()).collect();
+        lengths.sort_unstable();
+        lengths.dedup();
+        let mut exact_lengths: Vec<usize> = exact.iter().map(|f| f.len()).collect();
+        exact_lengths.sort_unstable();
+        exact_lengths.dedup();
+        self.map.lock().retain(|p, _| {
+            !(exact_lengths.contains(&p.len()) && exact.contains(p)) && !lengths.iter().any(|&l| p.len() > l && p.as_bytes()[l] == b'\\' && folders.contains(&p[..l]))
+        });
         self.mark_dirty();
     }
 
@@ -1269,6 +1296,38 @@ mod tests {
         assert!(cache.get(&root.join("a")).is_none(), "its parent");
         assert!(cache.get(&root).is_none(), "further up");
         assert!(cache.get(&beside).is_some(), "a folder beside them keeps its size");
+    }
+
+    #[test]
+    fn forgetting_many_folders_at_once_leaves_what_forgetting_each_one_leaves() {
+        let cached = [r"C:\", r"C:\data", r"C:\data\a", r"C:\data\a\b", r"C:\data\a\b\c", r"C:\data\ab", r"C:\data\ab\x", r"C:\other", r"C:\other\x", r"C:\other\x\y", r"D:\data\a"];
+        let touched = [PathBuf::from(r"C:\data\a\b"), PathBuf::from(r"C:\other\x")];
+        let fill = || {
+            let cache = FolderSizeCache::default();
+            for (i, d) in cached.iter().enumerate() {
+                cache.insert_at(Path::new(d), fs(i as u64), None);
+            }
+            cache
+        };
+        let together = fill();
+        together.invalidate_up_many(&[] as &[PathBuf]);
+        assert!(cached.iter().all(|d| together.last_known(Path::new(d)).is_some()), "no folders touched, nothing forgotten");
+        together.invalidate_up_many(&touched);
+        let one_by_one = fill();
+        for d in &touched {
+            one_by_one.invalidate_up(d);
+        }
+        for d in cached {
+            assert_eq!(together.last_known(Path::new(d)), one_by_one.last_known(Path::new(d)), "{d} kept by one way and forgotten by the other");
+        }
+        // the folders, everything below them and the folders above them go; a folder beside them that only begins
+        // with the same letters, and the same folders on another drive, keep their sizes
+        for d in [r"C:\", r"C:\data", r"C:\data\a", r"C:\data\a\b", r"C:\data\a\b\c", r"C:\other", r"C:\other\x", r"C:\other\x\y"] {
+            assert!(together.last_known(Path::new(d)).is_none(), "{d} should be forgotten");
+        }
+        for d in [r"C:\data\ab", r"C:\data\ab\x", r"D:\data\a"] {
+            assert!(together.last_known(Path::new(d)).is_some(), "{d} should keep its size");
+        }
     }
 
     #[test]

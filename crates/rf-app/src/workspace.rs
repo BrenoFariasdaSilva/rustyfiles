@@ -1719,9 +1719,7 @@ pub(crate) fn reread_touched(touched: &rf_core::touched::Touched, cx: &mut App) 
     // the sizes remembered for the changed folders and every folder above them, also where no pane shows them now (issue 965: a
     // deletion in a subfolder, then Back, showed the parent's old size)
     let all = touched.all_dirs();
-    for d in &all {
-        rf_win::foldersize::shared_cache().invalidate_up(d);
-    }
+    rf_win::foldersize::shared_cache().invalidate_up_many(&all);
     let dirs = touched.remote_dirs();
     for (_, ws) in list {
         let Some(ws) = ws.upgrade() else { continue };
