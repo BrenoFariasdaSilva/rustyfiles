@@ -284,6 +284,24 @@ The meeting moved to Friday.\r\n\
         assert_eq!(&*super::parse(both.as_bytes()).expect("parses").body, "Hello");
     }
 
+    /// Mails from China, Japan, Taiwan and Korea are often in the encodings used there before UTF-8.
+    #[test]
+    fn mails_in_east_asian_encodings_are_readable() {
+        let mails: [(&str, &str, &[u8], &str); 6] = [
+            ("iso-2022-jp", "GyRCJTMlcyVLJUElTxsoQg==", b"\x1b$B%3%s%K%A%O\x1b(B", "コンニチハ"),
+            ("Shift_JIS", "g1KDk4Nqg2CDbg==", b"\x83\x52\x83\x93\x83\x6a\x83\x60\x83\x6e", "コンニチハ"),
+            ("gb2312", "xOO6ww==", b"\xc4\xe3\xba\xc3", "你好"),
+            ("gb18030", "xOO6ww==", b"\xc4\xe3\xba\xc3", "你好"),
+            ("big5", "p0Gmbg==", b"\xa7\x41\xa6\x6e", "你好"),
+            ("euc-kr", "vsiz5w==", b"\xbe\xc8\xb3\xe7", "안녕"),
+        ];
+        for (charset, subject, body, text) in mails {
+            let head = format!("From: a@example.com\r\nSubject: =?{charset}?B?{subject}?=\r\nContent-Type: text/plain; charset={charset}\r\n\r\n");
+            let m = super::parse(&[head.as_bytes(), body].concat()).expect("parses");
+            assert_eq!((&*m.subject, &*m.body), (text, text), "{charset}");
+        }
+    }
+
     #[test]
     fn loader_populates_mail_and_rtl_paragraphs_and_cleanup_clears_it() {
         let path = std::env::temp_dir().join(format!("rf-email-load-{}.eml", std::process::id()));
