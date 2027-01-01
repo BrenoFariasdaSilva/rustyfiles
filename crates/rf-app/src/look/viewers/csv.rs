@@ -75,7 +75,7 @@ pub(crate) fn detect(sample: &str) -> char {
         return best.0;
     }
     // ragged: the most frequent one
-    ['\t', ';', ','].into_iter().max_by_key(|s| sample.matches(*s).count()).unwrap_or(',')
+    ['\t', ';', '|', ','].into_iter().max_by_key(|s| sample.matches(*s).count()).unwrap_or(',')
 }
 
 /// RFC 4180-style parsing: quotes, doubled quotes, separators and line breaks inside quotes.
@@ -276,6 +276,13 @@ mod tests {
         // separators inside quotes do not count, also over a line break
         assert_eq!(detect("ad;not\n\"a, b, c, d\";1\n\"e,\nf, g\";2\n"), ';');
         assert_eq!(detect("boy,en\n5\",3\"\n6\",4\"\n"), ',');
+        // a title above the table, or a row with a field too many: the most frequent one, and a comma when there is none
+        for sep in ['\t', ';', ',', '|'] {
+            let table = ["Name,City,Age", "Ana,Porto,31", "Ivo,Split,28"].join("\n").replace(',', &sep.to_string());
+            assert_eq!(detect(&format!("Customers\n{table}\n")), sep);
+            assert_eq!(detect(&format!("{table}{sep}\n")), sep);
+        }
+        assert_eq!(detect("Ana\nIvo\n"), ',');
         // the line for Excel names it and is no row
         assert_eq!(told("sep=;\r\na;b\r\n"), Some((';', "a;b\r\n")));
         assert_eq!(told("SEP=|\na|b"), Some(('|', "a|b")));
