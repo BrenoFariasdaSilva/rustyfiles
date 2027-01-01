@@ -84,13 +84,16 @@ impl GitStatus {
                 if a.as_os_str().is_empty() {
                     break;
                 }
-                dirs.entry(a.to_path_buf())
-                    .and_modify(|cur| {
+                match dirs.get_mut(a) {
+                    Some(cur) => {
                         if folded.rank() > cur.rank() || (folded.rank() == cur.rank() && folded == FileState::Modified) {
                             *cur = folded;
                         }
-                    })
-                    .or_insert(folded);
+                    }
+                    None => {
+                        dirs.insert(a.to_path_buf(), folded);
+                    }
+                }
             }
         }
         self.dirs = dirs;
@@ -568,6 +571,35 @@ mod states_in_tests {
             assert_eq!(state_for_child(&st, Path::new(dir), name), *want, "{dir} {name}");
             assert_eq!(state_for_child_in(&st, &child_states(&st, Path::new(dir)), name), *want, "hoisted {dir} {name}");
         }
+    }
+
+    #[test]
+    fn many_files_in_shared_folders_keep_the_folder_states() {
+        let mut st = GitStatus::default();
+        for i in 0..500 {
+            st.files.insert(PathBuf::from(format!(r"src\shared\file{i}.rs")), FileState::Modified);
+            st.files.insert(PathBuf::from(format!(r"src\shared\new{i}.txt")), FileState::Untracked);
+            st.files.insert(PathBuf::from(format!(r"docs\drafts\note{i}.md")), FileState::Untracked);
+            st.files.insert(PathBuf::from(format!(r"conflict\deep\file{i}.rs")), FileState::Conflicted);
+            st.files.insert(PathBuf::from(format!(r"ignored\deep\file{i}.bin")), FileState::Ignored);
+        }
+        for (p, s) in [(r"work\a.txt", FileState::Added), (r"work\b.txt", FileState::Deleted), (r"work\c.txt", FileState::Renamed)] {
+            st.files.insert(PathBuf::from(p), s);
+        }
+        st.reindex();
+        let want: std::collections::HashMap<PathBuf, FileState> = [
+            (r"src", FileState::Modified),
+            (r"src\shared", FileState::Modified),
+            ("docs", FileState::Untracked),
+            (r"docs\drafts", FileState::Untracked),
+            ("conflict", FileState::Conflicted),
+            (r"conflict\deep", FileState::Conflicted),
+            ("work", FileState::Modified),
+        ]
+        .into_iter()
+        .map(|(p, s)| (PathBuf::from(p), s))
+        .collect();
+        assert_eq!(st.dirs, want, "shared folders fold to the strongest state under them, ignored files add no folder");
     }
 
     #[test]
