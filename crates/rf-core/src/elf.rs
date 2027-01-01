@@ -98,24 +98,24 @@ fn parse_parts(b: &[u8], parts: &[(u64, Vec<u8>)]) -> Option<(ElfInfo, Option<(u
         _ => return None,
     };
     // the bytes from offset `o` on, in the part that holds it
-    let from = |o: usize| -> Option<&[u8]> {
-        let part = parts.iter().find_map(|(at, p)| p.get(o.checked_sub(usize::try_from(*at).ok()?)?..).filter(|p| !p.is_empty()));
-        part.or_else(|| b.get(o..))
+    let from = |o: u64| -> Option<&[u8]> {
+        let part = parts.iter().find_map(|(at, p)| p.get(usize::try_from(o.checked_sub(*at)?).ok()?..).filter(|p| !p.is_empty()));
+        part.or_else(|| b.get(usize::try_from(o).ok()?..))
     };
-    let get = |o: usize, n: usize| from(o)?.get(..n);
-    let u16_at = |o: usize| -> Option<u64> {
+    let get = |o: u64, n: usize| from(o)?.get(..n);
+    let u16_at = |o: u64| -> Option<u64> {
         let s: [u8; 2] = get(o, 2)?.try_into().ok()?;
         Some(if le { u16::from_le_bytes(s) } else { u16::from_be_bytes(s) } as u64)
     };
-    let u32_at = |o: usize| -> Option<u64> {
+    let u32_at = |o: u64| -> Option<u64> {
         let s: [u8; 4] = get(o, 4)?.try_into().ok()?;
         Some(if le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) } as u64)
     };
-    let u64_at = |o: usize| -> Option<u64> {
+    let u64_at = |o: u64| -> Option<u64> {
         let s: [u8; 8] = get(o, 8)?.try_into().ok()?;
         Some(if le { u64::from_le_bytes(s) } else { u64::from_be_bytes(s) })
     };
-    let word = |o: usize| if bits == 64 { u64_at(o) } else { u32_at(o) };
+    let word = |o: u64| if bits == 64 { u64_at(o) } else { u32_at(o) };
     let os = match b.get(7)? {
         3 => Some("Linux"),
         6 => Some("Solaris"),
@@ -133,11 +133,15 @@ fn parse_parts(b: &[u8], parts: &[(u64, Vec<u8>)]) -> Option<(ElfInfo, Option<(u
     let mut loads: Vec<(u64, u64, u64)> = Vec::new(); // (vaddr, offset, filesz)
     let mut dynamic: Option<(u64, u64)> = None;
     for k in 0..phnum.min(512) {
-        let h = (phoff + k * phentsize) as usize;
+        let Some(h) = k.checked_mul(phentsize).and_then(|d| phoff.checked_add(d)) else { break };
         // (a file cut short: what was read so far stands)
         let ph = || -> Option<(u64, u64, u64, u64)> {
             let p_type = u32_at(h)?;
-            let (offset, vaddr, filesz) = if bits == 64 { (u64_at(h + 8)?, u64_at(h + 16)?, u64_at(h + 32)?) } else { (u32_at(h + 4)?, u32_at(h + 8)?, u32_at(h + 16)?) };
+            let (offset, vaddr, filesz) = if bits == 64 {
+                (u64_at(h.checked_add(8)?)?, u64_at(h.checked_add(16)?)?, u64_at(h.checked_add(32)?)?)
+            } else {
+                (u32_at(h.checked_add(4)?)?, u32_at(h.checked_add(8)?)?, u32_at(h.checked_add(16)?)?)
+            };
             Some((p_type, offset, vaddr, filesz))
         };
         let Some((p_type, offset, vaddr, filesz)) = ph() else { break };
@@ -145,7 +149,9 @@ fn parse_parts(b: &[u8], parts: &[(u64, Vec<u8>)]) -> Option<(ElfInfo, Option<(u
             1 => loads.push((vaddr, offset, filesz)),
             2 => dynamic = Some((offset, filesz)),
             3 => {
-                if let Some(s) = b.get(offset as usize..offset.saturating_add(filesz) as usize) {
+                if let (Some(start), Some(end)) = (usize::try_from(offset).ok(), offset.checked_add(filesz).and_then(|e| usize::try_from(e).ok()))
+                    && let Some(s) = b.get(start..end)
+                {
                     out.interpreter = s.split(|&c| c == 0).next().map(|s| String::from_utf8_lossy(s).into_owned());
                 }
             }
@@ -168,8 +174,8 @@ fn parse_parts(b: &[u8], parts: &[(u64, Vec<u8>)]) -> Option<(ElfInfo, Option<(u
         let ent = if bits == 64 { 16 } else { 8 };
         let (mut strtab, mut strsz, mut needed, mut soname) = (None, None, Vec::new(), None);
         for k in 0..(size / ent).min(4096) {
-            let e = (off + k * ent) as usize;
-            let (Some(tag), Some(val)) = (word(e), word(e + ent as usize / 2)) else { break };
+            let Some(e) = k.checked_mul(ent).and_then(|d| off.checked_add(d)) else { break };
+            let (Some(tag), Some(val)) = (word(e), e.checked_add(ent / 2).and_then(word)) else { break };
             match tag {
                 0 => break,
                 1 => needed.push(val),
@@ -182,27 +188,30 @@ fn parse_parts(b: &[u8], parts: &[(u64, Vec<u8>)]) -> Option<(ElfInfo, Option<(u
             }
         }
         if let Some(addr) = strtab {
-            // the string table's address → where it is in the file
-            if let Some(base) = loads.iter().find(|(v, _, sz)| addr >= *v && addr < v + sz).map(|(v, o, _)| addr - v + o) {
+            // the string table's address → where it is in the file (checked so crafted headers cannot overflow or wrap)
+            if let Some(base) = loads
+                .iter()
+                .find_map(|&(v, o, sz)| (addr >= v && addr - v < sz).then(|| (addr - v).checked_add(o)).flatten())
+            {
                 // (a name read up to its end; the end of one part can cut it that another part has whole)
                 let whole = |i: u64| -> Option<&[u8]> {
-                    let o = usize::try_from(base.checked_add(i)?).ok()?;
-                    let near = parts.iter().filter_map(|(at, p)| p.get(o.checked_sub(usize::try_from(*at).ok()?)?..));
-                    near.chain(b.get(o..)).find_map(|st| Some(&st[..memchr::memchr(0, st)?]))
+                    let o = base.checked_add(i)?;
+                    let near = parts.iter().filter_map(|(at, p)| p.get(usize::try_from(o.checked_sub(*at)?).ok()?..));
+                    near.chain(usize::try_from(o).ok().and_then(|o| b.get(o..))).find_map(|st| Some(&st[..memchr::memchr(0, st)?]))
                 };
                 let s = |i: u64| whole(i).map(|n| String::from_utf8_lossy(n).into_owned());
-                let missing = needed.iter().copied().chain(soname).find(|&i| whole(i).is_none());
+                let missing = needed.iter().copied().chain(soname).find(|&i| base.checked_add(i).is_some() && whole(i).is_none());
                 out.needed = needed.into_iter().filter_map(s).filter(|n| !n.is_empty()).collect();
                 out.soname = soname.and_then(s);
                 // a program that exports its functions (pandoc) has a string table of tens of megabytes, with these names anywhere
                 // in it: only the names are read then (issue #8551)
                 if let (Some(i), Some(size)) = (missing, strsz.filter(|&n| n > 0)) {
-                    beyond = Some(if size <= MAX_PART { (base, size) } else { (base.saturating_add(i), MAX_NAME) });
+                    beyond = if size <= MAX_PART { Some((base, size)) } else { base.checked_add(i).map(|at| (at, MAX_NAME)) };
                 }
             }
         }
         let size = size.min(MAX_PART);
-        if size > 0 && get(off as usize, size as usize).is_none() {
+        if size > 0 && get(off, size as usize).is_none() {
             beyond = Some((off, size));
         }
     }
@@ -394,6 +403,68 @@ mod tests {
         let i = i.unwrap();
         assert_eq!(i.needed, names.map(|(_, n)| n));
         assert_eq!(i.soname.as_deref(), Some("libbig.so.1"));
+    }
+
+    #[test]
+    fn malformed_segment_offsets_do_not_panic_or_read_wrong_strings() {
+        let make = |load_vaddr: u64, load_off: u64, load_sz: u64, strtab: u64| {
+            let mut b = vec![0u8; 0x400];
+            b[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            b[18..20].copy_from_slice(&62u16.to_le_bytes());
+            b[32..40].copy_from_slice(&64u64.to_le_bytes());
+            b[54..56].copy_from_slice(&56u16.to_le_bytes());
+            b[56..58].copy_from_slice(&2u16.to_le_bytes());
+            let ph = |b: &mut Vec<u8>, k: usize, ty: u32, off: u64, vaddr: u64, sz: u64| {
+                let h = 64 + k * 56;
+                b[h..h + 4].copy_from_slice(&ty.to_le_bytes());
+                b[h + 8..h + 16].copy_from_slice(&off.to_le_bytes());
+                b[h + 16..h + 24].copy_from_slice(&vaddr.to_le_bytes());
+                b[h + 32..h + 40].copy_from_slice(&sz.to_le_bytes());
+            };
+            let strs = b"\0libwrong.so.1\0";
+            b[0x300..0x300 + strs.len()].copy_from_slice(strs);
+            ph(&mut b, 0, 1, load_off, load_vaddr, load_sz);
+            let dy = [(1u64, 1u64), (5, strtab), (10, 0x20), (0, 0)];
+            for (k, (t, v)) in dy.iter().enumerate() {
+                b[0x200 + k * 16..0x208 + k * 16].copy_from_slice(&t.to_le_bytes());
+                b[0x208 + k * 16..0x210 + k * 16].copy_from_slice(&v.to_le_bytes());
+            }
+            ph(&mut b, 1, 2, 0x200, 0x200, 64);
+            b
+        };
+        // vaddr + filesz overflows u64: the string table still maps when offset fits, without panicking
+        let high_vaddr = make(u64::MAX - 0x10, 0x300, 0x100, u64::MAX - 0x10);
+        let i = parse(&high_vaddr).unwrap();
+        assert_eq!(i.needed, ["libwrong.so.1"]);
+        // (addr - vaddr) + offset overflows u64 and wraps to 0x300: must not panic or read strings from 0x300
+        let wrapped_off = make(0x1000, u64::MAX - 0x0cff, 0x2000, 0x2000);
+        let i = parse(&wrapped_off).unwrap();
+        assert!(i.needed.is_empty(), "wrapped file offset must not map onto unrelated bytes");
+        // overflowing DT_NEEDED offset from base must not ask for a bogus distant read (small or huge STRSZ)
+        for strsz in [0x20u64, MAX_PART + 0x1000] {
+            let mut bad_needed = make(0x1000, 0x300, 0x200, 0x1000);
+            bad_needed[0x208..0x210].copy_from_slice(&(u64::MAX - 0x100).to_le_bytes());
+            bad_needed[0x228..0x230].copy_from_slice(&strsz.to_le_bytes());
+            let (i, beyond) = parse_parts(&bad_needed, &[]).unwrap();
+            assert!(i.needed.is_empty());
+            assert_eq!(beyond, None, "overflowing string offset must not request another read");
+        }
+        // overflowing phoff, PT_INTERP and PT_DYNAMIC offsets must not panic
+        let mut extreme = make(0x1000, 0x300, 0x200, 0x1000);
+        extreme[32..40].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        assert!(parse(&extreme).is_some());
+        let mut bad_interp = make(0x1000, 0x300, 0x200, 0x1000);
+        bad_interp[64..68].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
+        bad_interp[72..80].copy_from_slice(&(u64::MAX - 4).to_le_bytes());
+        bad_interp[96..104].copy_from_slice(&16u64.to_le_bytes());
+        let i = parse(&bad_interp).unwrap();
+        assert_eq!(i.interpreter, None);
+        let mut bad_dynamic = make(0x1000, 0x300, 0x200, 0x1000);
+        bad_dynamic[120 + 8..120 + 16].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        bad_dynamic[120 + 32..120 + 40].copy_from_slice(&64u64.to_le_bytes());
+        let i = parse(&bad_dynamic).unwrap();
+        assert!(i.needed.is_empty());
     }
 
     #[cfg(target_os = "linux")]
