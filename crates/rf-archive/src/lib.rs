@@ -704,7 +704,7 @@ pub fn single_root(entries: &[ArchiveEntry]) -> Option<String> {
 /// after the archive.
 pub fn smart_dest(archive: &Path, into: &Path, entries: &[ArchiveEntry]) -> (PathBuf, PathBuf) {
     if let Some(root) = single_root(entries) {
-        return (into.to_path_buf(), into.join(if cfg!(windows) { windows_safe(&root) } else { root }));
+        return (into.to_path_buf(), into.join(if cfg!(windows) { windows_safe(&root).into_owned() } else { root }));
     }
     let files = entries.iter().filter(|e| !e.is_dir).count();
     if files == 1 && entries.iter().all(|e| !e.path.trim_matches('/').contains(['/', '\\'])) {
@@ -741,31 +741,40 @@ fn own_name(stem: &str) -> Option<String> {
         return (!stem.is_empty()).then(|| stem.to_string());
     }
     let kept = stem.trim_end_matches(['.', ' ']);
-    (!kept.is_empty()).then(|| windows_safe(kept))
+    (!kept.is_empty()).then(|| windows_safe(kept).into_owned())
 }
 
 // ---------------------------------------------------------------- name sanitizing
 
 /// A device name of Windows (CON, NUL, COM1… with or without an extension) can't be a file:
 /// written as is it vanishes (NUL) or fails. Such a member is kept as `NUL_.txt`.
-fn windows_safe(comp: &str) -> String {
-    let base = comp.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
-    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4 && matches!(base.as_bytes()[3], b'0'..=b'9'))
-        || ((base.starts_with("COM") || base.starts_with("LPT")) && ["¹", "²", "³"].iter().any(|s| base[3..] == **s));
+fn windows_safe(comp: &str) -> Cow<'_, str> {
+    let stem = comp.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let port = matches!(stem.len(), 4 | 5) && stem.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("COM") || p.eq_ignore_ascii_case("LPT"));
+    let reserved = match stem.len() {
+        3 => ["CON", "PRN", "AUX", "NUL"].iter().any(|r| stem.eq_ignore_ascii_case(r)),
+        4 => port && stem.as_bytes()[3].is_ascii_digit(),
+        5 => port && matches!(stem.get(3..), Some("¹" | "²" | "³")),
+        6 => stem.eq_ignore_ascii_case("CONIN$"),
+        7 => stem.eq_ignore_ascii_case("CONOUT$"),
+        _ => false,
+    };
     if !reserved {
-        return comp.to_string();
+        return comp.into();
     }
     match comp.find('.') {
-        Some(i) => format!("{}_{}", &comp[..i], &comp[i..]),
-        None => format!("{comp}_"),
+        Some(i) => format!("{}_{}", &comp[..i], &comp[i..]).into(),
+        None => format!("{comp}_").into(),
     }
 }
 
 /// A name part with the characters Windows does not allow replaced by `_` (`< > : " | ? *`, control characters, and a dot or space
 /// at the end, which Win32 would strip): Explorer and 7-Zip extract such members this way, where we stopped the whole extraction
 /// on them (Discord #general, 2026-12-16). The separators are not here: a `/` or `\\` has split the name into parts already.
-fn legal_chars(comp: &str) -> String {
+fn legal_chars(comp: &str) -> Cow<'_, str> {
+    if !comp.ends_with(['.', ' ']) && !comp.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control()) {
+        return comp.into();
+    }
     let mut out: String = comp.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
     let kept = out.trim_end_matches(['.', ' ']).len();
     if kept < out.len() {
@@ -773,12 +782,12 @@ fn legal_chars(comp: &str) -> String {
         out.truncate(kept);
         out.push_str(&"_".repeat(tail));
     }
-    out
+    out.into()
 }
 
 /// Whether Windows takes a file of this name for another item: it drops a dot or a space at the end, and a device's name is the device.
 fn misread(name: &str) -> bool {
-    cfg!(windows) && (name.ends_with(['.', ' ']) || windows_safe(name) != name)
+    cfg!(windows) && (name.ends_with(['.', ' ']) || &*windows_safe(name) != name)
 }
 
 /// Whether a name anywhere in `p` is one Windows misreads, whatever form the path has.
@@ -831,7 +840,9 @@ pub fn written_as(name: &str) -> Option<PathBuf> {
 /// Validates an archive member name and turns it into a relative path. `Ok(None)` for names
 /// that denote the archive root (`./`, empty). Errors on anything that could escape the target.
 fn sanitize(name: &str) -> Result<Option<PathBuf>> {
-    let n = name.replace('\\', "/");
+    // A normal name is used as it is. Copying it and every part of it was most of what checking
+    // the names of a big archive cost, and one entry is checked several times.
+    let n: Cow<'_, str> = if name.contains('\\') { name.replace('\\', "/").into() } else { name.into() };
     if n.starts_with('/') {
         bail!(crate::tr::tr("Güvensiz arşiv girdisi (mutlak yol): {name}").replace("{name}", &name));
     }
@@ -848,7 +859,12 @@ fn sanitize(name: &str) -> Result<Option<PathBuf>> {
             bail!(crate::tr::tr("Güvensiz arşiv girdisi (geçersiz ad): {name}").replace("{name}", &name));
         }
         // Elsewhere the name stays: callers look for a member under the name it is listed with.
-        out.push(if cfg!(windows) { windows_safe(&legal_chars(comp)) } else { comp.to_string() });
+        if cfg!(windows) {
+            let legal = legal_chars(comp);
+            out.push(&*windows_safe(&legal));
+        } else {
+            out.push(comp);
+        }
     }
     Ok(if out.as_os_str().is_empty() { None } else { Some(out) })
 }
@@ -4602,6 +4618,40 @@ mod tests {
         }
         assert_eq!(sanitize("./a//b/").unwrap().unwrap(), PathBuf::from("a").join("b"));
         assert_eq!(sanitize("./").unwrap(), None);
+    }
+
+    #[test]
+    fn a_name_windows_would_misread_is_written_with_an_underscore_and_every_other_name_is_kept() {
+        for (name, kept) in [
+            ("CON", "CON_"), ("prn.txt", "prn_.txt"), ("Aux", "Aux_"), ("NUL.tar.gz", "NUL_.tar.gz"),
+            ("CONIN$", "CONIN$_"), ("conout$.txt", "conout$_.txt"), ("COM0", "COM0_"), ("lpt9.txt", "lpt9_.txt"),
+            ("com¹", "com¹_"), ("LPT².txt", "LPT²_.txt"), ("COM³", "COM³_"),
+            ("CON ", "CON _"), ("con .txt", "con _.txt"), ("nul..txt", "nul_..txt"),
+            ("Console.txt", "Console.txt"), ("COM10", "COM10"), ("COM", "COM"), ("COMA", "COMA"),
+            ("CONIN", "CONIN"), ("a.txt", "a.txt"), (".txt", ".txt"), ("", ""),
+        ] {
+            assert_eq!(windows_safe(name), kept, "{name}");
+        }
+        for (name, kept) in [
+            ("a<b>c:d\"e|f?g*h", "a_b_c_d_e_f_g_h"), ("ad\u{1}\u{7f}\u{85}", "ad___"),
+            ("son.", "son_"), ("son ", "son_"), ("son . ", "son___"), ("...", "___"), (" ", "_"), (".", "_"),
+            ("a. b", "a. b"), ("Şirket ürün.txt", "Şirket ürün.txt"), ("", ""),
+        ] {
+            assert_eq!(legal_chars(name), kept, "{name}");
+        }
+        assert_eq!(sanitize("").unwrap(), None);
+        assert_eq!(sanitize("a\\b\\c.txt").unwrap().unwrap(), PathBuf::from("a").join("b").join("c.txt"));
+        assert_eq!(sanitize("a/./b//").unwrap().unwrap(), PathBuf::from("a").join("b"));
+        assert!(sanitize("\\a").is_err());
+        assert!(sanitize("a\\..").is_err());
+        if cfg!(windows) {
+            assert_eq!(sanitize("a/CON/b.txt").unwrap().unwrap(), PathBuf::from("a").join("CON_").join("b.txt"));
+            assert_eq!(sanitize("a/name. /b").unwrap().unwrap(), PathBuf::from("a").join("name__").join("b"));
+            assert!(sanitize("a/ . /b").is_err());
+        } else {
+            assert_eq!(sanitize("a/CON/b.txt").unwrap().unwrap(), PathBuf::from("a").join("CON").join("b.txt"));
+            assert_eq!(sanitize("a/name. /b").unwrap().unwrap(), PathBuf::from("a").join("name. ").join("b"));
+        }
     }
 
     #[test]
