@@ -660,11 +660,8 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::Con
             // a button the operation brought itself (the folder organizer's "Geri al")
             let own = v.action.clone().map(|(label, run)| text_button(("card-act", id), p, label, false, move |_, cx| run(cx)));
             shell
-                .child(title(L::CircleCheck, green, v.title.clone()))
-                .child(div().text_xs().text_color(p.text_secondary).child(match v.took_ms {
-                    Some(ms) => crate::status_center::completed_in(ms),
-                    None => t!("Tamamlandı").to_string(),
-                }))
+                .child(if v.nothing_done { title(L::SkipForward, p.text_secondary, v.title.clone()) } else { title(L::CircleCheck, green, v.title.clone()) })
+                .child(div().text_xs().text_color(p.text_secondary).child(crate::status_center::done_text(v.took_ms, v.skipped, v.nothing_done)))
                 .child(h_flex().gap_2().items_center().children(open).children(undo).children(own).child(div().flex_1()).child(dismiss))
         }
         Stage::Result(Outcome::Cancelled) => shell

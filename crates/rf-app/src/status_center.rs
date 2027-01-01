@@ -72,6 +72,8 @@ pub struct OpState {
     names: Vec<String>,
     /// How many items it works on: `names` keeps only the first [`NAMES_SHOWN`] of them, the ones its card can list.
     names_total: usize,
+    /// The names the user left out ("Skip") when they were taken: the finished card says so (issue 8970).
+    skipped: Vec<String>,
     /// The whole paths it copies or moves between: its title has only names (issue 5104).
     route: Route,
     /// The user sent its card / strip away (a failure stays up until then).
@@ -127,6 +129,7 @@ impl OpState {
             words: None,
             names: Vec::new(),
             names_total: 0,
+            skipped: Vec::new(),
             route: Route::default(),
             dismissed: false,
             collapsed: false,
@@ -227,6 +230,8 @@ enum Ev {
     NoRoom(std::path::PathBuf, u64, u64, std::sync::mpsc::Sender<rf_win::fileops::NoRoom>),
     /// The work is other than the card says (see `Tracker::retitle`).
     Title(String),
+    /// The names answered with Skip.
+    Skipped(Vec<String>),
     Done(Result<bool, String>),
 }
 
@@ -580,6 +585,10 @@ pub(crate) struct OpView {
     pub brief: xfer::Brief,
     /// How long it ran, once it has ended.
     pub took_ms: Option<u64>,
+    /// How many taken names the user skipped.
+    pub skipped: usize,
+    /// Everything was skipped.
+    pub nothing_done: bool,
 }
 
 impl OpState {
@@ -620,7 +629,15 @@ impl OpState {
             action: self.action.clone(),
             brief: xfer::Brief { running, noticed: ran_ms >= xfer::CARD_APPEAR_MS, asking: question.is_some(), failed: matches!(self.phase, OpPhase::Failed(_)), dismissed: self.dismissed },
             took_ms: self.ended.map(|_| ran_ms),
+            skipped: self.skipped.len(),
+            nothing_done: self.nothing_done(),
         }
+    }
+
+    /// Whether each item it was to work on was skipped, so that it changed nothing. A folder's files are asked about one by one: with
+    /// such a question the names are not those of the items, and the answer is no.
+    fn nothing_done(&self) -> bool {
+        self.names_total > 0 && self.skipped.len() == self.names_total && self.names.len() == self.names_total && self.names.iter().all(|n| self.skipped.contains(n))
     }
 }
 
@@ -805,6 +822,10 @@ fn start_tracked(
             }
         };
         waits.store(false, Ordering::Relaxed);
+        let left_out = names_skipped(list, answer.as_deref());
+        if !left_out.is_empty() {
+            let _ = atx.unbounded_send(Ev::Skipped(left_out));
+        }
         answer
     }));
     let htx = tx.clone();
@@ -888,6 +909,7 @@ fn start_tracked(
                                 asks.push((list, reply));
                             }
                             Ev::Title(title) => op.title = title,
+                            Ev::Skipped(names) => op.skipped.extend(names),
                             Ev::InUse(items, held, reply) => {
                                 op.current = Some(t!("Kullanımda").to_string());
                                 helds.push((items, held, reply));
@@ -3218,16 +3240,17 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
             };
             (text, p.text_secondary, L::LoaderCircle)
         }
-        OpPhase::Done => (match op.ended {
-            Some(end) => completed_in(end.duration_since(op.started).as_millis() as u64),
-            None => t!("Tamamlandı").to_string(),
-        }, p.accent, L::CircleCheck),
+        OpPhase::Done => {
+            let took = op.ended.map(|end| end.duration_since(op.started).as_millis() as u64);
+            let text = done_text(took, op.skipped.len(), op.nothing_done());
+            if op.nothing_done() { (text, p.text_secondary, L::SkipForward) } else { (text, p.accent, L::CircleCheck) }
+        }
         OpPhase::Cancelled => (t!("İptal edildi").to_string(), p.text_secondary, L::CircleSlash),
         OpPhase::Failed(e) => (format!("{} {}", t!("Hata:"), crate::i18n::td(e)), p.danger, L::CircleAlert),
     };
     let icon_color = match &op.phase {
         OpPhase::Running => p.accent,
-        OpPhase::Done => gpui::rgb(0x30D158).into(),
+        OpPhase::Done if !op.nothing_done() => gpui::rgb(0x30D158).into(),
         _ => color,
     };
     h_flex()
@@ -3370,6 +3393,24 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
 /// "~45 sn", "~3 dk", "~1 sa 5 dk" (rounded; it is an estimate).
 pub(crate) fn fmt_duration(secs: f32) -> String {
     fmt_duration_with(secs, (crate::t!("sn"), crate::t!("dk"), crate::t!("sa")))
+}
+
+/// The names a question left out: those answered with Skip.
+fn names_skipped(asked: &[rf_win::fastcopy::Conflict], answers: Option<&[rf_win::fastcopy::Resolve]>) -> Vec<String> {
+    let skip = |(c, r): (&rf_win::fastcopy::Conflict, &rf_win::fastcopy::Resolve)| (*r == rf_win::fastcopy::Resolve::Skip).then(|| c.src.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    asked.iter().zip(answers.unwrap_or_default()).filter_map(skip).collect()
+}
+
+/// What a finished job's card says: how long it took, and what was skipped. Skipping everything is not "completed" (issue 8970: the
+/// card said so with a green check, as if the file there had been replaced).
+pub(crate) fn done_text(took_ms: Option<u64>, skipped: usize, nothing_done: bool) -> String {
+    let left = (skipped > 0).then(|| crate::organizer::plural(skipped, t!("1 dosya atlandı"), t!("{n} dosya atlandı")));
+    let done = took_ms.map_or_else(|| t!("Tamamlandı").to_string(), completed_in);
+    match left {
+        Some(left) if nothing_done => left,
+        Some(left) => format!("{done} · {left}"),
+        None => done,
+    }
 }
 
 /// "200 ms içinde tamamlandı": a finished job says how long it took (the owner, 2026-12-23), as one text with the time inside it for
@@ -3626,6 +3667,29 @@ mod tests {
 
     fn op(id: u64, title: &str, phase: OpPhase, done: u32, total: u32) -> OpState {
         OpState { total, done, phase, ..OpState::new(id, title.into(), Default::default(), Default::default(), Default::default()) }
+    }
+
+    /// Issue 8970: "Skip" was shown as a copy that succeeded.
+    #[test]
+    fn a_skipped_file_is_said_to_be_skipped_and_not_completed() {
+        use rf_win::fastcopy::{Conflict, Resolve};
+        let c = |n: &str| Conflict { src: std::path::Path::new("from").join(n), dst: std::path::Path::new("to").join(n), src_dir: false, dst_dir: false, src_size: 1, dst_size: 1, src_time: None, dst_time: None };
+        let asked = [c("a.txt"), c("b.txt")];
+        assert_eq!(super::names_skipped(&asked, Some(&[Resolve::Skip, Resolve::Replace])), ["a.txt"]);
+        assert!(super::names_skipped(&asked, None).is_empty(), "cancelled");
+        let job = |names: &[&str], skipped: &[&str]| OpState {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            names_total: names.len(),
+            skipped: skipped.iter().map(|n| n.to_string()).collect(),
+            ..op(1, "copy", OpPhase::Done, 1, 1)
+        };
+        assert!(job(&["a.txt"], &["a.txt"]).nothing_done());
+        assert!(!job(&["a.txt", "b.txt"], &["a.txt"]).nothing_done(), "the other one was copied");
+        assert!(!job(&["Folder"], &["a.txt"]).nothing_done(), "a file inside the folder");
+        assert!(!job(&["a.txt"], &[]).nothing_done());
+        let (none, all, some) = (super::done_text(Some(200), 0, false), super::done_text(Some(200), 1, true), super::done_text(Some(200), 1, false));
+        assert_eq!(none, super::completed_in(200));
+        assert!(!all.contains(&none) && some.starts_with(&none) && some.ends_with(&all), "{all} / {some}");
     }
 
     #[test]
