@@ -11,6 +11,7 @@
 //! A missing text falls back to English, then to the Turkish source.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{LazyLock, OnceLock};
 
@@ -326,7 +327,66 @@ pub fn is_tr() -> bool {
     active() == Lang::Tr
 }
 
-static EN: LazyLock<HashMap<&'static str, &'static str>> =
+/// A small multiply-xor hasher for the English table. Its keys are the program's own static
+/// texts, looked up for every label of every frame, so the default hasher's resistance to
+/// crafted keys buys nothing here and its cost is paid on every lookup.
+#[derive(Default)]
+struct FastHasher {
+    hash: u64,
+}
+
+impl FastHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add(u64::from_le_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add(u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.add(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.add(n as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
+
+#[derive(Default)]
+struct FastBuildHasher;
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher::default()
+    }
+}
+
+static EN: LazyLock<HashMap<&'static str, &'static str, FastBuildHasher>> =
     LazyLock::new(|| crate::i18n_en::EN.iter().copied().collect());
 
 /// Compact unpacked locale table: one contiguous text allocation plus a sorted index.
