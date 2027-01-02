@@ -374,6 +374,8 @@ fn decode_slice(c: &Ctx, j: &Job) -> Result<()> {
         coef.fill(0);
         read_coefficients(data, blocks, c.scan, coef)?;
         let qm = c.qmat[plane];
+        // the quantiser scale folded into the matrix once for the whole plane of the slice
+        let qm: [i32; 64] = std::array::from_fn(|i| (qm[i] as i32).wrapping_mul(qscale));
         let pp = c.planes[plane];
         let (mb_px_w, mb_px_h) = if plane == 0 || c.hdr.chroma_444 { (16, 16) } else { (8, 16) };
         let mid = 1i32 << (c.bits - 1);
@@ -387,7 +389,7 @@ fn decode_slice(c: &Ctx, j: &Job) -> Result<()> {
                 let mut blk = [0i32; 64];
                 let src = &coef[(mb * bpm + k) * 64..][..64];
                 for i in 0..64 {
-                    blk[i] = src[i].wrapping_mul(qm[i] as i32).wrapping_mul(qscale);
+                    blk[i] = src[i].wrapping_mul(qm[i]);
                 }
                 idct(&mut blk, c.bits);
                 for r in 0..8 {
