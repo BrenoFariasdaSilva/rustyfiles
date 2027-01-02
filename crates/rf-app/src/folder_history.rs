@@ -333,21 +333,28 @@ fn in_place(shown: &[PathBuf], mut latest: Vec<PathBuf>) -> Vec<PathBuf> {
     latest
 }
 
+/// Each visit's name and path in lower case, beside the visits: made once when the palette
+/// opens, so a keystroke does not lowercase up to 500 folders again ([`rank`]).
+pub fn lowered(visits: &[Visit]) -> Vec<(String, String)> {
+    visits.iter().map(|v| (rf_core::history::display_name(&v.path).to_lowercase(), v.path.to_string_lossy().to_lowercase())).collect()
+}
+
 /// The folders matching `q` (any case; empty: all of them), best first, each with how well its name or path matches (comparable
 /// with the command palette's command scores). Among equal matches the more recent and the more visited come first.
-pub fn rank<'a>(visits: &'a [Visit], q: &str) -> Vec<(i32, &'a Visit)> {
+/// `lower` is [`lowered`] of the same visits, in the same order.
+pub fn rank<'a>(visits: &'a [Visit], lower: &[(String, String)], q: &str) -> Vec<(i32, &'a Visit)> {
     let q = q.trim().to_lowercase();
     let mut v: Vec<(i32, i32, usize)> = visits
         .iter()
+        .zip(lower)
         .enumerate()
-        .filter_map(|(i, v)| {
+        .filter_map(|(i, (v, (name, path)))| {
             let matched = if q.is_empty() {
                 0
             } else {
-                let name = rf_core::history::display_name(&v.path);
                 // the folder's own name counts more than a match somewhere in its parents
-                let by_name = crate::command_palette::score(&name, &q).map(|s| s + 20);
-                let by_path = crate::command_palette::score(&v.path.to_string_lossy(), &q);
+                let by_name = crate::command_palette::score_lowered(name, &q).map(|s| s + 20);
+                let by_path = crate::command_palette::score_lowered(path, &q);
                 by_name.max(by_path)?
             };
             let recent = 10 - i.min(10) as i32;
@@ -480,12 +487,12 @@ mod tests {
     #[test]
     fn the_name_beats_the_parents_and_recency_breaks_ties() {
         let v = [visit(r"C:\Users\me\Downloads\old", 3, 1), visit(r"D:\Downloads", 2, 1), visit(r"E:\x", 1, 1)];
-        let r: Vec<_> = rank(&v, "down").into_iter().map(|(_, v)| v.path.to_string_lossy().into_owned()).collect();
+        let r: Vec<_> = rank(&v, &lowered(&v), "down").into_iter().map(|(_, v)| v.path.to_string_lossy().into_owned()).collect();
         assert_eq!(r, [r"D:\Downloads", r"C:\Users\me\Downloads\old"]);
         // nothing typed: all of them, most recent first
-        let all: Vec<_> = rank(&v, "").into_iter().map(|(_, v)| v.last_ms).collect();
+        let all: Vec<_> = rank(&v, &lowered(&v), "").into_iter().map(|(_, v)| v.last_ms).collect();
         assert_eq!(all, [3, 2, 1]);
-        assert!(rank(&v, "zzz").is_empty());
+        assert!(rank(&v, &lowered(&v), "zzz").is_empty());
     }
 
     fn left_out(list: &[&str]) -> Vec<String> {
