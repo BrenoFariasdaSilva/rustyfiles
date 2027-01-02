@@ -2918,6 +2918,13 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
             Some(t!("Kapalıyken HyperSearch bir şey yazılana kadar boş açılır")),
             sw("qs-recent", p, s.quick_search_recent, |s, v| s.quick_search_recent = v),
         ),
+        card(
+            p,
+            L::FolderOpen,
+            t!("Önce açık klasördekileri göster"),
+            Some(t!("Bir rustyfiles penceresinden açılınca HyperSearch, o pencerede açık klasörün ve alt klasörlerinin içindekileri en üstte listeler.")),
+            sw("qs-here", p, s.quick_search_here, |s, v| s.quick_search_here = v),
+        ),
         expander(
             "qs-commands",
             p,

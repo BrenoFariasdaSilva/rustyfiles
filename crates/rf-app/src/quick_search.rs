@@ -1109,6 +1109,8 @@ impl Target {
 pub enum Section {
     /// A command for the open folder (`commands.rs`): typed for exactly this.
     Command,
+    /// In the folder of the rustyfiles window the search was opened from (`Settings::quick_search_here`).
+    Here,
     Recent,
     /// The answer to a typed calculation: above everything else, without a header.
     Calc,
@@ -1318,7 +1320,8 @@ fn near_paths(query: &str) -> Vec<Item> {
 
 /// Searches every source for `query` (blocks: run off the UI thread).
 /// `here`: the folder the commands are for, when they are on (`Settings::quick_search_commands`); `None` in it: no folder is open.
-fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, show_recent: bool, here: Option<Option<&commands::Here>>) -> Found {
+/// `first`: the folder whose items come first, when that is on (`Settings::quick_search_here`).
+fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, show_recent: bool, here: Option<Option<&commands::Here>>, first: Option<&commands::Here>) -> Found {
     if let Some(url) = direct_web_url(query) {
         let item = Item { title: url.clone(), detail: t!("Tarayıcıda aç").to_string(), target: Target::Url { url }, section: Section::Web, score: 0 };
         return Found { items: vec![item], index_building: false, index_off: false };
@@ -1340,24 +1343,83 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     if commands.alone {
         return Found { items: commands.rows, index_building: false, index_off: false };
     }
-    // one ranking for the whole query: the local rows, the files, the near apps and the merge all lift by the same snapshot
+    // one ranking for the whole query: the local rows, the open folder's, the files, the near apps and the merge all lift by the same
+    // snapshot
     let ranking = Ranking::for_query(query);
     let mut local = search_local_with(query, engine, with_bookmarks, &[], &ranking);
-    let mut files = search_files_ranked(query, index_on, &ranking);
+    // (both ask the file index: at the same time, so that the list does not come later for it)
+    let (mut near, mut files) = std::thread::scope(|s| {
+        let near = first.map(|first| s.spawn(|| search_here(query, first, index_on, &ranking)));
+        let files = search_files_ranked(query, index_on, &ranking);
+        (near.and_then(|t| t.join().ok()).unwrap_or_default(), files)
+    });
     let answer = crate::calc::answer(query);
     // the apps stand above the files: one that is only nearly what was typed comes when nothing at all is exactly it
-    if !files.exact && answer.is_none() && local.iter().all(|i| i.section == Section::Web) {
+    if !files.exact && near.is_empty() && answer.is_none() && local.iter().all(|i| i.section == Section::Web) {
         local.splice(0..0, near_apps(query, files.near, &ranking));
     }
     // the "*" of a multiplication is not a wildcard: what the index matched with it is noise
     if answer.is_some() && query.contains('*') {
         files.items.clear();
+        near.clear();
     }
-    let mut items = commands::with(commands, merge_with(ranking.weights(), local, files.items));
+    // (listed once, where it is first)
+    if !near.is_empty() {
+        let listed: std::collections::HashSet<String> = near.iter().map(|i| i.target.key()).collect();
+        local.retain(|i| !listed.contains(&i.target.key()));
+        files.items.retain(|i| !listed.contains(&i.target.key()));
+    }
+    near.extend(merge_with(ranking.weights(), local, files.items));
+    let mut items = commands::with(commands, near);
     if let Some(result) = answer {
         items.insert(0, calc_item(result));
     }
     Found { items, index_building: files.index_building, index_off: files.index_off }
+}
+
+/// The most rows for the open folder: what else is found stays in sight below them.
+const MAX_HERE: usize = 6;
+
+/// What matches in the open folder, its own items before what lies in its folders (those need the file index).
+fn search_here(query: &str, here: &commands::Here, index_on: bool, ranking: &Ranking) -> Vec<Item> {
+    let q = ParsedQuery::new(fold(query.trim()));
+    let glob = query.contains(['*', '?']).then(|| rf_win::search::name_matcher(query));
+    let rank = |name: &str| match &glob {
+        Some(matches) => matches(name).then_some(500),
+        None => file_score(name, &q),
+    };
+    let row = |score: i32, path: PathBuf, dir: bool, detail: String| {
+        let title = file_name(&path);
+        let target = Target::Path { path, dir };
+        Item { score: score + ranking.lift(&target), title, detail, section: Section::Here, target }
+    };
+    let best = |mut rows: Vec<Item>, most: usize| {
+        rows.sort_by_key(|i| std::cmp::Reverse(i.score));
+        rows.truncate(most);
+        rows
+    };
+    let mut own: Vec<(i32, &rf_core::Entry)> = here.shown().filter_map(|e| Some((rank(&e.name)?, e))).collect();
+    own.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+    // (cut before the paths are made: a letter is in most names of a large folder)
+    own.truncate(MAX_FILE_RESULT_LIMIT);
+    let mut items = best(own.into_iter().map(|(s, e)| row(s, here.folder.join(&*e.name), e.is_dir(), String::new())).collect(), MAX_HERE);
+    if index_on && items.len() < MAX_HERE {
+        let hidden = INCLUDE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
+        let below = rf_win::indexer::search_ranked_entries(index_query(query), &here.folder, hidden, false, MAX_FILE_RESULT_LIMIT, &rank).unwrap_or_default();
+        let below = below.into_iter().filter_map(|(s, path, dir)| {
+            let place = place_below(&here.folder, &path)?;
+            Some(row(s - path.components().count() as i32 * 4, path, dir, place))
+        });
+        items.extend(best(below.collect(), MAX_HERE - items.len()));
+    }
+    items
+}
+
+/// Where `path`, found by the index under `folder`, lies from there on. None for what the folder shows itself, and for the folder: the
+/// index answers with that one too. Counted, not compared: the folder may have been typed in another case than the disk's.
+fn place_below(folder: &Path, path: &Path) -> Option<String> {
+    let between: PathBuf = path.parent()?.components().skip(folder.components().count()).collect();
+    (!between.as_os_str().is_empty()).then(|| between.display().to_string())
 }
 
 /// The row of a typed calculation's answer.
@@ -2179,8 +2241,12 @@ impl QuickSearch {
         self.searched = Some(query.clone());
         let s = cx.global::<Settings>();
         let (engine, with_bookmarks, index_on, show_recent) = (s.web_search, s.quick_search_bookmarks, s.name_index, s.quick_search_recent);
-        let (commands_on, here) = (s.quick_search_commands, self.here.clone());
-        let work = cx.background_spawn(async move { search(&query, engine, with_bookmarks, index_on, show_recent, commands_on.then_some(here.as_ref())) });
+        let (commands_on, here_first, here) = (s.quick_search_commands, s.quick_search_here, self.here.clone());
+        let work = cx.background_spawn(async move {
+            // (outside rustyfiles only the names are known, for the commands)
+            let first = here.as_ref().filter(|h| here_first && !h.outside);
+            search(&query, engine, with_bookmarks, index_on, show_recent, commands_on.then_some(here.as_ref()), first)
+        });
         self._search = Some(cx.spawn(async move |this, cx| {
             let found = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -2640,6 +2706,7 @@ fn close_later<T>(cx: &mut Context<T>) {
 pub(crate) fn section_title(s: Section) -> &'static str {
     match s {
         Section::Command => t!("Komutlar"),
+        Section::Here => t!("Bu klasörde"),
         Section::Recent => t!("Son kullanılanlar"),
         Section::Best => t!("En iyi eşleşme"),
         Section::Apps => t!("Uygulamalar"),
@@ -3509,7 +3576,7 @@ mod tests {
         let look_up = |path: &std::path::Path, dir| {
             let path_text = path.display();
             [path_text.to_string(), format!("  \"{path_text}\"  "), format!("'{path_text}'")]
-                .map(|query| (search(&query, WebSearch::Google, false, false, false, None), path.to_path_buf(), dir))
+                .map(|query| (search(&query, WebSearch::Google, false, false, false, None, None), path.to_path_buf(), dir))
         };
         let results = look_up(&file, false).into_iter().chain(look_up(&folder, true));
         let missing = super::direct_file_path(&folder.join("missing.png").display().to_string());
@@ -3534,7 +3601,7 @@ mod tests {
         let letter = std::env::var("SystemDrive").unwrap().to_ascii_uppercase();
         let root = std::path::PathBuf::from(format!("{letter}\\"));
         for query in [letter.clone(), letter.to_lowercase(), format!(" {letter} "), format!("{letter}\\"), format!("{letter}/")] {
-            let found = search(&query, WebSearch::Google, false, false, false, None).items;
+            let found = search(&query, WebSearch::Google, false, false, false, None, None).items;
             assert_eq!(found[0].target, Target::Path { path: root.clone(), dir: true }, "{query:?}");
             assert!(found[0].title.contains(&format!("({letter})")), "{:?}", found[0].title);
         }
@@ -3592,7 +3659,7 @@ mod tests {
         assert_eq!(paths(&root.join("shell-startup.log").display().to_string()), above);
         assert_eq!(paths(&root.join(r"no\such\folder").display().to_string()), above);
         // the web search stays, below them
-        let found = search(&root.join("nope").display().to_string(), WebSearch::Google, false, false, false, None);
+        let found = search(&root.join("nope").display().to_string(), WebSearch::Google, false, false, false, None, None);
         assert_eq!(found.items[0].target, above[0]);
         assert_eq!(found.items.last().unwrap().section, Section::Web);
         // and what is no drive path is left to the search
@@ -3608,7 +3675,7 @@ mod tests {
             ("http://[::1]:8080/test", "http://[::1]:8080/test"),
             ("www.example.com/path", "https://www.example.com/path"),
         ] {
-            let found = search(query, WebSearch::Google, false, false, false, None);
+            let found = search(query, WebSearch::Google, false, false, false, None, None);
             assert_eq!(found.items.len(), 1);
             let item = &found.items[0];
             assert_eq!(item.section, Section::Web);

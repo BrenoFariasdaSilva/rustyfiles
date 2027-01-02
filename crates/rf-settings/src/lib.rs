@@ -2507,6 +2507,9 @@ pub struct Settings {
     /// Short commands for the folder open in the rustyfiles window HyperSearch is opened from ("mkdir name", "sel *.jpg", "?" for all of
     /// them). Off by default: what is typed is then only looked for.
     pub quick_search_commands: bool,
+    /// Opened from a rustyfiles window, HyperSearch lists what is in the folder shown there, and below it, before everything else
+    /// (discussion 1224: Listary's way). Off by default.
+    pub quick_search_here: bool,
     /// A tap of the Windows key alone opens HyperSearch instead of Start, Windows' or ours (issue 5062). Off by default. It needs
     /// `quick_search`, and works with and without the Dock.
     pub quick_search_win_key: bool,
@@ -3658,6 +3661,7 @@ impl Default for Settings {
             quick_search_recent: true,
             quick_search_preview_keys: String::new(),
             quick_search_commands: false,
+            quick_search_here: false,
             quick_search_win_key: false,
             quick_search_bar: false,
             quick_search_allow_fullscreen: false,
