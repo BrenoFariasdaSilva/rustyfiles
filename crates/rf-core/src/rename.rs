@@ -212,7 +212,7 @@ struct Dates {
 }
 
 /// What a pattern asks for, worked out once for a whole compute: which dates it uses and
-/// today's text. A date many items share is formatted once and kept by its day.
+/// today's text. A date many items share is formatted once and kept by its timestamp.
 struct Pattern {
     uses_modified: bool,
     uses_created: bool,
