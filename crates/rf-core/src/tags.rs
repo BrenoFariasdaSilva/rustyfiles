@@ -78,8 +78,11 @@ impl TagStore {
 
     /// Creates a tag; returns its id.
     pub fn add(&mut self, name: &str, color: u32) -> u32 {
-        let id = self.next_id.max(self.defs.iter().map(|d| d.id + 1).max().unwrap_or(1));
-        self.next_id = id + 1;
+        let mut id = self.next_id.max(self.defs.iter().map(|d| d.id.saturating_add(1)).max().unwrap_or(1));
+        if self.defs.iter().any(|d| d.id == id) {
+            id = (1..).find(|i| self.defs.iter().all(|d| d.id != *i)).unwrap_or(1);
+        }
+        self.next_id = id.saturating_add(1);
         self.defs.push(TagDef { id, name: name.trim().to_string(), color });
         id
     }
