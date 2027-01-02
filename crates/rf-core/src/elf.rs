@@ -183,7 +183,7 @@ fn parse_parts(b: &[u8], parts: &[(u64, Vec<u8>)]) -> Option<(ElfInfo, Option<(u
                 // name that runs past what was read is asked for, like the dynamic section
                 match from(offset) {
                     Some(s) => {
-                        let s = &s[..(filesz as usize).min(s.len())];
+                        let s = &s[..usize::try_from(filesz).unwrap_or(usize::MAX).min(s.len())];
                         match s.split(|&c| c == 0).next() {
                             Some(name) if name.len() < s.len() || s.len() as u64 >= filesz => {
                                 out.interpreter = Some(String::from_utf8_lossy(name).into_owned());
@@ -254,7 +254,7 @@ fn parse_parts(b: &[u8], parts: &[(u64, Vec<u8>)]) -> Option<(ElfInfo, Option<(u
             beyond = Some((off, size));
         }
     }
-    Some((out, beyond.or(interp_beyond)))
+    Some((out, interp_beyond.or(beyond)))
 }
 
 fn machine_name(m: u64) -> String {
