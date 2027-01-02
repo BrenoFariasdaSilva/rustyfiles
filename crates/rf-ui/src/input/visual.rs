@@ -20,8 +20,10 @@ pub fn first_strong_is_rtl(text: &str) -> bool {
 }
 
 pub fn has_rtl(text: &str) -> bool {
-    text.chars()
-        .any(|c| matches!(bidi_class(c), BidiClass::R | BidiClass::AL))
+    // ASCII has no right-to-left letters, and the byte scan is far cheaper than
+    // asking the bidi class of every character in a plain text file.
+    !text.is_ascii()
+        && text.chars().any(|c| matches!(bidi_class(c), BidiClass::R | BidiClass::AL))
 }
 
 fn visual_boundaries(text: &str) -> Vec<usize> {
