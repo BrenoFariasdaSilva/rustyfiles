@@ -130,6 +130,7 @@ fn clamped_gradient(l: i32, t: i32, tl: i32) -> i32 {
 /// Codes the channels of one stream: for each pixel the residual of the tree's prediction, as a token whose context
 /// is the leaf. `stream` is the frame's number for the stream (the tree's second property).
 pub fn encode_channels(chans: &[Chan], stream: u32, tree: &Tree, out: &mut Vec<Token>) {
+    out.reserve(chans.iter().map(|ch| ch.w * ch.h).sum());
     for (ci, ch) in chans.iter().enumerate() {
         let (w, h) = (ch.w, ch.h);
         let mut props = [0i32; 16];
