@@ -303,9 +303,10 @@ impl Track {
             Storage::AnnexB(a) => {
                 let size = *a.raw.get(i).ok_or(Error::Invalid("sample index"))?;
                 in_file(r, s.offset, size)?;
-                let mut raw = vec![0u8; size as usize];
+                let mut raw = Vec::with_capacity(size as usize);
                 r.seek(SeekFrom::Start(s.offset))?;
-                r.read_exact(&mut raw)?;
+                r.by_ref().take(size).read_to_end(&mut raw)?;
+                if raw.len() as u64 != size { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
                 buf.clear();
                 crate::nal::annexb_to_length_prefixed(&raw, a.hevc, buf);
                 return Ok(());
@@ -316,9 +317,9 @@ impl Track {
         in_file(r, s.offset, stored)?;
         buf.clear();
         buf.extend_from_slice(start);
-        buf.resize(s.size as usize, 0);
         r.seek(SeekFrom::Start(s.offset))?;
-        r.read_exact(&mut buf[start.len()..])?;
+        r.by_ref().take(stored as u64).read_to_end(buf)?;
+        if buf.len() != s.size as usize { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
         match self.codec {
             // MXF keeps H.264 and HEVC as Annex B: the decoders read length-prefixed units
             Codec::H264 { .. } | Codec::Hevc { .. } if crate::annexb::is_annexb(buf) => {
