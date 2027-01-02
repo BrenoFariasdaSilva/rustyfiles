@@ -172,6 +172,11 @@ fn wheel_target(s: Option<&Settings>, running: bool) -> WheelTarget {
     }
 }
 
+/// Whether the wheel anywhere over the middle island turns the system's overall volume (issue 3770).
+fn scroll_volume_anywhere_on(s: Option<&Settings>) -> bool {
+    s.is_some_and(|s| s.dock_scroll_volume_anywhere)
+}
+
 /// What a middle click on an app's icon does (issue 4209).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MiddleClick {
@@ -1325,7 +1330,36 @@ impl MiddleIsland {
         }
         let Some(DockItem::App(a)) = self.items.get(ix) else { return };
         let a = a.clone();
+        if wheel_target(cx.try_global::<Settings>(), a.running()) != WheelTarget::None {
+            cx.stop_propagation();
+        }
         self.app_scrolled(&a, ev, cx);
+    }
+
+    /// The wheel over the middle island outside an app icon (empty glass, separators, places): turns the system's overall volume
+    /// when `dock_scroll_volume_anywhere` is enabled (issue 3770).
+    fn island_scrolled(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.drag.is_some() || !scroll_volume_anywhere_on(cx.try_global::<Settings>()) {
+            return;
+        }
+        let lines = match ev.delta {
+            ScrollDelta::Lines(p) => if p.y != 0.0 { p.y } else { p.x },
+            ScrollDelta::Pixels(p) => f32::from(p.y) / WHEEL_PX_PER_LINE,
+        };
+        if !self.vol_rest.0.is_empty() {
+            self.vol_rest = (String::new(), 0.0);
+        }
+        let notches = rf_win::appvolume::take_notches(&mut self.vol_rest.1, rf_win::appvolume::notches_of_lines(lines, rf_win::appvolume::wheel_lines()));
+        if notches == 0 {
+            return;
+        }
+        let step = super::right::wheel_step(cx.try_global::<Settings>(), true);
+        if let Some(right) = host::right_island_on(super::host::MonId::HOME, cx)
+            && right.update(cx, |r, cx| r.volume_on_bar(notches, step, cx))
+        {
+            return;
+        }
+        let _ = super::right::turn_system_volume(notches, step, true);
     }
 
     /// The wheel over an app's icon, here or on the left island: its launchers are drawn from this island's list, and a level turned
@@ -2990,6 +3024,7 @@ impl Render for MiddleIsland {
                         me.pointer_moved(x, strength, ev.pressed_button.is_some(), cx);
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(|me, _, _, cx| me.right_down(cx)))
+                    .on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.island_scrolled(ev, cx)))
                     .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_right_click(ev.position, ev.modifiers.shift, cx)))
                     .on_mouse_up(MouseButton::Middle, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_middle_click(ev.position, cx)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.pressed_at(ev.position, ev.click_count, cx)))
@@ -3686,6 +3721,10 @@ mod tests {
         assert_eq!(wheel_target(Some(&s(false, false)), true), WheelTarget::None, "both off: nothing turns");
         assert_eq!(wheel_target(Some(&s(false, false)), false), WheelTarget::None);
         assert_eq!(Settings::default().dock_scroll_volume_overall, false, "the new switch is off until asked for");
+        assert_eq!(Settings::default().dock_scroll_volume_anywhere, false, "the new switch is off until asked for");
+        assert!(!super::scroll_volume_anywhere_on(None));
+        assert!(!super::scroll_volume_anywhere_on(Some(&Settings::default())));
+        assert!(super::scroll_volume_anywhere_on(Some(&Settings { dock_scroll_volume_anywhere: true, ..Default::default() })));
     }
 
     /// What a middle click on an app's icon does: another instance as always, unless `dock_middle_click_end_task` is on and the app

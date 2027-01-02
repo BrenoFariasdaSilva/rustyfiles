@@ -4491,6 +4491,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Saatin altında tarih", "Date under the clock"),
     ("Tepsi simgeleri geniş dursun", "Wider tray icon spacing"),
     ("Tepsi simgelerinin arası açılır; simgeler birbirinden daha kolay ayrılır.", "Adds extra space between tray icons so they are easier to tell apart."),
+    ("Dock'un her yerinde tekerlek sesi değiştirsin", "Scroll anywhere on the Dock for volume"),
+    ("Açıkken, orta adanın boş camı veya diğer simgeleri üzerinde fare tekerleğini çevirmek de sistemin sesini değiştirir.", "When on, turning the mouse wheel over the middle island's empty glass or other items also changes the system volume."),
     ("Kapalıyken Dock'un saati tek satırdır; tarih, saatin üzerine gelince ve takvimde görünür.", "When off, the Dock's clock is one line. The date shows when you hover over the clock, and in the calendar."),
     ("Bildirim zilini göster", "Show the notification bell"),
     ("Kapalıyken zil simgesi Dock'ta gizlenir.", "When off, the bell icon is hidden from the Dock."),

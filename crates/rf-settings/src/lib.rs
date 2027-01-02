@@ -2855,6 +2855,8 @@ pub struct Settings {
     /// With `dock_scroll_volume`, the wheel over a dock app's icon turns the system's overall volume instead of the app's own level,
     /// as the wheel over the volume symbol does (off; issue 3604).
     pub dock_scroll_volume_overall: bool,
+    /// Turning the mouse wheel anywhere over the Dock's middle island turns the system's overall volume (off; issue 3770).
+    pub dock_scroll_volume_anywhere: bool,
     /// How far a notch of the wheel turns a volume on the dock, in hundredths: over the volume symbol and, with `dock_scroll_volume`
     /// or `dock_scroll_volume_overall`, over an app's icon. 0 (the default) keeps each one's own step: 2 for the system's volume, as
     /// over Windows' own symbol, and 5 for an app's.
@@ -3773,6 +3775,7 @@ impl Default for Settings {
             dock_tray_all_icons: false,
             dock_scroll_volume: true,
             dock_scroll_volume_overall: false,
+            dock_scroll_volume_anywhere: false,
             dock_scroll_volume_step: 0,
             dock_magnify: DockMagnify::Full,
             dock_hover_previews: true,

@@ -497,6 +497,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_calendar_weeks", Some(DockTray), Child),
     p("dock_scroll_volume", Some(DockApps), Top),
     p("dock_scroll_volume_overall", Some(DockApps), Top),
+    p("dock_scroll_volume_anywhere", Some(DockApps), Child),
     p("dock_attention_bounce", Some(DockApps), Top),
     p("dock_app_badges", Some(DockApps), Top),
     p("dock_pins_left", Some(DockApps), Top),
