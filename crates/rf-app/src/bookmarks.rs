@@ -367,12 +367,23 @@ fn escape(s: &str) -> String {
 }
 
 /// The value of attribute `name` in the text of a tag (`A HREF="…" ADD_DATE="…"`), whatever its case.
+/// The name must start an attribute of its own: a `DATA-HREF` before the real `HREF`, or the words
+/// inside another attribute's value, are not it.
 fn attr(tag: &str, name: &str) -> Option<String> {
     // Searched in place: a tag can carry a long ICON="data:…" attribute that must not be copied to find HREF.
-    let pat = format!("{name}=\"");
-    let at = tag.as_bytes().windows(pat.len()).position(|w| w.eq_ignore_ascii_case(pat.as_bytes()))? + pat.len();
-    let end = tag[at..].find('"')? + at;
-    Some(tag[at..end].to_string())
+    let (bytes, pat) = (tag.as_bytes(), format!("{name}=\""));
+    let mut in_quotes = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if !in_quotes
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && bytes.get(i..i + pat.len()).is_some_and(|w| w.eq_ignore_ascii_case(pat.as_bytes()))
+        {
+            let value = &tag[i + pat.len()..];
+            return Some(value[..value.find('"')?].to_string());
+        }
+        in_quotes ^= b == b'"';
+    }
+    None
 }
 
 pub(crate) fn percent_decode(s: &str) -> String {
@@ -546,6 +557,13 @@ mod tests {
     use std::sync::Arc;
 
     use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, attr, escape, followed, followed_apply, load, parse_html, save, to_html, unescape};
+
+    #[test]
+    fn an_attribute_is_not_read_out_of_another_name_or_value() {
+        assert_eq!(attr(r#"A DATA-HREF="https://wrong.example" HREF="https://right.example""#, "href").as_deref(), Some("https://right.example"));
+        assert_eq!(attr(r#"A TITLE="href=&quot;https://wrong.example&quot;" HREF="https://right.example""#, "href").as_deref(), Some("https://right.example"));
+        assert_eq!(attr(r#"A HREF="https://right.example""#, "href").as_deref(), Some("https://right.example"));
+    }
 
     const SAMPLE: &str = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
 <META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
