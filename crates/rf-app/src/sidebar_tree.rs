@@ -332,6 +332,8 @@ pub struct Holder {
     sub: Option<gpui::Subscription>,
     /// The pinned folders' own trees (`sidebar_pins_tree`), by the folder's key.
     pins: HashMap<String, (Entity<SidebarTree>, gpui::Subscription)>,
+    /// The pinned folders the trees were last made for, so an unchanged list is not re-normalised every frame.
+    pins_seen: Vec<PathBuf>,
     /// Which tree the open folder is shown in, as one folder can be in several (a pinned Documents that lies in a pinned OneDrive).
     held: Option<Held>,
     /// The folder last clicked in a tree.
@@ -737,9 +739,9 @@ impl SidebarTree {
         let follow = s.sidebar_tree_follow && !shown_elsewhere;
         let mut changed = self.model.set_filter(filter);
         let close = follow && self.closes_others(cx);
-        let key = (cur.map(Path::to_path_buf), follow, close);
-        if self.followed.as_ref() != Some(&key) {
-            self.followed = Some(key);
+        let same = self.followed.as_ref().is_some_and(|(at, f, c)| at.as_deref() == cur && *f == follow && *c == close);
+        if !same {
+            self.followed = Some((cur.map(Path::to_path_buf), follow, close));
             let reqs = self.model.follow(cur, self.now(), follow);
             self.start_loads(reqs, cx);
             self.closing = None;
@@ -1883,19 +1885,29 @@ impl Workspace {
     fn ensure_pin_trees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !cx.global::<crate::settings::Settings>().sidebar_pins_tree {
             self.side_tree.pins.clear();
+            self.side_tree.pins_seen.clear();
             return;
         }
-        // (a cloud account's folder and a server's address are no folders the tree can list)
-        let pins: Vec<PathBuf> =
-            self.places.read(cx).pinned.iter().map(|f| f.path.clone()).filter(|p| !rf_core::hyperdrive::is_cloud(p) && !p.starts_with("smb:")).collect();
-        let want: HashMap<String, PathBuf> = pins.into_iter().map(|p| (norm(&p), p)).collect();
-        self.side_tree.pins.retain(|k, _| want.contains_key(k));
         let in_dialog = self.picker.is_some();
         for (view, _) in self.side_tree.pins.values() {
             if view.read(cx).in_dialog != in_dialog {
                 view.update(cx, |t, _| t.in_dialog = in_dialog);
             }
         }
+        // (a cloud account's folder and a server's address are no folders the tree can list)
+        let unchanged = {
+            let pinned = &self.places.read(cx).pinned;
+            let mut at = pinned.iter().map(|f| &f.path).filter(|p| !rf_core::hyperdrive::is_cloud(p) && !p.starts_with("smb:"));
+            self.side_tree.pins_seen.iter().all(|seen| at.next() == Some(seen)) && at.next().is_none()
+        };
+        if unchanged {
+            return;
+        }
+        let pins: Vec<PathBuf> =
+            self.places.read(cx).pinned.iter().map(|f| f.path.clone()).filter(|p| !rf_core::hyperdrive::is_cloud(p) && !p.starts_with("smb:")).collect();
+        self.side_tree.pins_seen = pins.clone();
+        let want: HashMap<String, PathBuf> = pins.into_iter().map(|p| (norm(&p), p)).collect();
+        self.side_tree.pins.retain(|k, _| want.contains_key(k));
         for (key, path) in want {
             if self.side_tree.pins.contains_key(&key) {
                 continue;
