@@ -3117,13 +3117,16 @@ pub mod git {
                     if a.as_os_str().is_empty() {
                         break;
                     }
-                    dirs.entry(a.to_path_buf())
-                        .and_modify(|cur| {
+                    match dirs.get_mut(a) {
+                        Some(cur) => {
                             if folded.rank() > cur.rank() || (folded.rank() == cur.rank() && folded == FileState::Modified) {
                                 *cur = folded;
                             }
-                        })
-                        .or_insert(folded);
+                        }
+                        None => {
+                            dirs.insert(a.to_path_buf(), folded);
+                        }
+                    }
                 }
             }
             self.dirs = dirs;
