@@ -1272,10 +1272,14 @@ pub fn needs_password(path: &Path) -> Result<bool> {
 /// check byte — the rare false positive surfaces later as a CRC error mapped to `Wrong`).
 pub fn check_password(path: &Path, opts: &Options) -> Result<()> {
     let kind = kind_of(path).with_context(|| crate::tr::tr("Desteklenmeyen arşiv türü: {path}").replace("{path}", &path.display().to_string()))?;
+    // Opened once: each open reads the archive directory, and the guard used to open it again.
+    let opened = match kind {
+        Kind::Zip => own_zip(path, opts),
+        Kind::SevenZ => own_archive(path, opts)?,
+        _ => None,
+    };
     match kind {
-        Kind::Zip if own_zip(path, opts).is_some() => {
-            own_zip(path, opts).unwrap().verify_password().map_err(own::map_err)
-        }
+        Kind::Zip if opened.is_some() => opened.unwrap().verify_password().map_err(own::map_err),
         Kind::Zip => {
             if opts.pw().is_none() {
                 return Err(PasswordError::Required.into());
@@ -1300,7 +1304,7 @@ pub fn check_password(path: &Path, opts: &Options) -> Result<()> {
             Ok(())
         }
         Kind::Rar => rar::check_password(path, opts),
-        Kind::SevenZ if own_archive(path, opts)?.is_some() => own_archive(path, opts)?.unwrap().verify_password().map_err(own::map_err),
+        Kind::SevenZ if opened.is_some() => opened.unwrap().verify_password().map_err(own::map_err),
         _ => list_with(path, opts).map(|_| ()),
     }
 }
