@@ -482,7 +482,7 @@ impl Element for Unseen {
 
 // Only the two active endpoints survive the frame. Keep their identity and
 // text until prepaint finishes so a new page cannot inherit an old range.
-pub struct Previous([(GlobalElementId, Content); 2]);
+pub struct Previous([(GlobalElementId, Content, usize); 2]);
 
 impl Element for Selection {
     type RequestLayoutState = ();
@@ -502,7 +502,7 @@ impl Element for Selection {
         let mut state = self.state.borrow_mut();
         let previous = state.span.as_ref().map(|s| Previous([&s.anchor, &s.head].map(|end| {
             let b = &state.blocks[end.block];
-            (b.id.clone(), b.content.clone())
+            (b.id.clone(), b.content.clone(), end.block)
         })));
         state.blocks.clear();
         previous
@@ -511,8 +511,14 @@ impl Element for Selection {
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), previous: &mut Option<Previous>, window: &mut Window, _: &mut App) {
         let mut state = self.state.borrow_mut();
         if let Some(Previous(old)) = previous.take() {
-            let [anchor, head] = old.map(|(id, content)| {
-                state.blocks.iter().position(|b| b.id == id && b.content.same_text(&content))
+            let [anchor, head] = old.map(|(id, content, hint)| {
+                // The block usually sits where it sat last frame; check there
+                // first, with the full scan kept for when things moved.
+                if state.blocks.get(hint).is_some_and(|b| b.id == id && b.content.same_text(&content)) {
+                    Some(hint)
+                } else {
+                    state.blocks.iter().position(|b| b.id == id && b.content.same_text(&content))
+                }
             });
             if let (Some(a), Some(b), Some(s)) = (anchor, head, state.span.as_mut()) {
                 s.anchor.block = a;
