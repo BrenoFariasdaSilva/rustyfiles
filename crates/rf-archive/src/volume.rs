@@ -99,6 +99,9 @@ pub struct VolumeReader {
     starts: Vec<u64>,
     total: u64,
     pos: u64,
+    /// The part last read from, and where its file is left, so reading on from there needs no search or seek.
+    cur: usize,
+    cursor: u64,
 }
 
 impl VolumeReader {
@@ -113,7 +116,7 @@ impl VolumeReader {
             total += len;
             parts.push((f, len));
         }
-        Ok(VolumeReader { parts, starts, total, pos: 0 })
+        Ok(VolumeReader { parts, starts, total, pos: 0, cur: 0, cursor: 0 })
     }
 }
 
@@ -122,16 +125,35 @@ impl Read for VolumeReader {
         if buf.is_empty() || self.pos >= self.total {
             return Ok(0);
         }
-        // Part containing `pos` (the last start <= pos; empty parts are skipped naturally).
-        let idx = self.starts.partition_point(|&s| s <= self.pos) - 1;
+        // Reading on from where the last read stopped stays in that part, whose file is already
+        // in place, or moves to the next part at a boundary (empty parts skipped). Anything else
+        // means a seek landed elsewhere: the part containing `pos` is the last start <= pos.
+        let (idx, off, seek) = if self.pos == self.starts[self.cur] + self.cursor {
+            let (mut idx, mut off, mut seek) = (self.cur, self.cursor, false);
+            while off >= self.parts[idx].1 {
+                idx += 1;
+                off = 0;
+                seek = true;
+            }
+            (idx, off, seek)
+        } else {
+            let idx = self.starts.partition_point(|&s| s <= self.pos) - 1;
+            (idx, self.pos - self.starts[idx], true)
+        };
         let (file, len) = &mut self.parts[idx];
-        let off = self.pos - self.starts[idx];
         let want = buf.len().min((*len - off) as usize);
         if want == 0 {
             return Ok(0);
         }
-        file.seek(SeekFrom::Start(off))?;
+        if seek {
+            file.seek(SeekFrom::Start(off))?;
+            // (noted before the read: if that fails, the file is here and no longer where the last read left it)
+            self.cur = idx;
+            self.cursor = off;
+        }
         let n = file.read(&mut buf[..want])?;
+        self.cur = idx;
+        self.cursor = off + n as u64;
         self.pos += n as u64;
         Ok(n)
     }
@@ -456,6 +478,44 @@ mod tests {
         let mut got = Vec::new();
         VolumeReader::open(&volume_set(&first)).unwrap().read_to_end(&mut got).unwrap();
         assert_eq!(got, want);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Read straight through in small pieces, then by jumps: the bytes are the parts joined, empty part and short last part included.
+    #[test]
+    fn reading_the_parts_straight_through_and_by_jumps() {
+        let dir = tmp("reader");
+        let want: Vec<u8> = (0..13u8).collect();
+        let paths: Vec<PathBuf> = [5usize, 0, 5, 3].iter().enumerate().map(|(i, n)| dir.join(format!("a.7z.{:03}", i + 1))).collect();
+        let mut at = 0;
+        for (path, n) in paths.iter().zip([5usize, 0, 5, 3]) {
+            fs::write(path, &want[at..at + n]).unwrap();
+            at += n;
+        }
+        let mut r = VolumeReader::open(&paths).unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 2];
+        loop {
+            let n = r.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, want);
+        // jumps: into the middle, back to the start, onto a part boundary, and by a step from there
+        for (from, take) in [(SeekFrom::Start(7), 4usize), (SeekFrom::Start(0), 3), (SeekFrom::Start(5), 5), (SeekFrom::Current(-2), 2), (SeekFrom::End(-1), 1)] {
+            let at = r.seek(from).unwrap() as usize;
+            let mut buf = [0u8; 8];
+            r.read_exact(&mut buf[..take]).unwrap();
+            assert_eq!(&buf[..take], &want[at..at + take], "at {at}");
+        }
+        // the short last part gives what is left, then nothing, however big the buffer
+        r.seek(SeekFrom::Start(11)).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(r.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], &want[11..]);
+        assert_eq!(r.read(&mut buf).unwrap(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

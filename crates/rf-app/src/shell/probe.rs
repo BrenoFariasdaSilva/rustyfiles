@@ -43,7 +43,7 @@ pub fn report(args: &[String], settings: &Settings) -> String {
 
 /// Runs the probe and returns the process's exit code.
 pub fn run() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = crate::args().skip(1).collect();
     // (the settings file is read, never written; a file that cannot be read is reported as "defaults")
     let settings = Settings::load_readonly().unwrap_or_default();
     let text = report(&args, &settings);

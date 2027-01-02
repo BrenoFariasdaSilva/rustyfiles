@@ -81,8 +81,21 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Mail> {
         let ms = d.to_timestamp() * 1000;
         rf_core::format::datetime_full(ms)
     });
+    // Some programs send an empty plain text beside the HTML one: the message is only in the HTML then.
+    let all_in_html = m.text_body().all(|p| p.in_html_body() || p.text().is_some_and(|t| t.trim().is_empty()));
+    let parts: Vec<_> = if all_in_html { m.html_body().collect() } else { m.text_body().collect() };
     // (a picture in the middle of a plain mail splits its text into parts, and they are all the message)
-    let body = m.text_bodies().map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let body = parts
+        .iter()
+        .filter_map(|p| match p.kind() {
+            mail_parser::PartKind::Text => p.text(),
+            mail_parser::PartKind::Html => p.text().map(|html| mail_parser::decoders::html::html_to_text(&html).into()),
+            _ => None,
+        })
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     Some(Mail {
         subject: m.subject().unwrap_or_default().into(),
         from: addresses(m.from()).into(),
@@ -284,6 +297,24 @@ The meeting moved to Friday.\r\n\
         assert_eq!(&*super::parse(both.as_bytes()).expect("parses").body, "Hello");
     }
 
+    /// Mails from China, Japan, Taiwan and Korea are often in the encodings used there before UTF-8.
+    #[test]
+    fn mails_in_east_asian_encodings_are_readable() {
+        let mails: [(&str, &str, &[u8], &str); 6] = [
+            ("iso-2022-jp", "GyRCJTMlcyVLJUElTxsoQg==", b"\x1b$B%3%s%K%A%O\x1b(B", "コンニチハ"),
+            ("Shift_JIS", "g1KDk4Nqg2CDbg==", b"\x83\x52\x83\x93\x83\x6a\x83\x60\x83\x6e", "コンニチハ"),
+            ("gb2312", "xOO6ww==", b"\xc4\xe3\xba\xc3", "你好"),
+            ("gb18030", "xOO6ww==", b"\xc4\xe3\xba\xc3", "你好"),
+            ("big5", "p0Gmbg==", b"\xa7\x41\xa6\x6e", "你好"),
+            ("euc-kr", "vsiz5w==", b"\xbe\xc8\xb3\xe7", "안녕"),
+        ];
+        for (charset, subject, body, text) in mails {
+            let head = format!("From: a@example.com\r\nSubject: =?{charset}?B?{subject}?=\r\nContent-Type: text/plain; charset={charset}\r\n\r\n");
+            let m = super::parse(&[head.as_bytes(), body].concat()).expect("parses");
+            assert_eq!((&*m.subject, &*m.body), (text, text), "{charset}");
+        }
+    }
+
     #[test]
     fn loader_populates_mail_and_rtl_paragraphs_and_cleanup_clears_it() {
         let path = std::env::temp_dir().join(format!("rf-email-load-{}.eml", std::process::id()));
@@ -306,6 +337,20 @@ Content-Type: text/plain; charset=utf-8\r\n\
 
         viewer.cleanup();
         assert!(viewer.loaded.is_none());
+    }
+
+    /// Newsletters and some mail programs send a plain text with nothing in it beside the HTML one.
+    #[test]
+    fn a_mail_with_an_empty_plain_text_shows_its_html_text() {
+        let alternative = "--a\r\nContent-Type: text/plain\r\n\r\n \r\n\r\n--a\r\nContent-Type: text/html\r\n\r\n<p>Your order is on its way.</p>\r\n--a--\r\n";
+        let raw = format!("Subject: Order\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n{alternative}");
+        assert_eq!(&*super::parse(raw.as_bytes()).expect("parses").body, "Your order is on its way.");
+        // the line a mailing list adds below is not the whole message
+        let raw = format!(
+            "Subject: Order\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n{alternative}\
+\r\n--b\r\nContent-Type: text/plain\r\n\r\nSent to the list\r\n--b--\r\n"
+        );
+        assert_eq!(&*super::parse(raw.as_bytes()).expect("parses").body, "Your order is on its way.\n\nSent to the list");
     }
 
     #[test]

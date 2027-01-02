@@ -549,7 +549,7 @@ pub fn is_playable(path: &Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     matches!(
         ext.as_str(),
-        "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "mpg" | "mpeg" | "ts" | "m2ts" | "mts" | "3gp" | "mp3" | "wav" | "m4a" | "aac" | "flac" | "wma" | "ogg" | "opus"
+        "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "mpg" | "mpeg" | "ts" | "m2ts" | "mts" | "3gp" | "lrf" | "mp3" | "wav" | "m4a" | "aac" | "flac" | "wma" | "ogg" | "opus"
     )
 }
 
@@ -1000,6 +1000,34 @@ fn watch_shown(epoch: u64, host: HWND, handler: usize, path: &Path) {
     });
 }
 
+/// How long a handler may take to load a file before the preview goes on without it. Long: Office's first start on a slow disk, or a
+/// large file on a share, is no hang.
+const LOAD_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Watches the handler that is loading `path` for generation `epoch` until what this returns is dropped. One that takes longer than
+/// `limit` has its type marked as [`watch_shown`] marks it, and `leave` is called to go on without the thread it holds. If the load
+/// does end later, it was only slow: the type is previewed again.
+///
+/// WHY (issue 9033): [`watch_shown`] begins when the handler has loaded, so one that hangs in the load was watched by nobody.
+fn watch_load(epoch: u64, path: &Path, limit: std::time::Duration, leave: impl FnOnce() + Send + 'static) -> std::sync::mpsc::Sender<()> {
+    let (loading, ended) = std::sync::mpsc::channel::<()>();
+    let kind = type_of(path).unwrap_or_default();
+    let _ = std::thread::Builder::new().name("preview-load-watch".into()).spawn(move || {
+        if ended.recv_timeout(limit) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            return;
+        }
+        log::warn!("preview: the handler for {kind} files has been loading for over {} s; previews go on without it", limit.as_secs());
+        HUNG_TYPES.lock().unwrap_or_else(|e| e.into_inner()).push(kind.clone());
+        // (only if nothing newer was asked for meanwhile)
+        let _ = GEN.compare_exchange(epoch, epoch.wrapping_add(1), Ordering::SeqCst, Ordering::SeqCst);
+        leave();
+        let _ = ended.recv();
+        HUNG_TYPES.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| *t != kind);
+        log::info!("preview: the handler for {kind} files has loaded after all");
+    });
+    loading
+}
+
 /// The windows directly in `host` (the handler's own).
 fn handler_windows(host: HWND) -> Vec<HWND> {
     use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GW_HWNDNEXT, GetWindow};
@@ -1080,7 +1108,12 @@ pub fn show_gen(epoch: u64, owner: isize, path: &Path, rect: RECT, colors: &Colo
     // Size the hidden, unowned host to the target dimensions before SetWindow/DoPreview so the
     // handler lays out its initial view at the right client rect without being visible or owned.
     position_hidden(hwnd, rect);
-    let Some(ph) = load(hwnd, path, rect, colors) else {
+    let loading = watch_load(epoch, path, LOAD_WITHIN, || {
+        crate::sta::replace_preview_thread(LOAD_WITHIN / 2);
+    });
+    let loaded = load(hwnd, path, rect, colors);
+    drop(loading);
+    let Some(ph) = loaded else {
         return false;
     };
     if GEN.load(Ordering::SeqCst) != epoch || !owner_can_show(owner) {
@@ -2067,6 +2100,27 @@ mod watch_tests {
         assert!(super::handler_for(Path::new(r"C:\books\a.rfwatchtest")).is_none());
         assert!(!super::stopped_answering(Path::new(r"C:\books\a.pdf")));
         assert!(!super::stopped_answering(Path::new(r"C:\books\no extension")));
+    }
+
+    /// Issue 9033: a load that takes too long marks the type and lets the next preview go on, until it ends after all.
+    #[test]
+    fn a_load_that_hangs_is_gone_past() {
+        use std::time::Duration;
+        let (quick, slow) = (Path::new(r"C:\x\a.rfquicktest"), Path::new(r"C:\x\a.rfslowtest"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let left = tx.clone();
+        drop(super::watch_load(u64::MAX, quick, Duration::from_secs(20), move || left.send("quick").unwrap()));
+        let loading = super::watch_load(u64::MAX, slow, Duration::from_millis(50), move || tx.send("slow").unwrap());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok("slow"));
+        assert!(super::stopped_answering(slow));
+        assert!(!super::stopped_answering(quick));
+        drop(loading);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while super::stopped_answering(slow) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!super::stopped_answering(slow), "it was only slow");
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_err(), "nothing was left for the quick one");
     }
 
     /// A handler whose window stops answering (here: a window of another thread that never reads its messages) has its type marked

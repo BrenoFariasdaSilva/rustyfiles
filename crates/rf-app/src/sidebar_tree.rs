@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use rf_core::navtree::{Change, DirItem, ListFailure, LoadRequest, NavTree, NodeId, RootKind, RootSpec, Row, RowKind, SLOW_LOAD_MS, TreeFilter, TreeKey, is_under, norm, scroll_goal, visible_range};
+use rf_core::navtree::{Change, DirItem, ListFailure, LoadRequest, NavTree, NodeId, OpenState, RootKind, RootSpec, Row, RowKind, SLOW_LOAD_MS, TreeFilter, TreeKey, is_under, norm, scroll_goal, visible_range};
 use rf_win::DriveKind;
 use rf_win::listing::ListError;
 use rf_win::watch::DirWatch;
@@ -251,10 +251,15 @@ pub struct SidebarTree {
     followed: Option<(Option<PathBuf>, bool, bool)>,
     /// The other branches are about to close (see `close_others_soon`).
     closing: Option<gpui::Task<()>>,
+    /// They have not closed yet.
+    closing_due: bool,
     /// The other branches have just closed after a click in the tree: the open folder's row and where its top was, to keep it there.
     hold: Option<(NodeId, f32)>,
     /// The open place was Home at the last frame (issue 3186: see [`scroll_to_top_for_home`]).
     was_home: bool,
+    /// A click in the tree opened this tab: its folder is scrolled into view even with the pointer over the sidebar, as the other
+    /// branches have closed and the clicked row is not where it was.
+    show_open: bool,
     /// Set when Home has just opened: the sidebar goes back to its top at the next paint, unless the pointer is over it.
     to_top: bool,
     watchers: HashMap<String, DirWatch>,
@@ -268,6 +273,46 @@ pub struct SidebarTree {
 }
 
 impl EventEmitter<TreeEvent> for SidebarTree {}
+
+/// What one tree of the sidebar was like in a tab, while another tab is in front (`Settings::sidebar_tree_per_tab`).
+#[derive(Clone, Default)]
+struct KeptTree {
+    open: OpenState,
+    followed: Option<(Option<PathBuf>, bool, bool)>,
+    was_home: bool,
+    slid: f32,
+    slid_marked: Option<(NodeId, u16)>,
+    slid_cursor: Option<(NodeId, u16)>,
+}
+
+/// The sidebar's trees as a tab left them (discussion 8743).
+#[derive(Clone, Default)]
+pub(super) struct KeptTrees {
+    folders: KeptTree,
+    /// The pinned folders' own trees, by the folder's key.
+    pins: HashMap<String, KeptTree>,
+    held: Option<Held>,
+    clicked: Option<String>,
+    /// How far the sidebar was scrolled: the trees are part of its content. `None`: it stays where it is, as for a new tab, whose row may
+    /// just have been clicked.
+    scroll_y: Option<f32>,
+}
+
+/// A tab's part in `Settings::sidebar_tree_per_tab`. It is kept in the tab, so it goes where the tab goes and ends with it.
+#[derive(Clone, Default)]
+pub(super) enum TabTree {
+    /// The tab has not been in front yet: its tree starts closed.
+    #[default]
+    New,
+    /// The sidebar's trees are this tab's now.
+    Shown,
+    Kept(Box<KeptTrees>),
+}
+
+/// Where a scroll area `most` pixels longer than its view ends up when it is sent to `y` (offsets run from 0 down).
+fn scroll_within(y: f32, most: f32) -> f32 {
+    y.clamp(-most.max(0.0), 0.0)
+}
 
 /// The tree's owner in the window: the view (made when the setting is on), the sidebar's scroll handle, and the rail's hover
 /// peek flag. A window without the setting holds nothing but this empty value.
@@ -291,6 +336,13 @@ pub struct Holder {
     held: Option<Held>,
     /// The folder last clicked in a tree.
     clicked: Option<String>,
+    /// `Settings::sidebar_tree_per_tab` at the last frame.
+    per_tab: bool,
+    /// Where the front tab had the sidebar scrolled to, while its folders are still being listed: until then the sidebar can be too
+    /// short for it.
+    scroll_back: Option<f32>,
+    /// The folder a click in a tree last opened in a tab of its own.
+    opened: Option<String>,
     /// The sideways bar's track in the window (its left edge and its width, measured at every paint), for a click on it.
     bar_track: Rc<Cell<(f32, f32)>>,
     /// Where in the thumb a drag of it took hold, so that the thumb stays under the pointer as it was grabbed.
@@ -369,6 +421,51 @@ impl Holder {
                 self.peek_scroll.set_offset(point(self.peek_scroll.offset().x, px(-(frac * peek_max))));
             }
         }
+    }
+
+    /// `rail`: the sidebar is the strip of icons, which shows no tree and keeps its place.
+    fn keep(&mut self, rail: bool, cx: &mut App) -> KeptTrees {
+        KeptTrees {
+            folders: self.view.as_ref().map(|v| v.update(cx, |t, cx| t.keep(cx))).unwrap_or_default(),
+            pins: self.pins.iter().map(|(key, (v, _))| (key.clone(), v.update(cx, |t, cx| t.keep(cx)))).collect(),
+            held: self.held.take(),
+            clicked: self.clicked.take(),
+            // (left before its folders were listed, the tab keeps the place it was on its way to)
+            scroll_y: Some(self.scroll_back.take().unwrap_or(f32::from(self.scroll.offset().y))).filter(|_| !rail),
+        }
+    }
+
+    fn bring_back(&mut self, kept: KeptTrees, rail: bool, cx: &mut App) {
+        if let Some(v) = &self.view {
+            v.update(cx, |t, cx| t.bring_back(&kept.folders, cx));
+        }
+        for (key, (v, _)) in &self.pins {
+            let pin = kept.pins.get(key).cloned().unwrap_or_default();
+            v.update(cx, |t, cx| t.bring_back(&pin, cx));
+        }
+        (self.held, self.clicked) = (kept.held, kept.clicked);
+        self.scroll_back = None;
+        if let Some(y) = kept.scroll_y.filter(|_| !rail) {
+            self.scroll.set_offset(point(self.scroll.offset().x, px(y)));
+            self.scroll_back = self.settling(cx).then_some(y);
+        }
+    }
+
+    fn settling(&self, cx: &App) -> bool {
+        self.views().iter().any(|v| v.read(cx).model.settling())
+    }
+
+    /// Takes the sidebar on to the place its tab left it at, while the folders above that place are still being listed.
+    fn scroll_on(&mut self, cx: &App) {
+        let Some(y) = self.scroll_back else { return };
+        let (now, most) = (f32::from(self.scroll.offset().y), f32::from(self.scroll.max_offset().y));
+        // (not where it was sent: the user scrolled, or the tree went to the open folder)
+        if (now - scroll_within(y, most)).abs() > 1.0 {
+            self.scroll_back = None;
+            return;
+        }
+        self.scroll.set_offset(point(self.scroll.offset().x, px(y)));
+        self.scroll_back = self.settling(cx).then_some(y);
     }
 
     /// Every tree of the window: the Folders section's and the pinned folders'.
@@ -491,6 +588,17 @@ fn windows_folder(windows_icons: bool, replaced: bool) -> bool {
     windows_icons && !replaced
 }
 
+/// The profile folder root when shown in the Folders tree, or `None` when `sidebar_tree_hide_profile` hides it (discussions 518, 7601). Pure.
+fn profile_root(home: Option<&Path>, hide_profile: bool) -> Option<RootSpec> {
+    let home = home.filter(|_| !hide_profile)?;
+    Some(RootSpec { label: rf_core::history::display_name(home), path: home.to_path_buf(), kind: RootKind::Profile })
+}
+
+/// Whether the user profile root was added or removed between two root lists. Pure.
+fn profile_root_changed(old: &[(PathBuf, String, RootKind)], new: &[(PathBuf, String, RootKind)]) -> bool {
+    old.iter().any(|(_, _, k)| *k == RootKind::Profile) != new.iter().any(|(_, _, k)| *k == RootKind::Profile)
+}
+
 /// Freedesktop names for tree roots, so a drive row is a disk or a CD rather than a folder.
 fn root_icon_names(kind: RootKind) -> &'static [&'static str] {
     match kind {
@@ -516,7 +624,10 @@ impl SidebarTree {
         // drives come and go: the roots follow the sidebar's own list of places
         let sub = cx.observe(&places, |t, _, cx| t.refresh_roots(cx));
         let tags_sub = cx.observe_global::<crate::tags::Tags>(|_, cx| cx.notify());
-        let theme_sub = cx.observe_global::<crate::settings::Settings>(|_, cx| cx.notify());
+        let theme_sub = cx.observe_global::<crate::settings::Settings>(|t, cx| {
+            t.refresh_roots(cx);
+            cx.notify();
+        });
         let mut this = Self {
             model: NavTree::new(),
             places,
@@ -543,8 +654,10 @@ impl SidebarTree {
             home: dirs::home_dir(),
             followed: None,
             closing: None,
+            closing_due: false,
             hold: None,
             was_home: false,
+            show_open: false,
             to_top: false,
             typed: Default::default(),
             watchers: HashMap::new(),
@@ -562,7 +675,7 @@ impl SidebarTree {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    /// The profile folder first, then the drives, as the sidebar's places have them.
+    /// The profile folder first (unless hidden by `sidebar_tree_hide_profile`), then the drives, as the sidebar's places have them.
     fn refresh_roots(&mut self, cx: &mut Context<Self>) {
         if let Some(pin) = self.pin.clone() {
             if self.model.root_count() == 0 {
@@ -572,13 +685,14 @@ impl SidebarTree {
             }
             return;
         }
+        let hide_profile = cx.global::<crate::settings::Settings>().sidebar_tree_hide_profile;
         let places = self.places.read(cx);
         if !places.loaded {
             return;
         }
         let mut specs = Vec::new();
-        if let Some(home) = self.home.clone() {
-            specs.push(RootSpec { label: rf_core::history::display_name(&home), path: home, kind: RootKind::Profile });
+        if let Some(root) = profile_root(self.home.as_deref(), hide_profile) {
+            specs.push(root);
         }
         for d in &places.drives {
             // (an external hard disk is a fixed disk to Windows; it gets the eject button all the same, discussion 762)
@@ -590,6 +704,11 @@ impl SidebarTree {
             // (the drives' space may be another)
             cx.notify();
             return;
+        }
+        // toggling `sidebar_tree_hide_profile` adds or removes the profile root: clear the cached follow target so the next sync
+        // re-marks the open folder under its remaining root (discussions 518, 7601)
+        if profile_root_changed(&self.last_roots, &key) {
+            self.followed = None;
         }
         self.last_roots = key;
         let reqs = self.model.set_roots(specs, self.now());
@@ -624,6 +743,7 @@ impl SidebarTree {
             let reqs = self.model.follow(cur, self.now(), follow);
             self.start_loads(reqs, cx);
             self.closing = None;
+            self.closing_due = false;
             if close {
                 // (files held over a folder open it: the rows must not move before they are dropped)
                 if cx.has_active_drag() {
@@ -781,6 +901,7 @@ impl SidebarTree {
         let wait = 500;
         // (the second click counts when the button comes up again: a little longer than the system's time between the two)
         let wait = Duration::from_millis(wait + 150);
+        self.closing_due = true;
         self.closing = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(wait).await;
@@ -788,6 +909,7 @@ impl SidebarTree {
                     if cx.has_active_drag() {
                         return true;
                     }
+                    t.closing_due = false;
                     let was = t.model.marked_row().map(|(row, _)| (t.model.rows()[row].id, row_top(row, t.row_h, &t.taller)));
                     if t.model.close_others(t.now()) {
                         t.hold = was;
@@ -888,6 +1010,41 @@ impl SidebarTree {
         if self.model.collapse_under(paths, self.now()) {
             self.after_change(cx);
         }
+    }
+
+    /// The tree as the tab that leaves the front has it.
+    fn keep(&mut self, cx: &App) -> KeptTree {
+        // (no second click can come any more, see `close_others_soon`)
+        self.closing = None;
+        if std::mem::take(&mut self.closing_due) && self.closes_others(cx) {
+            self.model.close_others(self.now());
+        }
+        KeptTree {
+            open: self.model.open_state(self.now()),
+            // (a walk that was still on its way to the open folder starts again when the tab is back)
+            followed: self.followed.take().filter(|_| !self.model.following()),
+            was_home: self.was_home,
+            slid: self.slide.to,
+            slid_marked: self.slid_marked,
+            slid_cursor: self.slid_cursor,
+        }
+    }
+
+    /// The tree as the tab that comes to the front left it. The next `sync` follows the open folder only if the tab has gone to
+    /// another one since.
+    fn bring_back(&mut self, kept: &KeptTree, cx: &mut Context<Self>) {
+        let reqs = self.model.restore(&kept.open, self.now());
+        self.followed = kept.followed.clone();
+        self.was_home = kept.was_home;
+        self.slide = Slide { from: kept.slid, to: kept.slid, since: None };
+        (self.slid_marked, self.slid_cursor) = (kept.slid_marked, kept.slid_cursor);
+        // (counted again: another tab's rows can be as many and less deep)
+        self.deepest = (usize::MAX, 0);
+        (self.goal, self.hold, self.to_top, self.show_open) = (None, None, false, false);
+        // (`keep` has not run when the tab in front was closed: its click must not close the branches of this one)
+        (self.closing, self.closing_due) = (None, false);
+        self.start_loads(reqs, cx);
+        self.after_change(cx);
     }
 
     /// Whether any folder of the tree is open.
@@ -1498,9 +1655,12 @@ impl Render for SidebarTree {
             // away. Only an explicit request to reveal a pin does it (issue 7670).
             let reveal_pin = self.pin.is_none() && cx.global::<crate::settings::Settings>().sidebar_tree_follow_pins
                 && self.places.read(cx).pinned.iter().any(|pin| self.model.is_marked(&pin.path));
-            if reveal_pin || !self.scroll.bounds().contains(&window.mouse_position()) {
+            if reveal_pin || self.show_open || !self.scroll.bounds().contains(&window.mouse_position()) {
                 self.goal = Some(Goal { row, centre: true, tries: 2 });
             }
+        }
+        if !self.model.following() {
+            self.show_open = false;
         }
         // Home has just opened: keep the sidebar still under the pointer (issue 3186).
         if std::mem::take(&mut self.to_top) && !self.scroll.bounds().contains(&window.mouse_position()) {
@@ -1619,9 +1779,77 @@ pub(super) fn follow_pin<'a>(s: &crate::settings::Settings, path: &Path, mut roo
     roots.any(|root| is_under(&norm(root), &key))
 }
 
+impl KeptTrees {
+    fn each(&mut self, mut f: impl FnMut(&mut OpenState)) {
+        f(&mut self.folders.open);
+        self.pins.values_mut().for_each(|t| f(&mut t.open));
+    }
+}
+
+impl TabTree {
+    /// See `NavTree::collapse_under`: a tab that is not in front must not open these folders again when it comes back.
+    pub(super) fn release_paths(&mut self, paths: &[PathBuf]) {
+        if let TabTree::Kept(k) = self {
+            k.each(|open| open.close_under(paths));
+        }
+    }
+
+    /// See `NavTree::collapse_drive`.
+    pub(super) fn release_drive(&mut self, letter: char) {
+        if let TabTree::Kept(k) = self {
+            k.each(|open| open.close_drive(letter));
+        }
+    }
+}
+
 impl Workspace {
     /// Makes the tree when the setting is on (and drops it when it goes off). Called once per frame before the sidebar is built.
     pub(super) fn ensure_side_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_trees(window, cx);
+        self.swap_tab_trees(cx);
+    }
+
+    /// Gives the tab that has come to the front its own trees, and keeps those of the tab that was there (discussion 8743). Looked at
+    /// once per frame, as tabs come to the front in many ways (a click, a key, closing another one, a restored session).
+    fn swap_tab_trees(&mut self, cx: &mut Context<Self>) {
+        let on = cx.global::<crate::settings::Settings>().sidebar_tree_per_tab && (self.side_tree.view.is_some() || !self.side_tree.pins.is_empty());
+        if on != std::mem::replace(&mut self.side_tree.per_tab, on) {
+            // switched on, the tree that is there is the front tab's; switched off, it stays for all of them
+            self.side_tree.scroll_back = None;
+            for (ix, tab) in self.tabs.iter_mut().enumerate() {
+                tab.tree = if on && ix == self.active { TabTree::Shown } else { TabTree::New };
+            }
+            return;
+        }
+        if !on {
+            return;
+        }
+        if matches!(self.tabs[self.active].tree, TabTree::Shown) {
+            if self.sidebar_rail {
+                self.side_tree.scroll_back = None;
+            }
+            self.side_tree.scroll_on(cx);
+            return;
+        }
+        // (none when the tab that was in front has been closed)
+        if let Some(ix) = self.tabs.iter().position(|t| matches!(t.tree, TabTree::Shown)) {
+            self.tabs[ix].tree = TabTree::Kept(Box::new(self.side_tree.keep(self.sidebar_rail, cx)));
+        }
+        let (kept, new) = match std::mem::replace(&mut self.tabs[self.active].tree, TabTree::Shown) {
+            TabTree::Kept(k) => (*k, false),
+            TabTree::New | TabTree::Shown => (KeptTrees::default(), true),
+        };
+        self.side_tree.bring_back(kept, self.sidebar_rail, cx);
+        let here = self.active_tab().read(cx).location().path().map(norm);
+        if new && here.is_some() && self.side_tree.opened == here {
+            self.side_tree.opened = None;
+            for tree in self.side_tree.views() {
+                tree.update(cx, |t, _| t.show_open = true);
+            }
+        }
+    }
+
+    fn ensure_trees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_pin_trees(window, cx);
         let on = cx.global::<crate::settings::Settings>().sidebar_tree;
         if !on {
@@ -1684,6 +1912,9 @@ impl Workspace {
     }
 
     fn tree_clicked(&mut self, held: Held, ev: &TreeEvent) {
+        if let TreeEvent::OpenTab(path, _) | TreeEvent::OpenBeside(path) = ev {
+            self.side_tree.opened = Some(norm(path));
+        }
         if let TreeEvent::Navigate(path) = ev {
             self.side_tree.held = Some(held);
             self.side_tree.clicked = Some(norm(path));
@@ -1818,9 +2049,9 @@ impl Workspace {
             }
             TreeEvent::OpenTab(path, shift) => self.open_tab_as_set(Location::Path(path.clone()), *shift, window, cx),
             TreeEvent::OpenBeside(path) => self.open_place_beside(Location::Path(path.clone()), false, window, cx),
-            TreeEvent::Menu(path) => self.sidebar_menu(path.clone(), window, cx),
+            TreeEvent::Menu(path) => self.sidebar_menu(path.clone(), None, window, cx),
             // from the keyboard: not the physical Shift key's classic menu, and next to the row, not at the mouse
-            TreeEvent::KeyMenu(path, at) => self.sidebar_menu_at(path.clone(), false, *at, window, cx),
+            TreeEvent::KeyMenu(path, at) => self.sidebar_menu_at(path.clone(), None, false, *at, window, cx),
             TreeEvent::Leave => {
                 // (Settings → "tab_focus_cycle": the round goes on from the tree to the left pane)
                 if cx.global::<crate::settings::Settings>().tab_focus_cycle {
@@ -2028,6 +2259,54 @@ mod tests {
         assert!(!follows(&s, r"Y:\Studio\Atlas\Design"));
     }
 
+    /// Discussions 518 and 7601: the user profile root is omitted from the Folders tree when `sidebar_tree_hide_profile` is on,
+    /// and toggling it invalidates the cached follow target so an open folder inside the profile re-attaches under its drive.
+    #[test]
+    fn folder_tree_omits_profile_root_when_hidden() {
+        use super::{DirItem, profile_root, profile_root_changed};
+        use std::path::Path;
+        let home = Path::new(r"C:\Users\Alice");
+        let shown = profile_root(Some(home), false).expect("profile root when shown");
+        assert_eq!(shown.kind, RootKind::Profile);
+        assert_eq!(shown.path, home);
+        assert!(profile_root(Some(home), true).is_none(), "profile root must be omitted when hidden");
+        assert!(profile_root(None, false).is_none());
+
+        let with_profile = vec![(home.to_path_buf(), "Alice".into(), RootKind::Profile), (PathBuf::from(r"C:\"), "C:".into(), RootKind::Fixed)];
+        let drives_only = vec![(PathBuf::from(r"C:\"), "C:".into(), RootKind::Fixed)];
+        let two_drives = vec![(PathBuf::from(r"C:\"), "C:".into(), RootKind::Fixed), (PathBuf::from(r"D:\"), "D:".into(), RootKind::Fixed)];
+        assert!(profile_root_changed(&with_profile, &drives_only), "hiding the profile root must re-follow");
+        assert!(profile_root_changed(&drives_only, &with_profile), "showing the profile root again must re-follow");
+        assert!(!profile_root_changed(&drives_only, &two_drives), "adding a drive must not force a re-follow");
+
+        let dir = |name: &str| DirItem { name: name.into(), label: None, hidden: false, system: false, own_icon: false, leaf: false };
+        let mut tree = NavTree::new();
+        tree.set_roots(vec![shown, RootSpec { path: PathBuf::from(r"C:\"), label: "C:".into(), kind: RootKind::Fixed }], 0);
+        let reqs = tree.follow(Some(Path::new(r"C:\Users\Alice\Desktop")), 1, true);
+        for r in reqs {
+            tree.apply_listing(&r, Ok(vec![dir("Desktop")]), 2);
+        }
+        assert!(tree.marked_row().is_some_and(|(_, own)| own), "marked on its own row under the profile root while shown");
+
+        tree.set_roots(vec![RootSpec { path: PathBuf::from(r"C:\"), label: "C:".into(), kind: RootKind::Fixed }], 3);
+        assert_eq!(tree.marked_row(), Some((0, false)), "dropping the profile root leaves only the collapsed drive marked until re-follow");
+        let mut reqs = tree.follow(Some(Path::new(r"C:\Users\Alice\Desktop")), 4, true);
+        while !reqs.is_empty() {
+            let mut next = Vec::new();
+            for r in reqs {
+                let kids = match r.path.to_string_lossy().as_ref() {
+                    r"C:\" => vec![dir("Users")],
+                    r"C:\Users" => vec![dir("Alice")],
+                    r"C:\Users\Alice" => vec![dir("Desktop")],
+                    _ => Vec::new(),
+                };
+                next.extend(tree.apply_listing(&r, Ok(kids), 5));
+            }
+            reqs = next;
+        }
+        assert!(tree.marked_row().is_some_and(|(_, own)| own), "re-following locates the folder under C:\\ once the profile root is hidden");
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rf-tree-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -2091,6 +2370,16 @@ mod tests {
         assert!(!scroll_to_top_for_home(true, true, true), "Home stays open: the user's scrolling is left alone");
         assert!(!scroll_to_top_for_home(false, false, true), "another folder or place: the follow step decides");
         assert!(!scroll_to_top_for_home(false, true, false), "with the follow setting off the sidebar is never moved");
+    }
+
+    /// Discussion 8743: a tab's place in the sidebar is out of reach while its folders are still being listed.
+    #[test]
+    fn a_short_sidebar_scrolls_only_as_far_as_it_goes() {
+        use super::scroll_within;
+        assert_eq!(scroll_within(-400., 1000.), -400.);
+        assert_eq!(scroll_within(-400., 150.), -150., "the folders are not listed yet");
+        assert_eq!(scroll_within(-400., 0.), 0., "everything fits");
+        assert_eq!(scroll_within(20., 1000.), 0.);
     }
 
     /// A folder's children stand to the right of it at every depth a tree is opened to, by the same step.

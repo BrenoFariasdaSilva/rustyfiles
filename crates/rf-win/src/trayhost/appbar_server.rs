@@ -4,6 +4,10 @@
 //! (`ABM_GETTASKBARPOS`, `ABM_GETSTATE`). The tray host passes those on to Explorer's taskbar; as the Windows shell there is none, so
 //! nobody answered, every such call returned 0, and the banners came up at the very bottom of the screen, over the Dock, although the
 //! Dock had reserved its band of the work area. The answer is that band: the part of the primary monitor the work area leaves out.
+//!
+//! It also keeps which program's bar hides itself at which screen edge ([`AutoHideBars`]). A bar has to ask for its edge first
+//! (`ABM_SETAUTOHIDEBAR`), and with nobody to answer the 0 read as "another bar has it": PowerToys' Command Palette dock said
+//! "Auto-hide unavailable" and stayed open.
 
 use crate::tray_wire::Rect;
 use crate::tray_wire::appbar::{AbMessage, AppBarRequest};
@@ -56,7 +60,56 @@ pub fn answer_other(server: &dyn AppBarServer, msg: u32) -> Option<isize> {
     (msg == NOTIFICATION_STATE).then(|| if server.full_screen() { QUNS_BUSY } else { QUNS_ACCEPTS_NOTIFICATIONS })
 }
 
-/// The three things only the window code can do (it talks to Windows; this module does not, see `scans` in mod.rs).
+/// A bar that hides itself at an edge of a monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AutoHideBar {
+    monitor: isize,
+    edge: u32,
+    hwnd: isize,
+}
+
+/// The bars that hide themselves, one per edge of a monitor, as Explorer's taskbar keeps them. A bar whose window is gone gives up
+/// its edge at the next question: a program that crashed never says so.
+#[derive(Default)]
+pub struct AutoHideBars(parking_lot::Mutex<Vec<AutoHideBar>>);
+
+impl AutoHideBars {
+    /// The window of the bar at an edge, 0 for none.
+    fn at(&self, server: &dyn AppBarServer, monitor: isize, edge: u32) -> isize {
+        let mut bars = self.0.lock();
+        bars.retain(|b| server.window_exists(b.hwnd));
+        bars.iter().find(|b| b.monitor == monitor && b.edge == edge).map_or(0, |b| b.hwnd)
+    }
+
+    /// Gives the edge to a bar. `false`: another bar has it, or there is no such edge or window.
+    fn take(&self, server: &dyn AppBarServer, bar: AutoHideBar) -> bool {
+        if bar.edge > ABE_BOTTOM || !server.window_exists(bar.hwnd) {
+            return false;
+        }
+        match self.at(server, bar.monitor, bar.edge) {
+            0 => {
+                self.0.lock().push(bar);
+                true
+            }
+            holder => holder == bar.hwnd,
+        }
+    }
+
+    /// Frees the edge a bar has. `false`: it did not have it.
+    fn give_back(&self, bar: AutoHideBar) -> bool {
+        let mut bars = self.0.lock();
+        let before = bars.len();
+        bars.retain(|b| *b != bar);
+        bars.len() != before
+    }
+
+    /// Frees every edge of a window.
+    fn forget(&self, hwnd: isize) {
+        self.0.lock().retain(|b| b.hwnd != hwnd);
+    }
+}
+
+/// The things only the window code can do (it talks to Windows; this module does not, see `scans` in mod.rs).
 pub trait AppBarServer {
     /// The primary monitor's band ([`band_of`] of its monitor and work area).
     fn band(&self) -> Option<(u32, Rect)>;
@@ -65,11 +118,25 @@ pub trait AppBarServer {
     fn write(&self, req: &AppBarRequest, edge: u32, rect: Rect) -> bool;
     /// Whether the window in front is a full-screen program.
     fn full_screen(&self) -> bool;
+    /// The monitor a rectangle is on, or the primary one for `None`.
+    fn monitor(&self, rect: Option<Rect>) -> isize;
+    fn window_exists(&self, hwnd: isize) -> bool;
 }
 
 /// The answer to an `SHAppBarMessage` request with no Explorer to pass it to, or `None` for one this tray does not answer.
-pub fn answer(server: &dyn AppBarServer, req: &AppBarRequest) -> Option<isize> {
+pub fn answer(server: &dyn AppBarServer, bars: &AutoHideBars, req: &AppBarRequest) -> Option<isize> {
+    // (the plain messages are about the primary monitor, the `EX` ones about the monitor in the rectangle)
+    let bar = |rect| AutoHideBar { monitor: server.monitor(rect), edge: req.edge, hwnd: req.hwnd_handle() };
+    let set = |bar| isize::from(if req.lparam != 0 { bars.take(server, bar) } else { bars.give_back(bar) });
     match req.message {
+        AbMessage::GetAutoHideBar => Some(bars.at(server, server.monitor(None), req.edge)),
+        AbMessage::GetAutoHideBarEx => Some(bars.at(server, server.monitor(Some(req.rect)), req.edge)),
+        AbMessage::SetAutoHideBar => Some(set(bar(None))),
+        AbMessage::SetAutoHideBarEx => Some(set(bar(Some(req.rect)))),
+        AbMessage::Remove => {
+            bars.forget(req.hwnd_handle());
+            None
+        }
         AbMessage::GetTaskbarPos => {
             let (edge, rect) = server.band()?;
             server.write(req, edge, rect).then_some(1)
@@ -112,6 +179,14 @@ mod tests {
         fn full_screen(&self) -> bool {
             self.2
         }
+        // (two monitors: everything left of 0 is the second)
+        fn monitor(&self, rect: Option<Rect>) -> isize {
+            if rect.is_some_and(|r| r.left < 0) { 2 } else { 1 }
+        }
+        // (a window with an odd number is gone)
+        fn window_exists(&self, hwnd: isize) -> bool {
+            hwnd % 2 == 0
+        }
     }
 
     fn request(message: AbMessage) -> AppBarRequest {
@@ -124,13 +199,13 @@ mod tests {
     fn the_taskbar_position_and_state_are_answered_from_the_band() {
         let band = Some((ABE_BOTTOM, Rect { left: 0, top: 1032, right: 1920, bottom: 1080 }));
         let s = Fake(band, Default::default(), false);
-        assert_eq!(answer(&s, &request(AbMessage::GetTaskbarPos)), Some(1));
+        assert_eq!(answer(&s, &AutoHideBars::default(), &request(AbMessage::GetTaskbarPos)), Some(1));
         assert_eq!(s.1.get(), band, "the band is written into the shared block");
-        assert_eq!(answer(&s, &request(AbMessage::GetState)), Some(ABS_ALWAYSONTOP));
-        assert_eq!(answer(&s, &request(AbMessage::New)), None, "a registration is not ours to answer");
+        assert_eq!(answer(&s, &AutoHideBars::default(), &request(AbMessage::GetState)), Some(ABS_ALWAYSONTOP));
+        assert_eq!(answer(&s, &AutoHideBars::default(), &request(AbMessage::New)), None, "a registration is not ours to answer");
         let none = Fake::default();
-        assert_eq!(answer(&none, &request(AbMessage::GetTaskbarPos)), None, "no band: nothing to tell");
-        assert_eq!(answer(&none, &request(AbMessage::GetState)), Some(ABS_ALWAYSONTOP | ABS_AUTOHIDE));
+        assert_eq!(answer(&none, &AutoHideBars::default(), &request(AbMessage::GetTaskbarPos)), None, "no band: nothing to tell");
+        assert_eq!(answer(&none, &AutoHideBars::default(), &request(AbMessage::GetState)), Some(ABS_ALWAYSONTOP | ABS_AUTOHIDE));
     }
 
     /// Discord asks this before every notification and takes only 5 and 7 for a yes; the answer was 0.
@@ -145,5 +220,51 @@ mod tests {
     fn the_state_says_auto_hide_only_without_a_band() {
         assert_eq!(state_of(Some((ABE_BOTTOM, MON))), ABS_ALWAYSONTOP);
         assert_eq!(state_of(None), ABS_ALWAYSONTOP | ABS_AUTOHIDE);
+    }
+
+    const SECOND: Rect = Rect { left: -1920, top: 0, right: 0, bottom: 1080 };
+
+    fn bar_request(message: AbMessage, hwnd: u32, edge: u32, rect: Rect, on: bool) -> AppBarRequest {
+        AppBarRequest { hwnd, edge, rect, lparam: i64::from(on), ..request(message) }
+    }
+
+    /// PowerToys' Command Palette dock asks for the top edge before it hides itself, and stays open at a 0.
+    #[test]
+    fn a_bar_gets_a_free_edge_and_keeps_it_until_it_gives_it_back() {
+        let (s, bars) = (Fake::default(), AutoHideBars::default());
+        let set = |hwnd, edge, rect, on| answer(&s, &bars, &bar_request(AbMessage::SetAutoHideBarEx, hwnd, edge, rect, on));
+        let get = |edge, rect| answer(&s, &bars, &bar_request(AbMessage::GetAutoHideBarEx, 0, edge, rect, false));
+        assert_eq!(get(ABE_TOP, MON), Some(0), "free");
+        assert_eq!(set(100, ABE_TOP, MON, true), Some(1));
+        assert_eq!(set(100, ABE_TOP, MON, true), Some(1), "asking again is fine");
+        assert_eq!(get(ABE_TOP, MON), Some(100));
+        assert_eq!(set(200, ABE_TOP, MON, true), Some(0), "another bar has it");
+        assert_eq!(set(200, ABE_TOP, MON, false), Some(0), "and only that bar gives it back");
+        assert_eq!(set(200, ABE_BOTTOM, MON, true), Some(1), "another edge");
+        assert_eq!(set(200, ABE_TOP, SECOND, true), Some(1), "another monitor");
+        assert_eq!(set(100, ABE_TOP, MON, false), Some(1));
+        assert_eq!(get(ABE_TOP, MON), Some(0));
+        assert_eq!(set(300, 4, MON, true), Some(0), "no such edge");
+    }
+
+    #[test]
+    fn the_plain_messages_are_about_the_primary_monitor() {
+        let (s, bars) = (Fake::default(), AutoHideBars::default());
+        assert_eq!(answer(&s, &bars, &bar_request(AbMessage::SetAutoHideBar, 100, ABE_TOP, SECOND, true)), Some(1), "the rectangle is not read");
+        assert_eq!(answer(&s, &bars, &bar_request(AbMessage::GetAutoHideBar, 0, ABE_TOP, SECOND, false)), Some(100));
+        assert_eq!(answer(&s, &bars, &bar_request(AbMessage::GetAutoHideBarEx, 0, ABE_TOP, MON, false)), Some(100));
+        assert_eq!(answer(&s, &bars, &bar_request(AbMessage::GetAutoHideBarEx, 0, ABE_TOP, SECOND, false)), Some(0));
+    }
+
+    #[test]
+    fn an_edge_is_free_again_when_its_bar_is_removed_or_gone() {
+        let (s, bars) = (Fake::default(), AutoHideBars::default());
+        let set = |hwnd| answer(&s, &bars, &bar_request(AbMessage::SetAutoHideBarEx, hwnd, ABE_TOP, MON, true));
+        assert_eq!(set(100), Some(1));
+        assert_eq!(answer(&s, &bars, &bar_request(AbMessage::Remove, 100, 0, MON, false)), None, "answered as before");
+        assert_eq!(set(200), Some(1));
+        bars.0.lock()[0].hwnd = 201; // (its program crashed)
+        assert_eq!(set(100), Some(1));
+        assert_eq!(set(301), Some(0), "a window that is gone gets no edge");
     }
 }

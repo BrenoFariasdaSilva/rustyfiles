@@ -34,12 +34,12 @@ pub use picture_more::{Deep, Frame, Metadata, encode_animation, encode_deep, hol
 pub use table::{TableFormat, TableOptions, convert_table_file, table_targets};
 pub use audio::{AudioFormat, AudioOptions, audio_own_format, audio_targets, is_audio};
 pub use doc::{
-    Block, Converted, DocFormat, Document, convert_document_file, convert_document_file_with_template, document_targets, is_document_source, natural_cmp, read_document,
+    Block, Converted, DocFormat, Document, Level, convert_document_file, convert_document_file_with_template, document_targets, is_document_source, natural_cmp, read_document,
     write_document, write_document_with_template,
 };
 pub use equation::equation_text;
 pub use pdf::PicturePdf;
-pub use text::{TextFormat, convert_text_file, text_targets};
+pub use text::{TextFormat, convert_text_file, decode_entities, heading_signs, level_tag, text_targets};
 pub use video::{Encoders, VideoJob, VideoOptions, VideoQuality, VideoTarget, is_video, video_targets};
 
 use std::io::{Cursor, Write};

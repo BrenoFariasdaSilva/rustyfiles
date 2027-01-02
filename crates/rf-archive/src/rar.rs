@@ -65,7 +65,7 @@ pub fn extract(
         }
         a.verify_password().map_err(crate::own::map_err)?;
     }
-    crate::own::extract(a, true, dest, &crate::Only::new(opts), collision, progress, cancelled)
+    crate::own::extract(a, true, None, dest, &crate::Only::new(opts), collision, progress, cancelled)
 }
 
 #[cfg(test)]

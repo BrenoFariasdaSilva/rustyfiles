@@ -1223,6 +1223,16 @@ fn apps_rows() -> Vec<Entry> {
             Some(t!("Ses simgesi ya da bir uygulamanın Dock simgesi üzerinde fare tekerleğinin bir çentiği sesi bu kadar açar ya da kısar. Varsayılan, her birinin kendi adımıdır: sistemin sesi için %2, bir uygulamanınki için %5.")),
             Control::Pick(|s| s.dock_scroll_volume_step, |s, v| s.dock_scroll_volume_step = v, volume_step_choices),
         ),
+        e(
+            "dock-scroll-volume-anywhere",
+            "dock_scroll_volume_anywhere",
+            Apps,
+            dock,
+            L::Volume2,
+            t!("Dock'un her yerinde tekerlek sesi değiştirsin"),
+            Some(t!("Açıkken, orta adanın boş camı veya diğer simgeleri üzerinde fare tekerleğini çevirmek de sistemin sesini değiştirir.")),
+            Control::Switch(|s| s.dock_scroll_volume_anywhere, |s, v| s.dock_scroll_volume_anywhere = v),
+        ),
     ]
 }
 
@@ -1262,6 +1272,16 @@ fn tray_rows() -> Vec<Entry> {
             t!("Tepsi simgeleri sık dursun"),
             Some(t!("Tepsi simgelerinin arası daralır. ^ paneli yerine her simgeyi göstermek için yukarıdaki anahtarı kullanın.")),
             Control::Switch(|s| s.dock_tray_compact, |s, v| s.dock_tray_compact = v),
+        ),
+        e(
+            "dock-tray-wide",
+            "dock_tray_wide",
+            Tray,
+            Needs::TrayHost,
+            L::LayoutGrid,
+            t!("Tepsi simgeleri geniş dursun"),
+            Some(t!("Tepsi simgelerinin arası açılır; simgeler birbirinden daha kolay ayrılır.")),
+            Control::Switch(|s| s.dock_tray_wide, |s, v| s.dock_tray_wide = v),
         ),
         e(
             "dock-tray-two-rows",
@@ -1355,6 +1375,16 @@ fn tray_rows() -> Vec<Entry> {
             Control::Switch(|s| s.shell_volume_keys, |s, v| s.shell_volume_keys = v),
         ),
         e(
+            "shell-volume-indicator",
+            "shell_volume_indicator",
+            Tray,
+            dock,
+            L::Volume2,
+            t!("Kabuk modunda ses düzeyini orta adanın üstünde göster"),
+            Some(t!("rustyfiles Explorer'ın yerine çalışırken ve HyperIsland kapalıyken, ses değişince orta adanın üstünde yalnızca ses düzeyini gösteren bir kapsül açılır.")),
+            Control::Switch(|s| s.shell_volume_indicator, |s, v| s.shell_volume_indicator = v),
+        ),
+        e(
             "dock-hide-volume-popup",
             "dock_hide_volume_popup",
             Tray,
@@ -1403,6 +1433,16 @@ fn tray_rows() -> Vec<Entry> {
             t!("rustyfiles bildirim panelini kullan"),
             Some(t!("Dock'taki zile tıklayınca Windows'un bildirim merkezi yerine rustyfiles'ın paneli açılır: diğer uygulamaların bildirimleri uygulamaya göre gruplanır, zilde bildirim varken vurgu renginde bir rozet ve bildirim sayısı görünür. Kapalıyken Windows'un bildirim merkezi açılır.")),
             Control::Switch(|s| s.dock_own_notifications, |s, v| s.dock_own_notifications = v),
+        ),
+        e(
+            "dock-hide-bell",
+            "dock_hide_bell",
+            Tray,
+            dock,
+            L::Bell,
+            t!("Bildirim zilini göster"),
+            Some(t!("Kapalıyken zil simgesi Dock'ta gizlenir.")),
+            Control::Switch(|s| !s.dock_hide_bell, |s, v| s.dock_hide_bell = !v),
         ),
         e(
             "dock-clock-seconds",
@@ -1525,6 +1565,16 @@ fn alt_tab_rows() -> Vec<Entry> {
             t!("Alt+Tab rustyfiles'ın pencere değiştiricisini açsın"),
             Some(t!("Kapalıyken Alt+Tab Windows'un kendi pencere değiştiricisini açar; Dock çalışmaya devam eder.")),
             Control::Switch(|s| s.shell_own_switcher, |s, v| s.shell_own_switcher = v),
+        ),
+        e(
+            "dock-switcher-this-monitor",
+            "dock_switcher_this_monitor",
+            AltTab,
+            Needs::Switcher,
+            L::Monitor,
+            t!("Alt+Tab yalnızca bu ekrandaki pencereleri göstersin"),
+            Some(t!("Açıkken Alt+Tab yalnızca fare işaretçisinin bulunduğu ekrandaki pencereleri listeler. Alt+` değişmez.")),
+            Control::Switch(|s| s.dock_switcher_this_monitor, |s, v| s.dock_switcher_this_monitor = v),
         ),
         e(
             "dock-switcher-hover-selects",
@@ -1835,6 +1885,10 @@ pub(crate) fn page(p: &Palette, s: &Settings, size_slider: Option<AnyElement>, s
             if e.field == "dock_app_menu" {
                 let live = Needs::DockOn.met(s) && s.dock_app_menu;
                 out.push(crate::dock::menu_card::card(p, s, live).into_any_element());
+            }
+            // the rows of the dock's own menu, the one of its empty glass: the same kind of list, under the switch about that menu
+            if e.field == "dock_gap_menu" {
+                out.push(crate::dock::menu_card::own_card(p, s, Needs::DockOn.met(s)).into_any_element());
             }
             // the right island's own buttons, their order and which are shown: a list, so a card of its own (`dock/status_card.rs`) at
             // the end of the right island's section; dimmed and inert with its line while the Dock is off, like the entries
@@ -2757,8 +2811,9 @@ mod tests {
                 // its own at the end of the right island's section, `dock/status_card.rs`, added by `page` above)
                 // (`dock_cc_hidden` is on this page too: what our control centre shows, a card of its own: `dock/cc_card.rs`)
                 // (`dock_app_menu_hidden` is on this page too: the rows of the icons' right-click menu, a card of its own: `dock/menu_card.rs`)
+                // (`dock_menu_hidden` too: the rows of the empty glass's menu, in the same file)
                 // (`dock_side_*` and `dock_other_*` live in the two size cards right under `dock_size`: `dock/side_card.rs`)
-                let own_cards = ["dock_weather_location", "dock_weather_fahrenheit", "dock_status_order", "dock_status_hidden", "dock_autohide_shown_on", "dock_cc_hidden", "dock_app_menu_hidden", "dock_side_same", "dock_side_size", "dock_other_same", "dock_other_size"];
+                let own_cards = ["dock_weather_location", "dock_weather_fahrenheit", "dock_status_order", "dock_status_hidden", "dock_autohide_shown_on", "dock_cc_hidden", "dock_app_menu_hidden", "dock_menu_hidden", "dock_side_same", "dock_side_size", "dock_other_same", "dock_other_size"];
                 // Clipboard history lives with Win+. in Shortcuts, including when the Dock is off
                 if name == "shell_clip_panel" {
                     assert!(uses_field(include_str!("settings_view.rs"), name));
@@ -2940,11 +2995,11 @@ mod tests {
         assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_panel_radius", "dock_search_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_search_history", "dock_search_home", "dock_weather_city", "dock_weather_colors"]);
-        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_click_next_window", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
-        assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave"]);
+        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_click_next_window", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step", "dock_scroll_volume_anywhere"]);
+        assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_this_monitor", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
-        assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_volume_bar", "dock_network_brightness", "dock_clock_clips", "dock_show_desktop", "dock_language_hint"]);
+        assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_wide", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "shell_volume_indicator", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_hide_bell", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_volume_bar", "dock_network_brightness", "dock_clock_clips", "dock_show_desktop", "dock_language_hint"]);
     }
 
     /// "Reset to defaults" on a page puts back the settings one sees there: a row that moves to another page takes its reset along.
@@ -3448,13 +3503,13 @@ mod tests {
         let dock_pages = |e: &Entry| !matches!(e.section, Section::HyperTask | Section::Keys);
         let sections = grouped(&all).iter().filter(|(sec, rows)| !matches!(sec, Section::HyperTask | Section::Keys) && group_heading(rows[0].field).is_none()).count() + all.iter().filter(|e| group_heading(e.field).is_some()).count();
         let all: Vec<Entry> = all.into_iter().filter(dock_pages).collect();
-        // (+ "What the Dock takes over": its heading and its card under the one switch, M28; + the card of the icons' menu rows;
+        // (+ "What the Dock takes over": its heading and its card under the one switch, M28; + the cards of the icons' menu rows and of the Dock's own;
         // + the Glass section's line under its heading)
-        let extras = 2 + crate::dock::weather_card::cards(&p, &s).len() + 3 + 1;
+        let extras = 2 + crate::dock::weather_card::cards(&p, &s).len() + 4 + 1;
         let ungrouped = 1 + sections + all.len() + extras;
         assert_eq!(page(&p, &s, None, None, None).len(), ungrouped, "every entry is a row of its own: the style is no longer drawn inside the backdrop's card");
         let off = Settings { dock_enabled: false, ..Default::default() };
-        let off_extras = 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1;
+        let off_extras = 2 + crate::dock::weather_card::cards(&p, &off).len() + 4 + 1;
         assert_eq!(page(&p, &off, None, None, None).len(), 1 + sections + all.len() + off_extras);
     }
 

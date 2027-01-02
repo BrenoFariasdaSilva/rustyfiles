@@ -145,6 +145,55 @@ fn unescape_percent(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The phones and cameras GVfs has connected, as they were last read. Every call on GVfs's folder waits for the phone, and one
+/// that stopped answering (a bad cable, a locked screen) held it for minutes. The drives are looked at on the interface thread,
+/// so the window froze with it. Only a thread of its own touches that folder; everyone else gets the last answer.
+#[derive(Default)]
+struct Phones {
+    /// each with its free and total space, which has to be asked of the phone too
+    found: Vec<(Volume, Option<(u64, u64)>)>,
+    asked: bool,
+    reading: bool,
+}
+
+static PHONES: parking_lot::Mutex<Phones> = parking_lot::const_mutex(Phones { found: Vec::new(), asked: false, reading: false });
+
+/// Starts `read` on a thread of its own, unless the one before is still waiting for its phone: a phone that does not answer
+/// holds one thread, however often the drives are looked at.
+fn read_phones(phones: &'static parking_lot::Mutex<Phones>, read: impl FnOnce() -> Vec<(Volume, Option<(u64, u64)>)> + Send + 'static) {
+    {
+        let mut p = phones.lock();
+        if p.reading {
+            return;
+        }
+        p.asked = true;
+        p.reading = true;
+    }
+    let started = std::thread::Builder::new().name("rf-phones".into()).spawn(move || {
+        let found = read();
+        let mut p = phones.lock();
+        p.found = found;
+        p.reading = false;
+    });
+    if started.is_err() {
+        phones.lock().reading = false;
+    }
+}
+
+fn look_for_phones() {
+    let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") else { return };
+    read_phones(&PHONES, move || {
+        let volumes = gvfs_removable_volumes(&PathBuf::from(runtime_dir).join("gvfs"));
+        volumes
+            .into_iter()
+            .map(|v| {
+                let space = v.mount.as_deref().and_then(free_and_total);
+                (v, space)
+            })
+            .collect()
+    });
+}
+
 fn gvfs_removable_volumes(gvfs_root: &Path) -> Vec<Volume> {
     let Ok(rd) = std::fs::read_dir(gvfs_root) else {
         return Vec::new();
@@ -375,12 +424,13 @@ pub fn scan() -> Vec<Volume> {
     }
     let fuse_devs = removable_fuse_volumes(&mounts, &out);
     out.extend(fuse_devs);
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        let gvfs_root = PathBuf::from(runtime_dir).join("gvfs");
-        for v in gvfs_removable_volumes(&gvfs_root) {
-            if !out.iter().any(|o| o.mount == v.mount) {
-                out.push(v);
-            }
+    // (`mask` keeps them up to date; this is for a caller that comes before its first look)
+    if !PHONES.lock().asked {
+        look_for_phones();
+    }
+    for (v, _) in &PHONES.lock().found {
+        if !out.iter().any(|o| o.mount == v.mount) {
+            out.push(v.clone());
         }
     }
     // the root first, then fixed, removable, network; stable within each
@@ -393,6 +443,12 @@ pub fn free_and_total(p: &Path) -> Option<(u64, u64)> {
     let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0).then(|| (st.f_bavail as u64 * st.f_frsize as u64, st.f_blocks as u64 * st.f_frsize as u64))
+}
+
+/// [`free_and_total`], but a phone's space comes from the last reading (see [`Phones`]).
+fn space_now(mount: &Path) -> Option<(u64, u64)> {
+    let phone = PHONES.lock().found.iter().find(|(v, _)| v.mount.as_deref() == Some(mount)).map(|(_, space)| *space);
+    phone.unwrap_or_else(|| free_and_total(mount))
 }
 
 fn letter_of(i: usize) -> char {
@@ -453,7 +509,7 @@ pub fn drives() -> Vec<(Drive, Volume)> {
         .map(|(i, (v, label))| {
             let root = v.root();
             let (free, total) = match &v.mount {
-                Some(m) => free_and_total(m).unwrap_or((0, v.size)),
+                Some(m) => space_now(m).unwrap_or((0, v.size)),
                 None => (0, v.size),
             };
             let kind = if v.network {
@@ -483,13 +539,11 @@ pub fn mask() -> u32 {
         names.sort();
         names.hash(&mut h);
     }
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if let Ok(rd) = std::fs::read_dir(PathBuf::from(runtime_dir).join("gvfs")) {
-            let mut names: Vec<_> = rd.flatten().map(|e| e.file_name()).collect();
-            names.sort();
-            names.hash(&mut h);
-        }
-    }
+    // the phones as last read; what this look finds counts at the next one
+    look_for_phones();
+    let mut names: Vec<_> = PHONES.lock().found.iter().map(|(v, _)| v.source.clone()).collect();
+    names.sort();
+    names.hash(&mut h);
     let fingerprint = h.finish();
     let mut last = LAST.lock();
     // nothing changed: the full scan (udev files of every partition) is not done again (this runs on the UI thread)
@@ -587,6 +641,38 @@ mod tests {
         assert_eq!(m[0].point, PathBuf::from("/mnt/my disk"));
         assert_eq!((m[0].majmin.as_str(), m[0].fstype.as_str(), m[0].source.as_str()), ("8:1", "ext4", "/dev/sda1"));
         assert_eq!((m[1].fstype.as_str(), m[1].source.as_str()), ("nfs4", "nas:/share"));
+    }
+
+    #[test]
+    fn a_phone_that_does_not_answer_keeps_nobody_waiting_and_holds_one_thread() {
+        let phones: &'static parking_lot::Mutex<Phones> = Box::leak(Box::default());
+        let phone = |name: &str| (Volume { source: name.into(), ..Default::default() }, Some((1, 2)));
+        let names = || phones.lock().found.iter().map(|(v, _)| v.source.clone()).collect::<Vec<_>>();
+        let settled = || {
+            for _ in 0..500 {
+                if !phones.lock().reading {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the reading ends once the phone answers");
+        };
+        let first = phone("mtp:host=first");
+        read_phones(phones, move || vec![first]);
+        settled();
+        assert_eq!(names(), ["mtp:host=first"]);
+
+        let (answer, wait) = std::sync::mpsc::channel::<()>();
+        let second = phone("mtp:host=second");
+        read_phones(phones, move || {
+            let _ = wait.recv();
+            vec![second]
+        });
+        assert_eq!(names(), ["mtp:host=first"], "the last answer stays while the phone is silent");
+        read_phones(phones, || unreachable!("a second reading starts while the first one waits"));
+        answer.send(()).unwrap();
+        settled();
+        assert_eq!(names(), ["mtp:host=second"]);
     }
 
     #[test]

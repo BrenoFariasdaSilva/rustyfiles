@@ -294,6 +294,8 @@ impl ConflictView {
             .list
             .iter()
             .map(|c| match (c.src_time, c.dst_time) {
+                // (a folder's own date says nothing about the files in it: issue 8997)
+                _ if c.src_dir && c.dst_dir && !cloud_folder(c) => Resolve::Newer,
                 (Some(a), Some(b)) if a > b && !c.mismatched() && !cloud_folder(c) => Resolve::Replace,
                 _ => Resolve::Skip,
             })
@@ -350,7 +352,7 @@ fn label(r: &Resolve) -> &'static str {
     match r {
         // (given on the strip only, for one item; it is not one of this list's choices)
         Resolve::KeepBoth | Resolve::As(_) => t!("İkisini de tut"),
-        Resolve::Replace => t!("Değiştir"),
+        Resolve::Replace | Resolve::Newer => t!("Değiştir"),
         Resolve::Skip => t!("Atla"),
     }
 }
@@ -374,6 +376,22 @@ fn side(p: &Palette, title: &str, size: u64, is_dir: bool, time: Option<SystemTi
         .when(newer, |d| d.child(div().flex_shrink_0().px_1().rounded(px(3.)).bg(p.hover).text_color(p.accent).child(t!("daha yeni"))))
 }
 
+/// What the question is about, for a screen reader: the file and its two versions, or for several files where they go.
+fn about(list: &[Conflict], route: &str) -> SharedString {
+    let mut lines = vec![route.to_owned()];
+    if let [c] = list {
+        let (src_newer, dst_newer) = newer_flags(c);
+        let version = |title: &str, facts: String, newer: bool| format!("{title}: {facts}{}", if newer { format!(" ({})", t!("daha yeni")) } else { String::new() });
+        lines.insert(0, rf_core::history::display_name(&c.src));
+        lines.push(version(t!("Gelen"), facts(c.src_size, c.src_dir, c.src_time), src_newer));
+        lines.push(version(t!("Hedefte"), facts(c.dst_size, c.dst_dir, c.dst_time), dst_newer));
+    }
+    if list.iter().any(cloud_folder) {
+        lines.push(folder_note().to_owned());
+    }
+    lines.join("\n").into()
+}
+
 fn newer_flags(c: &Conflict) -> (bool, bool) {
     match (c.src_time, c.dst_time) {
         (Some(a), Some(b)) => (a > b, b > a),
@@ -387,8 +405,8 @@ impl ConflictView {
         let one = self.list.len() == 1;
         let text = |r: Option<Resolve>| -> (&'static str, &'static str) {
             match (r, one) {
-                (Some(Resolve::Replace), true) => (t!("Dosyayı değiştir"), t!("Gelen dosya, hedeftekinin yerine geçer")),
-                (Some(Resolve::Replace), false) => (t!("Dosyaları değiştir"), t!("Gelenler, hedeftekilerin yerine geçer")),
+                (Some(Resolve::Replace | Resolve::Newer), true) => (t!("Dosyayı değiştir"), t!("Gelen dosya, hedeftekinin yerine geçer")),
+                (Some(Resolve::Replace | Resolve::Newer), false) => (t!("Dosyaları değiştir"), t!("Gelenler, hedeftekilerin yerine geçer")),
                 (Some(Resolve::Skip), true) => (t!("Bu dosyayı atla"), t!("Hedefteki olduğu gibi kalır")),
                 (Some(Resolve::Skip), false) => (t!("Bu dosyaları atla"), t!("Hedeftekiler olduğu gibi kalır")),
                 (Some(Resolve::KeepBoth | Resolve::As(_)), true) => (t!("İkisini de tut"), t!("Gelen dosya \"(2)\" gibi yeni bir adla eklenir")),
@@ -610,7 +628,7 @@ impl Render for ConflictView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| v.on_key(ev, window, cx)))
             .child(
-                v_flex()
+                rf_ui::a11y::dialog(v_flex().id("conflict-card"), title.clone(), Some(about(&self.list, &route)))
                     .bg(p.card_bg)
                     .when(!windowed, |d| {
                         d.w(px(if self.each { LIST_W } else { BIG_W })).max_h(relative(MOST_H)).rounded(theme::RADIUS).border_1().border_color(p.border).shadow_lg()
@@ -646,9 +664,26 @@ impl Render for ConflictView {
 
 #[cfg(test)]
 mod tests {
-    use super::{BIG, first_highlight};
+    use super::{BIG, about, first_highlight};
     use crate::settings::ConflictPrimary as C;
-    use rf_win::fastcopy::Resolve as R;
+    use rf_win::fastcopy::{Conflict, Resolve as R};
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn a_screen_reader_hears_which_file_is_there_already_and_which_version_is_newer() {
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let c = Conflict {
+            src: "in/a.txt".into(), dst: "out/a.txt".into(), src_dir: false, dst_dir: false, src_size: 10, dst_size: 7,
+            src_time: Some(old), dst_time: Some(old + Duration::from_secs(60)),
+        };
+        let one = about(std::slice::from_ref(&c), "in → out");
+        let lines: Vec<&str> = one.lines().collect();
+        assert_eq!(lines[..2], ["a.txt", "in → out"]);
+        assert_eq!(lines.len(), 4, "one line for each version");
+        let newer = format!("({})", crate::t!("daha yeni"));
+        assert!(!lines[2].ends_with(&newer) && lines[3].ends_with(&newer), "only the existing file is newer");
+        assert_eq!(about(&[c.clone(), c], "in → out"), "in → out", "several files: only where they go");
+    }
 
     #[test]
     fn enter_gives_the_answer_chosen_in_settings_when_every_question_is_asked_here() {

@@ -84,6 +84,12 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
     if let Some(g) = err.downcast_ref::<rf_win::fastcopy::ItemsGone>() {
         return items_gone_text(g);
     }
+    if let Some(d) = err.downcast_ref::<rf_win::fastcopy::Disconnected>() {
+        return disconnected_text(d);
+    }
+    if let Some(o) = err.downcast_ref::<rf_win::fastcopy::OtherDrive>() {
+        return other_drive_text(o);
+    }
     if let Some(s) = err.downcast_ref::<rf_win::fileops::HeldSkipped>() {
         return held_skipped_text(s);
     }
@@ -99,6 +105,37 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
         return crate::t!("Windows'un dosya motoru {n} saniyede başlamadı; Explorer kapanmış ya da takılmış olabilir. İşlem yine de bitebilir: Windows'un kendi penceresine bakın.").replace("{n}", &s.waited.as_secs().to_string());
     }
     format!("{err:#}")
+}
+
+/// A drive pulled out while a copy or a move ran: which end it was, how far the job got, and what to do.
+fn disconnected_text(d: &rf_win::fastcopy::Disconnected) -> String {
+    use rf_win::fastcopy::Side;
+    let t = match (d.side, d.at.parent().is_none()) {
+        (Side::Source, true) => crate::t!("The drive it came from ({path}) was disconnected."),
+        (Side::Source, false) => crate::t!("The folder it came from ({path}) is no longer there."),
+        (Side::Destination, true) => crate::t!("The drive it goes to ({path}) was disconnected."),
+        (Side::Destination, false) => crate::t!("The folder it goes to ({path}) is no longer there."),
+    };
+    let mut text = t.replace("{path}", d.at.display().to_string().trim_end_matches('\\'));
+    text.push(' ');
+    text.push_str(&crate::t!("Files copied: {done}, still to do: {left}.").replace("{done}", &d.done.to_string()).replace("{left}", &d.left.to_string()));
+    if d.job.is_some() {
+        text.push(' ');
+        text.push_str(&crate::t!("Once it is back, “Try again” does the rest."));
+    }
+    text
+}
+
+/// Another card or drive at the place of the one a job began with.
+fn other_drive_text(o: &rf_win::fastcopy::OtherDrive) -> String {
+    let t = match o.side {
+        rf_win::fastcopy::Side::Source => crate::t!("What is in {path} now is not what this started from. It may be another card or drive."),
+        rf_win::fastcopy::Side::Destination => crate::t!("What is in {path} now is not where this was going. It may be another drive."),
+    };
+    let mut text = t.replace("{path}", o.at.display().to_string().trim_end_matches('\\'));
+    text.push(' ');
+    text.push_str(&crate::t!("Nothing was changed. Connect the first one again, then “Try again”."));
+    text
 }
 
 /// What a carried-on copy or move left out because it had been removed from the source, and which files at the destination the cut
@@ -172,6 +209,30 @@ mod tests {
         let gone: anyhow::Error = ItemsGone { kind: rf_win::fileops::Transfer::Copy, items, maybe_cut: vec!["D:\\Photos\\cut.jpg".into()] }.into();
         let text = op_failure_text(&gone);
         assert!(text.contains("1.jpg, 2.jpg, 3.jpg, 4.jpg, 5.jpg (+2)") && text.contains("cut.jpg") && !text.contains("{names}"), "{text}");
+    }
+
+    /// Which drive went away, and both counts.
+    #[test]
+    fn a_disconnected_drive_is_named_with_the_counts() {
+        use rf_win::fastcopy::{Disconnected, Side};
+        for (side, at, first) in [
+            (Side::Source, "E:\\", "The drive it came from (E:) was disconnected. "),
+            (Side::Source, "C:\\Card", "The folder it came from (C:\\Card) is no longer there. "),
+            (Side::Destination, "E:\\", "The drive it goes to (E:) was disconnected. "),
+            (Side::Destination, "C:\\Card", "The folder it goes to (C:\\Card) is no longer there. "),
+        ] {
+            let text = op_failure_text(&Disconnected { side, at: at.into(), done: 28, left: 12, job: None }.into());
+            assert!(text.starts_with(first) && text.contains("28") && text.ends_with("12."), "{text}");
+        }
+    }
+
+    #[test]
+    fn another_drive_is_named_with_what_to_do() {
+        use rf_win::fastcopy::{OtherDrive, Side};
+        for (side, first) in [(Side::Source, "What is in E: now is not what this started from. "), (Side::Destination, "What is in E: now is not where this was going. ")] {
+            let text = op_failure_text(&OtherDrive { side, at: "E:\\".into() }.into());
+            assert!(text.starts_with(first) && text.contains("Nothing was changed."), "{text}");
+        }
     }
 
     #[test]

@@ -829,6 +829,40 @@ impl CcView {
         Some((dev, app.and_then(|a| dev.apps.get(a))))
     }
 
+    /// A click on a picture in the mixer turns that device's or that program's sound off, and on again (Discord, 2026-12-31: the
+    /// pictures looked like the speaker of the sound card, which does this, and did nothing).
+    fn mixer_mute(&mut self, slot: usize, cx: &mut Context<Self>) {
+        let Some((device, name, speaker, muted)) =
+            self.mixer_slider(slot).map(|(d, a)| (d.id.clone(), a.map(|a| a.name.clone()), a.is_none() && self.is_speaker(d, cx), self.mixer_muted(d, a, cx)))
+        else {
+            return;
+        };
+        if speaker {
+            let want = cc_model::mute_target(muted, self.mute_ask.map(|(v, at)| (v, at.elapsed().as_millis() as u64)));
+            self.mute_ask = Some((want, Instant::now()));
+            audio::set_muted(want);
+            return cx.notify();
+        }
+        match &name {
+            Some(n) => appvolume::set_mixer_muted(&device, n, !muted),
+            None => appvolume::set_device_muted(&device, !muted),
+        }
+        // (shown at once: the next reading may be a few seconds away)
+        let key = (device, name);
+        let dragged = self.mixer_drag.iter().position(|(k, _)| *k == key).map(|i| self.mixer_drag.remove(i).1);
+        if let Some(dev) = self.mixer.iter_mut().find(|d| d.id == key.0) {
+            let level = match &key.1 {
+                Some(n) => dev.apps.iter_mut().find(|a| a.name == *n).map(|a| &mut a.level),
+                None => Some(&mut dev.level),
+            };
+            if let Some(level) = level {
+                level.muted = !muted;
+                level.volume = dragged.unwrap_or(level.volume);
+            }
+        }
+        cx.notify();
+    }
+
     /// Whether that device is the one the sound card's slider is for (the default output, as the sound thread knows it now: the
     /// mixer's own reading may be a few seconds old). Its slider in the mixer IS the sound card's: the same write, the same value.
     fn is_speaker(&self, dev: &MixerDevice, cx: &App) -> bool {
@@ -2201,6 +2235,7 @@ impl CcView {
                     .items_center()
                     .justify_center()
                     .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.mixer_mute(slot, cx)))
                     .child(picture),
             )
             .child(self.slider_of(SL_APP + slot, frac, slider_width, look, slider_tip, cx))

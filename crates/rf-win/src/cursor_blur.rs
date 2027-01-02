@@ -786,6 +786,55 @@ pub fn from_two_backgrounds(black: &[u32], white: &[u32], out: &mut [u32]) {
     }
 }
 
+/// Snapshot of the front window and Windows' state used to pause HyperMouse during full-screen apps (#4879).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PauseProbe<'a> {
+    fg_valid: bool,
+    is_shell_or_desktop: bool,
+    fg_class: &'a str,
+    covers_monitor: bool,
+    has_caption: bool,
+    quns_busy_or_fullscreen: bool,
+    quns_presentation: bool,
+    cursor_hidden: bool,
+    cursor_clipped: bool,
+}
+
+/// Decides whether HyperMouse should pause. The NVIDIA App overlay can keep Windows reporting
+/// `QUNS_RUNNING_D3D_FULL_SCREEN` or `QUNS_BUSY` on the desktop and over normal windows (#4879),
+/// so those states only pause when a borderless window covers its monitor.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_pause(p: &PauseProbe<'_>) -> bool {
+    if p.quns_presentation {
+        return true;
+    }
+    if !p.fg_valid || p.is_shell_or_desktop {
+        return false;
+    }
+    const IGNORED_CLASSES: [&str; 9] = [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "CEF-OSC-WIDGET",
+        "NVIDIA GeForce Overlay",
+        "WPETrayWindow",
+        "WPEEventWindow",
+        "rustyfiles.CursorBlur",
+    ];
+    if IGNORED_CLASSES.iter().any(|c| p.fg_class.eq_ignore_ascii_case(c)) {
+        return false;
+    }
+    if !p.covers_monitor {
+        return false;
+    }
+    if p.cursor_hidden || p.cursor_clipped {
+        return true;
+    }
+    !p.has_caption && p.quns_busy_or_fullscreen
+}
+
 #[cfg(windows)]
 pub use win::{helper_main, restore_if_hidden};
 
@@ -809,13 +858,14 @@ mod win {
     use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices};
     use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CURSOR_SHOWING, CURSORINFO, CreateWindowExW, DI_NORMAL, DefWindowProcW, DispatchMessageW, DrawIconEx, GetClipCursor, GetCursorInfo,
-        GetDesktopWindow, GetForegroundWindow, GetIconInfoExW, GetMessageW, GetShellWindow, GetSystemMetrics, GetWindowRect, HCURSOR, HICON,
-        HWND_MESSAGE, HWND_TOPMOST, ICONINFOEXW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassExW,
-        SM_CXCURSOR, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETCURSORS, SW_HIDE, SW_SHOWNOACTIVATE,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_CURSOR_ID, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, CreateCursor, DestroyCursor,
-        SetSystemCursor, SetWindowPos, ShowWindow, SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WM_INPUT, WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        CURSOR_SHOWING, CURSORINFO, CreateWindowExW, DI_NORMAL, DefWindowProcW, DispatchMessageW, DrawIconEx, GWL_STYLE, GetClassNameW,
+        GetClipCursor, GetCursorInfo, GetDesktopWindow, GetForegroundWindow, GetIconInfoExW, GetMessageW, GetShellWindow, GetSystemMetrics,
+        GetWindowLongW, GetWindowRect, HCURSOR, HICON, HWND_MESSAGE, HWND_TOPMOST, ICONINFOEXW, MSG, MsgWaitForMultipleObjects, PM_REMOVE,
+        PeekMessageW, QS_ALLINPUT, RegisterClassExW, SM_CXCURSOR, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SPI_SETCURSORS, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_CURSOR_ID,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, CreateCursor, DestroyCursor, SetSystemCursor, SetWindowPos, ShowWindow, SystemParametersInfoW,
+        ULW_ALPHA, UpdateLayeredWindow, WM_INPUT, WM_QUIT, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
     use windows::Win32::UI::WindowsAndMessaging::{IMAGE_CURSOR, LR_LOADFROMFILE, LoadCursorW, LoadImageW};
@@ -1289,41 +1339,63 @@ mod win {
         windows_registry::CURRENT_USER.open(r"Control Panel\Cursors").and_then(|k| k.get_u32("CursorBaseSize")).ok().filter(|&n| n > 0).unwrap_or(32)
     }
 
-    /// No trail now: a full-screen game or video, a presentation (Windows' own answer), or a program that covers its monitor and has
-    /// hidden or caught the pointer (a borderless game, which Windows does not report as full screen).
+    /// No trail now: a presentation, a full-screen game or video, or a borderless window that covers its monitor while Windows reports
+    /// busy/full-screen or while the pointer is hidden or caught (#4879).
     fn paused() -> bool {
-        if let Ok(state) = unsafe { SHQueryUserNotificationState() }
-            && (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
-        {
-            return true;
-        }
+        let (quns_busy_or_fullscreen, quns_presentation) = if let Ok(state) = unsafe { SHQueryUserNotificationState() } {
+            (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN, state == QUNS_PRESENTATION_MODE)
+        } else {
+            (false, false)
+        };
         unsafe {
             let fg = GetForegroundWindow();
-            if fg.is_invalid() || fg == GetShellWindow() || fg == GetDesktopWindow() {
-                return false;
-            }
+            let fg_valid = !fg.is_invalid();
+            let is_shell_or_desktop = !fg_valid || fg == GetShellWindow() || fg == GetDesktopWindow();
+
+            let mut class_u16 = [0u16; 64];
+            let mut class_ascii = [0u8; 64];
+            let class_len = if fg_valid {
+                let n = GetClassNameW(fg, &mut class_u16).max(0) as usize;
+                let n = n.min(class_ascii.len());
+                for (dst, &unit) in class_ascii[..n].iter_mut().zip(&class_u16[..n]) {
+                    *dst = if unit <= 0x7F { unit as u8 } else { b'?' };
+                }
+                n
+            } else {
+                0
+            };
+            let fg_class = std::str::from_utf8(&class_ascii[..class_len]).unwrap_or("");
+
+            let mut covers_monitor = false;
             let mut wr = RECT::default();
-            if GetWindowRect(fg, &mut wr).is_err() {
-                return false;
+            if fg_valid && GetWindowRect(fg, &mut wr).is_ok() {
+                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                    let m = mi.rcMonitor;
+                    covers_monitor = wr.left <= m.left && wr.top <= m.top && wr.right >= m.right && wr.bottom >= m.bottom;
+                }
             }
-            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if !GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
-                return false;
-            }
-            let m = mi.rcMonitor;
-            let covers = wr.left <= m.left && wr.top <= m.top && wr.right >= m.right && wr.bottom >= m.bottom;
-            if !covers {
-                return false;
-            }
+            let has_caption = fg_valid && (GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0) == WS_CAPTION.0;
+
             let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
-            let hidden = GetCursorInfo(&mut ci).is_ok() && (ci.flags.0 & CURSOR_SHOWING.0) == 0;
+            let cursor_hidden = GetCursorInfo(&mut ci).is_ok() && (ci.flags.0 & CURSOR_SHOWING.0) == 0;
             let mut clip = RECT::default();
-            let clipped = GetClipCursor(&mut clip).is_ok() && {
+            let cursor_clipped = GetClipCursor(&mut clip).is_ok() && {
                 let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
                 let (vw, vh) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
                 clip.left > vx || clip.top > vy || clip.right < vx + vw || clip.bottom < vy + vh
             };
-            hidden || clipped
+            should_pause(&PauseProbe {
+                fg_valid,
+                is_shell_or_desktop,
+                fg_class,
+                covers_monitor,
+                has_caption,
+                quns_busy_or_fullscreen,
+                quns_presentation,
+                cursor_hidden,
+                cursor_clipped,
+            })
         }
     }
 
@@ -2042,5 +2114,83 @@ mod tests {
         // half-transparent red: 0x80 alpha, red 0x40 premultiplied
         assert_eq!(out[3], 0x8040_0000);
         assert_eq!(out[4], 0xFF80_8080, "inverting pixel");
+    }
+
+    fn sample_probe(fg_class: &str) -> PauseProbe<'_> {
+        PauseProbe {
+            fg_valid: true,
+            is_shell_or_desktop: false,
+            fg_class,
+            covers_monitor: true,
+            has_caption: false,
+            quns_busy_or_fullscreen: false,
+            quns_presentation: false,
+            cursor_hidden: false,
+            cursor_clipped: false,
+        }
+    }
+
+    #[test]
+    fn nvidia_overlay_and_desktop_do_not_pause_cursor_effects() {
+        for cls in [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "CEF-OSC-WIDGET",
+            "NVIDIA GeForce Overlay",
+            "rustyfiles.CursorBlur",
+            "cef-osc-widget",
+        ] {
+            let p = PauseProbe {
+                quns_busy_or_fullscreen: true,
+                cursor_hidden: true,
+                ..sample_probe(cls)
+            };
+            assert!(!should_pause(&p), "{cls} should not pause HyperMouse");
+        }
+    }
+
+    #[test]
+    fn titled_window_does_not_pause_when_windows_reports_busy() {
+        let p = PauseProbe {
+            has_caption: true,
+            quns_busy_or_fullscreen: true,
+            ..sample_probe("Chrome_WidgetWin_1")
+        };
+        assert!(!should_pause(&p), "A normal window with a title bar should not pause HyperMouse");
+    }
+
+    #[test]
+    fn window_smaller_than_the_monitor_does_not_pause() {
+        let p = PauseProbe {
+            covers_monitor: false,
+            quns_busy_or_fullscreen: true,
+            cursor_hidden: true,
+            cursor_clipped: true,
+            ..sample_probe("UnrealWindow")
+        };
+        assert!(!should_pause(&p), "A window that does not cover its monitor should not pause HyperMouse");
+    }
+
+    #[test]
+    fn fullscreen_game_video_and_presentation_still_pause() {
+        let hidden = PauseProbe { cursor_hidden: true, ..sample_probe("UnrealWindow") };
+        assert!(should_pause(&hidden), "A full-screen window with a hidden pointer pauses HyperMouse");
+
+        let clipped = PauseProbe { cursor_clipped: true, ..sample_probe("RustWindowClass") };
+        assert!(should_pause(&clipped), "A full-screen window with a clipped pointer pauses HyperMouse");
+
+        let borderless = PauseProbe { quns_busy_or_fullscreen: true, ..sample_probe("GameNxApp") };
+        assert!(should_pause(&borderless), "A borderless full-screen window with QUNS busy pauses HyperMouse");
+
+        let presentation = PauseProbe {
+            fg_valid: false,
+            is_shell_or_desktop: true,
+            covers_monitor: false,
+            quns_presentation: true,
+            ..sample_probe("Progman")
+        };
+        assert!(should_pause(&presentation), "Presentation mode pauses HyperMouse regardless of the front window");
     }
 }

@@ -375,11 +375,31 @@ const FOREIGN_LOOK: usize = 2000;
 /// Whether a file directly in `folder` (the shell does not look deeper) has an extension that `foreign` says yes to.
 fn holds_foreign(folder: &Path, foreign: impl Fn(&str) -> bool) -> bool {
     let Ok(entries) = std::fs::read_dir(folder) else { return false };
-    entries.flatten().enumerate().any(|(i, e)| {
-        i >= FOREIGN_LOOK
-            || Path::new(&e.file_name()).extension().and_then(|x| x.to_str()).is_some_and(|x| x.len() <= 32 && foreign(&x.to_ascii_lowercase()))
-                && e.file_type().is_ok_and(|t| !t.is_dir())
-    })
+    // Each type is asked about once in a folder: a folder of JPEGs otherwise lowercases the same extension and takes the
+    // provider map's lock for every file, to learn the same answer up to `FOREIGN_LOOK` times.
+    let mut answered: Vec<(String, bool)> = Vec::new();
+    for (i, e) in entries.flatten().enumerate() {
+        if i >= FOREIGN_LOOK {
+            return true;
+        }
+        let name = e.file_name();
+        let Some(ext) = Path::new(&name).extension().and_then(|x| x.to_str()).filter(|x| x.len() <= 32) else { continue };
+        // The kept names are lowercased, and `eq_ignore_ascii_case` folds only ASCII, so a repeat in any case finds its
+        // answer without a new string and a non-ASCII extension is told from another exactly as the lowercasing told it.
+        let yes = match answered.iter().find(|(seen, _)| seen.eq_ignore_ascii_case(ext)) {
+            Some((_, yes)) => *yes,
+            None => {
+                let lowered = ext.to_ascii_lowercase();
+                let yes = foreign(&lowered);
+                answered.push((lowered, yes));
+                yes
+            }
+        };
+        if yes && e.file_type().is_ok_and(|t| !t.is_dir()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The folder of [`stand_in`]s.
@@ -433,6 +453,10 @@ fn sourced_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedIm
     if matches!(kind, Kind::Thumbnail) {
         if let Some(b) = design_thumbnail(path, size) {
             return Ok((b, Some(PictureSource::Document)));
+        }
+        // an HDR screenshot kept as RGB: the shell's picture of it is red (issue 5334)
+        if let Some(b) = crate::look::avif_rgb::thumbnail(path, size) {
+            return Ok((b, Some(PictureSource::File)));
         }
         // a camera JPEG or RAW from the preview the camera put inside the file (see `embedded_thumb`): tens of times faster than
         // the shell's decode of the whole picture; a file without such a preview goes on to the shell
@@ -580,6 +604,20 @@ fn sourced_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedIm
     }
 }
 
+/// Asks the shell for an icon, a few times more while it answers E_PENDING ("not ready yet"): another thread is just extracting the
+/// same icon (the dock and a folder ask for many at once), and the answer is there a moment later. A few short waits are worth more
+/// than a missing icon.
+fn once_ready<T>(mut ask: impl FnMut() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    const E_PENDING: windows::core::HRESULT = windows::core::HRESULT(0x8000000A_u32 as i32);
+    for _ in 0..8 {
+        match ask() {
+            Err(e) if e.code() == E_PENDING => std::thread::sleep(std::time::Duration::from_millis(25)),
+            other => return other,
+        }
+    }
+    ask()
+}
+
 /// The shell's picture for `path`: blocking, so only from a worker thread (see [`get_image`]).
 fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedImage> {
     if matches!(kind, Kind::Icon)
@@ -619,7 +657,7 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedImag
     // around its edges; it is asked at the next size icons are drawn at and brought down here with a proper filter (issue 253).
     let icon_px = icon_step(size);
     let icon_sz = SIZE { cx: icon_px as i32, cy: icon_px as i32 };
-    let get_icon = || unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) };
+    let get_icon = || once_ready(|| unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) });
     let get_thumb = || {
         if network && !folder { unkept_thumbnail(&factory, thumb_px) } else { unsafe { factory.GetImage(thumb_sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) } }
     };
@@ -1526,13 +1564,15 @@ pub struct Request {
     /// If `path` turns out to be a folder, its icon is wanted and not the pictures in it (issue 4899). Asked of the worker: whoever
     /// draws a bookmark or a pin has only its path, and looking on the disk what it is could hold up the window.
     pub plain_folder: bool,
+    /// The Recycle Bin's state when the picture was requested. None asks for the shell's current picture.
+    pub recycle_full: Option<bool>,
     /// When it was handed to the pool (for `Response::waited`).
     queued: std::time::Instant,
 }
 
 impl Request {
     pub fn new(key: u64, path: PathBuf, size: u32, kind: Kind) -> Self {
-        Self { key, path, size, kind, urgent: false, pane_bounds: None, fit: None, keep_icon: false, plain_folder: false, queued: std::time::Instant::now() }
+        Self { key, path, size, kind, urgent: false, pane_bounds: None, fit: None, keep_icon: false, plain_folder: false, recycle_full: None, queued: std::time::Instant::now() }
     }
 }
 
@@ -1762,20 +1802,20 @@ pub fn has_own_picture(name: &str) -> bool {
 
 // Pictures kept under 4 and 5 had the colours of straight-alpha icons divided by their alpha a second time.
 // Pictures kept under 6 could be .url shortcut icons framed in a 1 px gray square by the shell above 48 px (issue 6472).
-// (7 and 9 were earlier KEPT_FOLDER; 8 was an earlier KEPT_VIDEO; 11 is KEPT_FOLDER, 12 is KEPT_TIFF, 13 is KEPT_VIDEO.)
+// (7 and 9 were earlier KEPT_FOLDER; 8 was an earlier KEPT_VIDEO; 11 is KEPT_FOLDER, 12 is KEPT_TIFF, 13 was an earlier KEPT_VIDEO, 14 is KEPT_VIDEO.)
 const KEPT_ICON: u8 = 10;
 // Folders kept under 7 could be the plain folder, where the shell had kept their preview without alpha (issue 4116).
 // Folders kept under 9 could be Windows' copy from before the folder's files changed (issue 7296).
 const KEPT_FOLDER: u8 = 11;
 // Videos kept under 1 that start black had Windows' choice: the player's icon, or the same intro on every episode (issue 5878).
-// Videos kept under 8 that start black lack the cover the file carries (issue 7677).
-const KEPT_VIDEO: u8 = 13;
+// Videos kept under 8 that start black lack the cover the file carries (issue 7677); under 13 all the others do.
+const KEPT_VIDEO: u8 = 14;
 // TIFFs kept under 1 lay as the pixels do in the file, without its orientation.
 const KEPT_TIFF: u8 = 12;
 
 /// Whether `path` has the name of a video our own engine makes the picture of (`rustdecoder::container::EXTENSIONS`).
 fn is_video_name(path: &Path) -> bool {
-    const EXTS: [&str; 16] = ["mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "m2v", "vob", "mxf"];
+    const EXTS: [&str; 17] = ["mp4", "m4v", "mov", "3gp", "3g2", "lrf", "mkv", "webm", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "m2v", "vob", "mxf"];
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
@@ -1812,6 +1852,17 @@ fn make_or_read_with_cache(
         return get_image(&req.path, req.size, Kind::Icon).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
     }
     let make = || get_image(&req.path, req.size, req.kind).ok().map(|b| Arc::new(fit_to(b, kept_px(req.size, req.fit))));
+    if let Some(full) = req.recycle_full {
+        // The shell can still show the previous state (issue 887). Like the Dock, ask for the user's
+        // full or empty picture directly, or that old picture stays cached under the new state.
+        if let Some(crate::dock::IconSource::Resource { file, index }) = crate::dock::model::recycle_bin_icon(full)
+            && !crate::folder_custom::icon_on_another_computer(&file, None)
+            && let Some(b) = crate::dock::icons::extract_resource(&file, index, req.size)
+        {
+            return Some(Arc::new(fit_to(b, kept_px(req.size, req.fit))));
+        }
+        return make();
+    }
     // A cloud placeholder's picture is not kept in our files: Windows keeps the provider's picture itself, and the type's icon it
     // falls back to would stay there under the same key once the file is downloaded (a download changes neither its size nor its
     // time).
@@ -2443,6 +2494,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A folder picture is checked by file type, not by file: many files of a few types in mixed case ask about each type
+    /// once, and a file of a foreign type among them is still found.
+    #[test]
+    fn each_file_type_in_a_folder_is_asked_about_once() {
+        let dir = std::env::temp_dir().join(format!("rf-foreign-types-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a folder.PDF")).unwrap();
+        for i in 0..50 {
+            std::fs::write(dir.join(format!("{i}.{}", ["JPG", "jpg", "JpG"][i % 3])), b"").unwrap();
+        }
+        std::fs::write(dir.join("b.PNG"), b"").unwrap();
+        std::fs::write(dir.join("c.png"), b"").unwrap();
+        std::fs::write(dir.join("d.txt"), b"").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let foreign = |e: &str| {
+            asked.borrow_mut().push(e.to_string());
+            e == "pdf"
+        };
+        assert!(!super::holds_foreign(&dir, &foreign), "only a folder of the foreign type");
+        let mut seen = asked.borrow().clone();
+        seen.sort();
+        assert_eq!(seen, ["jpg", "pdf", "png", "txt"], "each type once, in lower case");
+        std::fs::write(dir.join("z.PdF"), b"").unwrap();
+        asked.borrow_mut().clear();
+        assert!(super::holds_foreign(&dir, &foreign), "a file of the foreign type among the plain ones");
+        assert_eq!(asked.borrow().iter().filter(|e| *e == "pdf").count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Issue 7052: a file is judged by its own type, whatever that type is. Only PDFs were before, so the Insta360 provider for
     /// .insv and .insp ran in this process and its spinning threads could not be ended.
     #[test]
@@ -2921,6 +3001,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(folder.data == icon.data, "the folder is not its plain icon");
         assert!(file.data == picture.data, "the file lost its picture");
+    }
+
+    #[test]
+    fn an_icon_that_is_not_ready_yet_is_asked_for_again() {
+        let pending = || windows::core::Error::from_hresult(windows::core::HRESULT(0x8000000A_u32 as i32));
+        let mut asked = 0;
+        let got = super::once_ready(|| {
+            asked += 1;
+            if asked < 3 { Err(pending()) } else { Ok(asked) }
+        });
+        assert_eq!(got.unwrap(), 3);
+        let mut asked = 0;
+        assert!(super::once_ready(|| -> windows::core::Result<()> { asked += 1; Err(pending()) }).is_err());
+        assert_eq!(asked, 9, "and not for ever");
+        let mut asked = 0;
+        assert!(super::once_ready(|| -> windows::core::Result<()> { asked += 1; Err(windows::core::Error::from_hresult(windows::core::HRESULT(-1))) }).is_err());
+        assert_eq!(asked, 1, "another error is final");
     }
 
     /// A desktop.ini in a folder that is neither read-only nor a system folder is not read, as the shell does not read it: the

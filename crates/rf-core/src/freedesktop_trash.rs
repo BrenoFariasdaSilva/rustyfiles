@@ -302,18 +302,24 @@ impl Trash {
     /// overwritten: it gets a numbered name (see [`unique_name`]).
     pub fn trash(&self, paths: &[PathBuf]) -> Vec<(PathBuf, std::io::Result<PathBuf>)> {
         let mut out = Vec::with_capacity(paths.len());
+        // the folders are made once for the batch, and same-name items carry on numbering
+        // where the last one stopped instead of statting every taken name again
+        let ready = paths.is_empty() || self.ensure_dirs().is_ok();
+        let mut next_number: std::collections::HashMap<std::ffi::OsString, u32> = std::collections::HashMap::new();
         for path in paths {
-            out.push((path.clone(), self.trash_one(path)));
+            out.push((path.clone(), self.trash_one(path, ready, &mut next_number)));
         }
         out
     }
 
-    fn trash_one(&self, path: &Path) -> std::io::Result<PathBuf> {
+    fn trash_one(&self, path: &Path, dirs_ready: bool, next_number: &mut std::collections::HashMap<std::ffi::OsString, u32>) -> std::io::Result<PathBuf> {
         let original = absolute(path);
         if original == self.root || original.starts_with(self.files_dir()) || original.starts_with(self.info_dir()) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path is inside the trash already"));
         }
-        self.ensure_dirs()?;
+        if !dirs_ready {
+            self.ensure_dirs()?;
+        }
         let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"))?.to_os_string();
         let files = self.files_dir();
         let info = self.info_dir();
@@ -324,7 +330,7 @@ impl Trash {
         // in `files/` with no info file is skipped the same way, never
         // overwritten.
         let text = format_trashinfo(&original, &deletion_date_now());
-        let mut n = 0u32;
+        let mut n = next_number.get(&name).copied().unwrap_or(0);
         let (unique, info_path) = loop {
             let candidate = trash_name(&name, n);
             n += 1;
@@ -342,6 +348,7 @@ impl Trash {
                         let _ = std::fs::remove_file(&info_path);
                         return Err(e);
                     }
+                    next_number.insert(name.clone(), n);
                     break (candidate, info_path);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -352,8 +359,13 @@ impl Trash {
         if let Err(e) = move_path(path, &dest) {
             // The record was made but the item did not move: take the record
             // back rather than leaving an info file no listing can explain.
-            let _ = std::fs::remove_file(&info_path);
-            return Err(e);
+            // (A folder that is in the trash whole but could not be deleted
+            // from its drive keeps it: nothing else would list it, issue #8540.)
+            if std::fs::symlink_metadata(&dest).is_err() {
+                let _ = std::fs::remove_file(&info_path);
+                return Err(e);
+            }
+            return Err(std::io::Error::new(e.kind(), format!("the folder is in the trash, but a part of it is still on its drive: {e}")));
         }
         Ok(dest)
     }
@@ -416,10 +428,10 @@ impl Trash {
     }
 
     fn restore_one(&self, item: &TrashItem) -> std::io::Result<PathBuf> {
-        if !item.trashed_path.exists() && std::fs::symlink_metadata(&item.trashed_path).is_err() {
+        if std::fs::symlink_metadata(&item.trashed_path).is_err() {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "trashed file is gone"));
         }
-        if item.original_path.exists() || std::fs::symlink_metadata(&item.original_path).is_ok() {
+        if std::fs::symlink_metadata(&item.original_path).is_ok() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file is already at the original path"));
         }
         if let Some(parent) = item.original_path.parent() {
@@ -471,7 +483,7 @@ impl Trash {
             }
         };
         // Every payload, listed or orphaned: its record follows only on success.
-        let mut kept: Vec<std::ffi::OsString> = Vec::new();
+        let mut kept: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         for name in &payloads {
             let path = self.files_dir().join(name);
             // `symlink_metadata`, not `is_dir`: a link to a folder is removed
@@ -486,7 +498,7 @@ impl Trash {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    kept.push(name.clone());
+                    kept.insert(name.as_encoded_bytes().to_vec());
                     note(Err(e));
                 }
             }
@@ -497,7 +509,7 @@ impl Trash {
             // compared as bytes, so a name that is not valid UTF-8 still pairs
             let stem = record.as_encoded_bytes().strip_suffix(b".trashinfo");
             if let Some(stem) = stem {
-                if kept.iter().any(|name| name.as_encoded_bytes() == stem) {
+                if kept.contains(stem) {
                     continue;
                 }
             }
@@ -609,28 +621,94 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-            if let Err(e) = copy_tree(from, to) {
-                // The copy did not finish, so the half-copied tree at `to`
-                // is not the item: take it back rather than leaving an
-                // orphan in the trash (or a partial file at the restore
-                // path, which would block every later restore attempt).
-                // `to` did not exist before the copy: trashing reserves
-                // the name first, and restoring refuses a taken path.
-                let is_dir = std::fs::symlink_metadata(to).map(|m| m.is_dir()).unwrap_or(false);
-                if is_dir {
-                    // (a read-only folder in it can have been copied already)
-                    let _ = remove_folder(to);
-                } else {
-                    let _ = std::fs::remove_file(to);
+            // (not one source file is deleted before every one of them is on the other disk, and none that changed since it was read)
+            let whole = copy_tree(from, to).and_then(|copied| match copied.iter().find(|(p, as_read)| !as_read.is_still(p)) {
+                Some((p, _)) => Err(std::io::Error::other(format!("{} changed while it was copied", p.display()))),
+                None => Ok(copied),
+            });
+            let copied = match whole {
+                Ok(copied) => copied,
+                Err(e) => {
+                    // The copy did not finish, so the half-copied tree at `to`
+                    // is not the item: take it back rather than leaving an
+                    // orphan in the trash (or a partial file at the restore
+                    // path, which would block every later restore attempt).
+                    // `to` did not exist before the copy: trashing reserves
+                    // the name first, and restoring refuses a taken path.
+                    let is_dir = std::fs::symlink_metadata(to).map(|m| m.is_dir()).unwrap_or(false);
+                    if is_dir {
+                        // (a read-only folder in it can have been copied already)
+                        let _ = remove_folder(to);
+                    } else {
+                        let _ = std::fs::remove_file(to);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
+            };
             // `symlink_metadata`, not `is_dir`: a link to a folder is removed
             // as a link, never as the folder it points at.
             let is_dir = std::fs::symlink_metadata(from).map(|m| m.is_dir()).unwrap_or(false);
-            if is_dir { std::fs::remove_dir_all(from) } else { std::fs::remove_file(from) }
+            let gone = remove_copied(from, &copied);
+            // A file that could not be deleted is still whole at `from`, so its copy goes. A folder may have lost a part of
+            // its files first: their only copy is then at `to`, and stays (issue #8540).
+            if gone.is_err() && !is_dir {
+                let _ = std::fs::remove_file(to);
+            }
+            gone
         }
         Err(e) => Err(e),
+    }
+}
+
+/// A file as it was when its copy began; of a folder only that it is one.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq)]
+struct AsRead(Option<(u64, Option<std::time::SystemTime>)>);
+
+#[cfg(target_os = "linux")]
+impl AsRead {
+    fn of(meta: &std::fs::Metadata) -> AsRead {
+        AsRead((!meta.is_dir()).then(|| (meta.len(), meta.modified().ok())))
+    }
+
+    fn is_still(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| *self == AsRead::of(&m))
+    }
+}
+
+/// Deletes what was copied from `from`, and only that: a file saved there or changed during the copy was deleted with the rest, and was
+/// not in the trash (issue 9007). Such a file stays, with the folders it is in, and is the error.
+#[cfg(target_os = "linux")]
+fn remove_copied(from: &Path, copied: &[(PathBuf, AsRead)]) -> std::io::Result<()> {
+    let remove = |path: &Path, as_read: &AsRead| {
+        if !as_read.is_still(path) {
+            return Err(std::io::Error::other(format!("{} changed while it was copied", path.display())));
+        }
+        if as_read.0.is_none() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) }
+    };
+    let (mut writable, mut first_err) = (false, None);
+    for (path, as_read) in copied {
+        let mut gone = remove(path, as_read);
+        // (nothing can be taken out of a read-only folder, see `remove_folder`)
+        if !writable && gone.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+            writable = true;
+            make_writable(from);
+            gone = remove(path, as_read);
+        }
+        if let Err(e) = gone {
+            first_err.get_or_insert(e);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+/// Waits until a copied file is on the disk: the original is deleted next, and a power cut left an empty copy (issue 9007). A file
+/// system that has no such call says so.
+#[cfg(target_os = "linux")]
+fn on_disk(copy: &Path) -> std::io::Result<()> {
+    match std::fs::File::open(copy).and_then(|f| f.sync_all()) {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput) => Ok(()),
+        other => other,
     }
 }
 
@@ -644,34 +722,44 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
 /// hangs the trash (or restore) instead of failing it, and a device such
 /// as `/dev/zero` would be read forever.
 /// The copy has the dates and permissions of the item, as a rename on one device
-/// keeps them.
+/// keeps them. What was copied is given back, what is in a folder before the folder.
 #[cfg(target_os = "linux")]
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<Vec<(PathBuf, AsRead)>> {
+    let mut copied = Vec::new();
+    copy_into(from, to, &mut copied)?;
+    Ok(copied)
+}
+
+#[cfg(target_os = "linux")]
+fn copy_into(from: &Path, to: &Path, copied: &mut Vec<(PathBuf, AsRead)>) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(from)?;
     if meta.file_type().is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
     } else if meta.is_dir() {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         // (closed to others from the start, and open to its owner so that it can be filled)
         std::fs::DirBuilder::new().mode(meta.permissions().mode() & 0o777 | 0o700).create(to)?;
         for entry in std::fs::read_dir(from)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+            copy_into(&entry.path(), &to.join(entry.file_name()), copied)?;
         }
         // (last: every item put in changes the date, and a read-only folder takes none)
         keep_dates(to, &meta);
         let _ = std::fs::set_permissions(to, meta.permissions());
-        Ok(())
+        // (the names in it; best effort, as every file in it is on the disk)
+        let _ = on_disk(to);
     } else if meta.is_file() {
         std::fs::copy(from, to)?;
         keep_dates(to, &meta);
-        Ok(())
+        on_disk(to)?;
     } else {
-        Err(std::io::Error::new(
+        return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             format!("{} is not a regular file, so it cannot be copied to another device", from.display()),
-        ))
+        ));
     }
+    copied.push((from.to_path_buf(), AsRead::of(&meta)));
+    Ok(())
 }
 
 /// Best effort: a copy without its date is still the item.
@@ -1142,6 +1230,66 @@ mod linux_tests {
         assert_eq!(std::fs::read_dir(trash.info_dir()).unwrap().count(), 0, "nor a record of it");
         let _ = remove_folder(&drive);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue 9007: what was saved in the folder while it was copied was deleted with it.
+    #[test]
+    fn only_what_was_copied_leaves_the_other_drive() {
+        let (_, root) = test_trash("cross-changed");
+        let dir = root.join("work");
+        write_file(&dir.join("sub/a.txt"), "a");
+        write_file(&dir.join("b.txt"), "b");
+        let copied = copy_tree(&dir, &root.join("copy")).unwrap();
+        assert_eq!(copied.len(), 4);
+        assert!(copied.iter().all(|(p, as_read)| as_read.is_still(p)));
+        write_file(&dir.join("sub/new.txt"), "new");
+        write_file(&dir.join("b.txt"), "changed");
+        remove_copied(&dir, &copied).unwrap_err();
+        assert!(!dir.join("sub/a.txt").exists());
+        assert_eq!(fs::read(dir.join("sub/new.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"changed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_from_another_drive_is_never_lost_when_it_cannot_be_deleted_there() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (trash, root) = test_trash("cross-delete");
+        let drive = Path::new("/dev/shm").join(format!("rf-freedesktop-trash-cross-delete-{}", std::process::id()));
+        let _ = remove_folder(&drive);
+        if running_as_root() || fs::create_dir_all(&drive).is_err() || fs::metadata(&drive).unwrap().dev() == fs::metadata(&root).unwrap().dev() {
+            return;
+        }
+        let mode = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        // a folder with a read-only one in it goes to the trash, as it does on one drive, and comes back
+        let module = drive.join("module");
+        write_file(&module.join("a.go"), "package a");
+        write_file(&module.join("sub/b.go"), "package b");
+        mode(&module.join("sub"), 0o555);
+        trash.trash(std::slice::from_ref(&module)).pop().unwrap().1.unwrap();
+        assert!(!module.exists());
+        trash.restore(&trash.list().unwrap()).pop().unwrap().1.unwrap();
+        assert_eq!(fs::read(module.join("sub/b.go")).unwrap(), b"package b");
+        assert!(trash.list().unwrap().is_empty());
+        // one whose files can be deleted and that cannot itself: the trash has the files, so it lists them
+        let kept = drive.join("project");
+        write_file(&kept.join("notes.txt"), "text");
+        let file = drive.join("letter.txt");
+        write_file(&file, "text");
+        mode(&drive, 0o555);
+        let e = trash.trash(std::slice::from_ref(&kept)).pop().unwrap().1.unwrap_err();
+        assert!(e.to_string().contains("still on its drive"), "{e}");
+        let listed = trash.list().unwrap();
+        assert_eq!(listed.iter().map(|i| i.original_path.clone()).collect::<Vec<_>>(), [kept]);
+        assert_eq!(fs::read(listed[0].trashed_path.join("notes.txt")).unwrap(), b"text");
+        // a file that cannot be deleted is still at its place, so the trash keeps no copy of it
+        let e = trash.trash(std::slice::from_ref(&file)).pop().unwrap().1.unwrap_err();
+        assert!(!e.to_string().contains("in the trash"), "{e}");
+        assert_eq!(fs::read(&file).unwrap(), b"text");
+        assert_eq!(trash.list().unwrap().len(), 1);
+        assert_eq!(fs::read_dir(trash.files_dir()).unwrap().count(), 1);
+        let _ = remove_folder(&drive);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

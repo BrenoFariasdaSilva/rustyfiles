@@ -275,7 +275,7 @@ pub fn icon_ext(e: &Entry) -> &str {
 pub const KNOWN_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "ico", "heic", "heif", "hif", "avif", "svg", "svghmi", "psd", "psb", "pdd", "raw", "cr2", "cr3",
     "nef", "arw", "dng", "jfif", "exr", "hdr", "tga", "qoi", "jxl", "jxr", "wdp", "mp4", "mov", "mkv", "avi", "wmv", "webm", "m4v", "mpg", "mpeg",
-    "flv", "mxf", "braw", "r3d", "m2ts", "mts", "3gp", "prproj", "aep", "drp", "mp3", "wav", "flac", "aac", "ogg", "m4a", "wma",
+    "flv", "mxf", "braw", "r3d", "m2ts", "mts", "3gp", "lrf", "prproj", "aep", "drp", "mp3", "wav", "flac", "aac", "ogg", "m4a", "wma",
     "opus", "aiff", "aif", "mid", "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso", "img", "vhd",
     "vhdx", "rs", "c", "h", "cpp", "hpp", "cs", "js", "jsx", "ts", "tsx", "py", "go", "java", "kt", "swift", "rb", "php", "html",
     "htm", "css", "scss", "json", "toml", "yaml", "yml", "xml", "sh", "ps1", "bat", "cmd", "lua", "sql", "vue", "svelte",
@@ -292,8 +292,9 @@ pub fn category_for_ext(ext: &str) -> Category {
         // (JPEG XL, JPEG XR: pictured by the shell when a codec for them is installed, as jxl-winthumb is: issue 179)
         | "jxl" | "jxr" | "wdp" => Image,
         // .ts is TypeScript far more often than an MPEG transport stream (issue 2237); Quick Look still probes the header for 0x47 sync bytes.
+        // .lrf is the small MP4 copy a DJI camera keeps beside each video (discussion 6370).
         "mp4" | "mov" | "mkv" | "avi" | "wmv" | "webm" | "m4v" | "mpg" | "mpeg" | "flv" | "mxf" | "braw"
-        | "r3d" | "m2ts" | "mts" | "3gp" | "prproj" | "aep" | "drp" => Video,
+        | "r3d" | "m2ts" | "mts" | "3gp" | "lrf" | "prproj" | "aep" | "drp" => Video,
         "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" | "aiff" | "aif" | "mid" => Audio,
         "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "cab" | "iso" | "img" | "vhd"
         | "vhdx" => Archive,
@@ -475,5 +476,6 @@ mod category_tests {
     fn ts_is_code_by_extension() {
         assert_eq!(category_for_ext("ts"), Category::Code);
         assert_eq!(category_for_ext("m2ts"), Category::Video);
+        assert_eq!(category_for_ext("lrf"), Category::Video, "a DJI camera's small copy (discussion 6370)");
     }
 }

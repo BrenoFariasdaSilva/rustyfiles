@@ -107,6 +107,19 @@ fn item_of(me: &Me, cmd: ItemCmd, paths: &[PathBuf], cx: &App) -> Item {
     }
 }
 
+/// "Run as administrator" as the side button of Open, as a file window's menu has it. WHY: on the desktop, where most program
+/// shortcuts are, it was only under "Show more options" (a Discord report, 2027-01-01).
+fn run_as_admin_beside(open: Item, program: PathBuf) -> Item {
+    open.side(L::ShieldCheck, t!("Yönetici olarak çalıştır"), true, move |_, _| {
+        let p = program.clone();
+        rf_win::sta::run(move |owner| {
+            if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &ShellTarget::One(p), "runas", cursor()) {
+                log::warn!("desktop runas: {e:#}");
+            }
+        });
+    })
+}
+
 fn cursor() -> (i32, i32) {
     let mut pt = POINT::default();
     unsafe {
@@ -306,12 +319,19 @@ impl DesktopView {
         let archives = ids.iter().all(|i| self.item(i).is_some_and(|it| rf_archive::is_supported(std::path::Path::new(&it.name))));
         let image = single && self.item(&ids[0]).is_some_and(|it| rf_win::fileactions::is_image(std::path::Path::new(&it.name)));
         let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, archives, image, dock_pin, start_pin, ferry: crate::ferry::running(cx) };
+        let as_admin = self.admin_program(&ids);
         let items: Vec<Item> = item_menu(&kinds, ctx)
             .into_iter()
             .map(|row| match row {
                 Row::Sep => Item::Separator,
                 Row::More => Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None },
-                Row::Cmd(cmd, enabled) => item_of(&me, cmd, &self.paths_of(&ids), cx).enabled(enabled),
+                Row::Cmd(cmd, enabled) => {
+                    let row = item_of(&me, cmd, &self.paths_of(&ids), cx).enabled(enabled);
+                    match (cmd, &as_admin) {
+                        (ItemCmd::Open, Some(p)) => run_as_admin_beside(row, p.clone()),
+                        _ => row,
+                    }
+                }
             })
             .collect();
         let q = item_quick(&kinds, ctx);
@@ -334,6 +354,15 @@ impl DesktopView {
                 view.update(cx, |m, cx| m.set_pending("more", none, cx));
             }
         }
+    }
+
+    /// The one selected program, or shortcut to a program, that can be started as administrator.
+    fn admin_program(&self, ids: &[ItemId]) -> Option<PathBuf> {
+        let [id] = ids else { return None };
+        if self.item(id).is_none_or(|it| it.is_dir || it.is_virtual()) {
+            return None;
+        }
+        self.path_of(id).filter(|p| rf_win::fileactions::is_runnable(p) || rf_win::fileactions::is_program_shortcut(p))
     }
 
     /// The second menu of the classic menu's Ferry row: the devices nearby and Ferry's settings (issue 8104).
@@ -370,9 +399,22 @@ impl DesktopView {
         Pending::Ready(Rc::new(vec![Item::action(why, MenuIcon::None, |_, _| {}).enabled(false)]))
     }
 
+    /// Opens the menu of the empty desktop. The right click that brings the desktop to the front opens it too, so after a delete the
+    /// menu waits until the bin was looked at: it offered to undo a delete whose files were gone (issue 7819). A drive that is slow to
+    /// answer holds it up for a moment only.
+    pub(super) fn show_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(look) = crate::undo::forgetting_emptied(cx) else { return self.open_background_menu(window, cx) };
+        let limit = cx.background_executor().timer(std::time::Duration::from_millis(150));
+        cx.spawn_in(window, async move |this, cx| {
+            futures::future::select(look, limit).await;
+            let _ = this.update_in(cx, |v, window, cx| v.open_background_menu(window, cx));
+        })
+        .detach();
+    }
+
     /// The menu of the empty desktop, at the pointer. WHICH commands it holds, and in which groups, is `menu_plan::background_menu`'s
     /// (tested; it follows Windows 11's own menu); this draws them.
-    pub(super) fn show_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
         let read_only = self.read_only();
         let (size, room, sort, align, auto) = {
@@ -402,8 +444,8 @@ impl DesktopView {
             if let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) {
                 let pt = cursor();
                 let extra = vec![
-                    ExtraItem { id: DESKTOP_MENU_REFRESH, label: t!("Yenile\tCtrl+R").into(), enabled: true },
-                    ExtraItem { id: DESKTOP_MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: ctx.clipboard_files },
+                    ExtraItem { id: DESKTOP_MENU_REFRESH, label: crate::keymap_editor::native_label(t!("Yenile\tCtrl+R"), "Ctrl+R", cx), enabled: true },
+                    ExtraItem { id: DESKTOP_MENU_PASTE, label: crate::keymap_editor::native_label(t!("Yapıştır\tCtrl+V"), "Ctrl+V", cx), enabled: ctx.clipboard_files },
                     ExtraItem { id: DESKTOP_MENU_DISPLAY, label: t!("Görüntü ayarları").into(), enabled: true },
                     ExtraItem { id: DESKTOP_MENU_PERSONALIZE, label: t!("Kişiselleştir").into(), enabled: true },
                     ExtraItem { id: DESKTOP_MENU_OPEN_IN_RF, label: t!("rustyfiles'ta aç").into(), enabled: true },

@@ -54,6 +54,7 @@ pub struct SearchStats {
 
 // the matching itself is shared with the Linux build, which has no FindFirstFileExW to walk with
 mod matcher;
+pub(crate) use matcher::contains_ascii_lower;
 pub use matcher::Matcher;
 
 /// Match recent paths by the same filename rules as indexed results.

@@ -2,6 +2,7 @@
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, RgbaImage};
@@ -252,14 +253,19 @@ fn decode_limits() -> image::Limits {
     image::Limits::default()
 }
 
+/// One frame as it is shown, and its time as the file says it (ms): a viewer and the converter each have their own rule for a time too
+/// short to be meant.
+fn frame_of(f: image::Frame, max_side: u32) -> (Bgra, u32) {
+    let (n, d) = f.delay().numer_denom_ms();
+    let ms = if d == 0 { 100 } else { n / d };
+    (to_bgra(shrink(f.into_buffer(), max_side)), ms)
+}
+
 fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec<(Bgra, u32)>> {
     let mut out = Vec::new();
     let mut kept = 0usize;
     for f in frames {
-        let f = f?;
-        let (n, d) = f.delay().numer_denom_ms();
-        let ms = if d == 0 { 100 } else { (n / d).max(20) };
-        let frame = to_bgra(shrink(f.into_buffer(), max_side));
+        let (frame, ms) = frame_of(f?, max_side);
         kept = kept.saturating_add(frame.data.len());
         out.push((frame, ms));
         if out.len() >= MAX_FRAMES || kept >= MAX_FRAME_BYTES {
@@ -271,32 +277,121 @@ fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec
 
 /// Animasyonlu GIF / APNG / WebP: birden çok kare varsa onları döner.
 fn animated(bytes: &[u8], format: image::ImageFormat, max_side: u32) -> Option<Vec<(Bgra, u32)>> {
-    use image::ImageDecoder;
+    let frames = frames_of(animation_frames(Cursor::new(bytes), format)?, max_side).ok()?;
+    (frames.len() > 1).then_some(frames)
+}
+
+/// The frames of a GIF, an animated PNG or an animated WebP, each decoded when it is asked for; `None` for any other picture.
+fn animation_frames<'a>(r: impl std::io::BufRead + Seek + 'a, format: image::ImageFormat) -> Option<image::Frames<'a>> {
     use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
-    let frames = match format {
+    match format {
         image::ImageFormat::Gif => {
-            let mut d = GifDecoder::new(Cursor::new(bytes)).ok()?;
+            let mut d = GifDecoder::new(r).ok()?;
             d.set_limits(decode_limits()).ok()?;
-            frames_of(d.into_frames(), max_side).ok()?
+            Some(d.into_frames())
         }
         image::ImageFormat::Png => {
-            let d = PngDecoder::with_limits(Cursor::new(bytes), decode_limits()).ok()?;
+            let d = PngDecoder::with_limits(r, decode_limits()).ok()?;
             if !d.is_apng().ok()? {
                 return None;
             }
-            frames_of(d.apng().ok()?.into_frames(), max_side).ok()?
+            Some(d.apng().ok()?.into_frames())
         }
         image::ImageFormat::WebP => {
-            let mut d = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            let mut d = WebPDecoder::new(r).ok()?;
             if !d.has_animation() {
                 return None;
             }
             d.set_limits(decode_limits()).ok()?;
-            frames_of(d.into_frames(), max_side).ok()?
+            Some(d.into_frames())
         }
-        _ => return None,
+        _ => None,
+    }
+}
+
+/// How many pictures a GIF holds, counted by going from block to block: none is decoded. `None` when the file ends early or something
+/// else than a block stands where one should.
+fn gif_frames(bytes: &[u8]) -> Option<usize> {
+    // (the colours after a header whose flags these are)
+    let colours = |flags: u8| if flags & 0x80 != 0 { 3 << ((flags & 7) + 1) } else { 0 };
+    let mut at = 13 + colours(*bytes.get(10)?);
+    let mut count = 0;
+    loop {
+        at += match bytes.get(at)? {
+            // a picture: its place and size, flags, colours of its own, the code size
+            0x2c => {
+                count += 1;
+                11 + colours(*bytes.get(at + 9)?)
+            }
+            // an extension: its kind
+            0x21 => 2,
+            0x3b => return Some(count),
+            _ => return None,
+        };
+        // the data of both: pieces of up to 255 bytes, each after its length, up to one of length 0
+        loop {
+            let len = usize::from(*bytes.get(at)?);
+            at += 1 + len;
+            if len == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// How many frames an animation holds, counted by going from chunk to chunk: none is decoded, and no number in the file is taken at
+/// its word. 0 when that cannot be told.
+fn frames_inside(bytes: &[u8], format: image::ImageFormat) -> usize {
+    // (a chunk: in WebP its name, its size and the data padded to an even size; in PNG its size, its name, the data and a checksum)
+    let (mut at, name_at, size_at, frame) = match format {
+        image::ImageFormat::WebP => (12, 0, 4, b"ANMF"),
+        image::ImageFormat::Png => (8, 4, 0, b"fcTL"),
+        image::ImageFormat::Gif => return gif_frames(bytes).unwrap_or(0),
+        _ => return 0,
     };
-    (frames.len() > 1).then_some(frames)
+    let mut count = 0;
+    while let Some(head) = bytes.get(at..).and_then(|b| b.first_chunk::<8>()) {
+        count += usize::from(&head[name_at..name_at + 4] == frame);
+        let size = [head[size_at], head[size_at + 1], head[size_at + 2], head[size_at + 3]];
+        let data = if name_at == 0 { (u32::from_le_bytes(size) as usize).next_multiple_of(2) } else { u32::from_be_bytes(size) as usize + 4 };
+        at += 8 + data;
+    }
+    count
+}
+
+/// A GIF, an animated PNG or an animated WebP for a player that takes the frames one by one ([`decode_full`] decodes them all before
+/// it gives the first).
+pub struct Animation {
+    bytes: Arc<[u8]>,
+    format: image::ImageFormat,
+}
+
+impl Animation {
+    /// `None` for a picture that does not move (told by its header, before the file is read) and for one that cannot be read. A GIF
+    /// says nowhere how many frames it has: one with a single frame is an `Animation` too.
+    pub fn open(path: &Path) -> Option<Self> {
+        let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+        let mut head = Vec::new();
+        file.by_ref().take(16).read_to_end(&mut head).ok()?;
+        let format = image::guess_format(&head).ok()?;
+        if !matches!(format, image::ImageFormat::Gif | image::ImageFormat::Png | image::ImageFormat::WebP) {
+            return None;
+        }
+        file.seek(SeekFrom::Start(0)).ok()?;
+        animation_frames(file, format)?;
+        Some(Self { bytes: std::fs::read(path).ok()?.into(), format })
+    }
+
+    /// How many frames it seems to have, without decoding one; 0 when that is not known. One that is broken gives fewer.
+    pub fn expected(&self) -> usize {
+        frames_inside(&self.bytes, self.format)
+    }
+
+    /// The frames from the first one on, each with its time (ms). A frame that cannot be decoded ends them.
+    pub fn frames(&self, max_side: u32) -> impl Iterator<Item = (Bgra, u32)> + use<> {
+        let frames = animation_frames(Cursor::new(self.bytes.clone()), self.format);
+        frames.into_iter().flatten().map_while(move |f| Some(frame_of(f.ok()?, max_side)))
+    }
 }
 
 fn with_image_crate(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
@@ -312,6 +407,43 @@ fn with_image_crate_oriented(
     with_image_crate_frames(bytes, max_side, default_orientation, resize, true, false)
 }
 
+fn png16_resize_fits(w: u32, h: u32, nw: u32, nh: u32) -> bool {
+    let bytes = |width, height, pixel_bytes| {
+        (u64::from(width) * u64::from(height)).saturating_mul(pixel_bytes)
+    };
+    let mut limits = decode_limits();
+    limits.reserve(bytes(w, h, 6)).is_ok()
+        && limits.reserve(bytes(w, nh, 16)).is_ok()
+        && limits.reserve(bytes(nw, nh, 6)).is_ok()
+}
+
+// Keep an RGB PNG's 16-bit samples through the preview fit and ICC transform.
+fn tagged_png16(img: &DynamicImage, max_side: u32, profile: &[u8]) -> Option<RgbaImage> {
+    if !(128..=4 << 20).contains(&profile.len()) || &profile[16..20] != b"RGB "
+        || crate::pane_picture::is_windows_srgb_profile(profile)
+    {
+        return None;
+    }
+    let src = img.as_rgb16()?;
+    let (w, h) = (img.width(), img.height());
+    let (nw, nh) = fit(w, h, max_side);
+    let fitted;
+    let pixels = if (nw, nh) == (w, h) {
+        src
+    } else {
+        // The fast resizer in this build supports only 8-bit RGBA.
+        // The 16-bit resizer holds a four-channel floating-point intermediate.
+        // Keep the existing preview path if that allocation would exceed the image budget.
+        if !png16_resize_fits(w, h, nw, nh) { return None; }
+        fitted = image::imageops::resize(src, nw, nh, image::imageops::FilterType::Triangle);
+        &fitted
+    };
+    // WIC expects native little-endian samples. Every u16 byte is valid as a u8.
+    let (_, bytes, _) = unsafe { pixels.as_raw().as_slice().align_to::<u8>() };
+    let rgba = crate::pane_picture::profile_to_srgb(profile, nw, nh, bytes, 16)?;
+    RgbaImage::from_raw(nw, nh, rgba)
+}
+
 /// [`with_image_crate_oriented`]; with `animate` false an animation gives its first frame alone and no other is decoded (a
 /// thumbnail shows one picture).
 fn with_image_crate_frames(
@@ -320,7 +452,7 @@ fn with_image_crate_frames(
     default_orientation: u8,
     resize: fn(RgbaImage, u32) -> RgbaImage,
     animate: bool,
-    manage_jpeg: bool,
+    manage_colour: bool,
 ) -> anyhow::Result<Decoded> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     reader.limits(decode_limits());
@@ -337,14 +469,19 @@ fn with_image_crate_frames(
     }
     let mut dec = reader.into_decoder()?;
     let (orientation, exif, adobe) = dec.exif_metadata().ok().flatten().map(|r| exif_fields(&r, default_orientation)).unwrap_or((default_orientation, Vec::new(), false));
-    // DirectLook decodes JPEGs here, bypassing the pane's colour transform (#2171).
-    let managed = manage_jpeg && format == image::ImageFormat::Jpeg && dec.color_type() == image::ColorType::Rgb8;
-    let profile = if managed { dec.icc_profile().ok().flatten() } else { None };
+    // DirectLook decodes JPEGs and PNGs here, bypassing the pane's colour transform (#2171).
+    let managed = manage_colour && format == image::ImageFormat::Jpeg && dec.color_type() == image::ColorType::Rgb8;
+    let managed_png16 = manage_colour && format == image::ImageFormat::Png && dec.color_type() == image::ColorType::Rgb16;
+    let managed_png8 = manage_colour && format == image::ImageFormat::Png && matches!(dec.color_type(), image::ColorType::Rgb8 | image::ColorType::Rgba8);
+    let profile = if managed || managed_png16 || managed_png8 { dec.icc_profile().ok().flatten() } else { None };
     // (`from_decoder` sets the whole picture's memory aside from the header's numbers and asks no limit, which only
     // `ImageReader::decode` does: a 54-byte BMP could ask for terabytes, and the program ended; reported privately)
     decode_limits().reserve(dec.total_bytes())?;
     let img = orient(DynamicImage::from_decoder(dec)?, orientation);
     let (width, height) = (img.width(), img.height());
+    if managed_png16 && let Some(fitted) = profile.as_deref().and_then(|p| tagged_png16(&img, max_side, p)) {
+        return Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(fitted), 0)], orientation, exif, width, height });
+    }
     let linear = matches!(format, image::ImageFormat::OpenExr | image::ImageFormat::Hdr);
     let mut whole = if linear { linear_to_srgb(img) } else { rgba8(img) };
     // Some programs write a TGA with a fourth byte that they leave at 0: a picture nobody could see is not what they meant.
@@ -354,7 +491,16 @@ fn with_image_crate_frames(
     let mut fitted = resize(whole, max_side);
     if managed && adobe && profile.is_none() {
         adobe_to_srgb(&mut fitted);
-    } else if let Some(profile) = profile.filter(|p| p.get(16..20) == Some(b"RGB ")) {
+    } else if managed_png8 && let Some(profile) = profile.as_deref().filter(|p| !crate::pane_picture::is_windows_srgb_profile(p)) {
+        // (the transform takes no alpha: each pixel keeps its own)
+        let (w, h) = fitted.dimensions();
+        let rgb: Vec<u8> = fitted.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        if let Some(pixels) = crate::pane_picture::profile_to_srgb(profile, w, h, &rgb, 8) {
+            for (to, from) in fitted.pixels_mut().zip(pixels.chunks_exact(4)) {
+                to.0[..3].copy_from_slice(&from[..3]);
+            }
+        }
+    } else if managed && let Some(profile) = profile.filter(|p| p.get(16..20) == Some(b"RGB ")) {
         // Only transform the fitted pixels. A broken profile still leaves a usable picture.
         let (w, h) = fitted.dimensions();
         let rgb = DynamicImage::ImageRgba8(fitted).into_rgb8();
@@ -451,6 +597,11 @@ fn tiff(path: &Path, max_side: u32) -> Option<Decoded> {
 
 /// Windows Imaging Component: kurulu codec'ler (HEIC, AVIF, JXL, JPEG XR, kamera RAW…).
 fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+    // (WIC finds one of the three planes of such a file: a red picture, issue 5334)
+    if let Some(b) = super::avif_rgb::decode(path) {
+        let (width, height) = (b.width, b.height);
+        return Ok(Decoded { source: DecodedSource::WindowsCodec, frames: vec![(super::avif_rgb::within(b, max_side), 0)], orientation: 1, exif: Vec::new(), width, height });
+    }
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -536,11 +687,70 @@ fn read_at(file: &mut std::fs::File, offset: u64, bytes: &mut [u8]) -> std::io::
     file.read_exact(bytes)
 }
 
+/// The entries of one directory as tag and kind and count and the four value bytes read as a number.
+/// A short value sits in those bytes. A long value is named by the offset in those bytes.
+fn ifd_entries(file: &mut std::fs::File, offset: u32, little: bool) -> Option<Vec<(u16, u16, u32, u32)>> {
+    let word = |b: &[u8]| if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) };
+    let long = |b: &[u8]| {
+        let bytes = [b[0], b[1], b[2], b[3]];
+        if little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) }
+    };
+    let mut count = [0; 2];
+    read_at(file, u64::from(offset), &mut count).ok()?;
+    let count = usize::from(word(&count));
+    if count > 1024 {
+        return None;
+    }
+    let mut entries = vec![0; count * 12];
+    read_at(file, u64::from(offset) + 2, &mut entries).ok()?;
+    Some(entries.chunks_exact(12).map(|entry| (word(entry), word(&entry[2..]), long(&entry[4..]), long(&entry[8..]))).collect())
+}
+
+/// The large preview an Olympus or OM System camera names in its maker note (#8512).
+/// CameraSettings holds a valid flag and the preview start and length. The start counts
+/// from the first byte of the maker note in the newer notes and from the file start in
+/// the oldest one. The maker note names its own byte order in the newer notes.
+fn olympus_preview(file: &mut std::fs::File, maker: (u32, u32), file_little: bool) -> Option<(u32, u32)> {
+    let mut head = [0; 16];
+    read_at(file, u64::from(maker.0), &mut head).ok()?;
+    let order = |bytes: &[u8]| match bytes {
+        b"II" => Some(true),
+        b"MM" => Some(false),
+        _ => None,
+    };
+    let (base, directory, little) = if head.starts_with(b"OLYMPUS\0") {
+        (maker.0, maker.0.checked_add(12)?, order(&head[8..10])?)
+    } else if head.starts_with(b"OM SYSTEM\0\0\0") {
+        (maker.0, maker.0.checked_add(16)?, order(&head[12..14])?)
+    } else if head.starts_with(b"OLYMP\0") {
+        (0, maker.0.checked_add(8)?, file_little)
+    } else {
+        return None;
+    };
+    let settings = ifd_entries(file, directory, little)?
+        .into_iter()
+        .find(|(tag, kind, count, _)| *tag == 0x2020 && matches!(kind, 4 | 13) && *count == 1)
+        .map(|(_, _, _, value)| base.checked_add(value))??;
+    let (mut valid, mut start, mut len) = (0, 0, 0);
+    for (tag, kind, count, value) in ifd_entries(file, settings, little)? {
+        if kind == 4 && count == 1 {
+            match tag {
+                0x0100 => valid = value,
+                0x0101 => start = value,
+                0x0102 => len = value,
+                _ => {}
+            }
+        }
+    }
+    if valid == 1 && start != 0 && len != 0 { Some((base.checked_add(start)?, len)) } else { None }
+}
+
 /// Read only the TIFF directories that can describe a standalone preview JPEG.
 fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u32, u32)>, Option<u8>)> {
+    // An Olympus ORF is a TIFF container with its own magic in place of 42 (#8512).
     let little = match &header[..4] {
-        b"II\x2a\0" | b"II\x55\0" => true,
-        b"MM\0\x2a" => false,
+        b"II\x2a\0" | b"II\x55\0" | b"IIRO" | b"IIRS" => true,
+        b"MM\0\x2a" | b"MMOR" => false,
         _ => return None,
     };
     let word = |b: &[u8]| {
@@ -553,6 +763,7 @@ fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u3
     let mut directories = vec![long(&header[4..])];
     let mut previews = Vec::new();
     let mut orientation = None;
+    let mut maker_note = None;
     for index in 0..16 {
         let Some(&offset) = directories.get(index) else {
             break;
@@ -584,6 +795,9 @@ fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u3
                 if read_at(file, u64::from(long(data)), &mut offsets).is_ok() {
                     directories.extend(offsets.chunks_exact(4).map(long));
                 }
+            } else if tag == 37500 && kind == 7 && len > 4 {
+                // The maker note in the Exif directory names the Olympus preview (#8512).
+                maker_note = Some((long(data), len));
             } else if len == 1 {
                 let value = match kind {
                     3 => u32::from(word(data)),
@@ -597,6 +811,7 @@ fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u3
                     274 if index == 0 && (1..=8).contains(&value) => orientation = Some(value as u8),
                     279 => strip_len = value,
                     330 => directories.push(value),
+                    34665 => directories.push(value),
                     513 => jpeg = value,
                     514 => jpeg_len = value,
                     _ => {}
@@ -615,6 +830,11 @@ fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u3
         if next != 0 {
             directories.push(next);
         }
+    }
+    if let Some(maker) = maker_note
+        && let Some(preview) = olympus_preview(file, maker, little)
+    {
+        previews.push(preview);
     }
     Some((previews, orientation))
 }
@@ -1138,7 +1358,7 @@ fn decode_full_with_orientation(
     // WIC opened it again and allocated the full decoded frame.
     let native = shell_fallback.is_some() && matches!(ext.as_str(), "jxl" | "heic" | "heif" | "hif")
         && std::fs::File::open(path).is_ok_and(|f| native_photo_header(&ext, f));
-    let bytes = if native { Vec::new() } else {
+    let mut bytes = if native { Vec::new() } else {
         std::fs::read(path).with_context(|| path.display().to_string())?
     };
     if is_svg(&ext) {
@@ -1156,6 +1376,10 @@ fn decode_full_with_orientation(
         }
     }
     if !raw {
+        // (Windows' codec opens the file itself: only the Photoshop reader below still needs these bytes, issue 8952)
+        if ext != "psd" && ext != "psb" {
+            bytes = Vec::new();
+        }
         if let Ok(d) = wic(path, max_side) {
             return Ok(d);
         }
@@ -1374,6 +1598,65 @@ mod tests {
     }
 
     #[test]
+    fn the_frames_of_an_animation_are_counted_without_decoding() {
+        use image::ImageFormat::{Png, WebP};
+        let webp = |chunks: &[(&[u8; 4], u32, usize)]| {
+            let mut b = b"RIFF\0\0\0\0WEBP".to_vec();
+            for (name, size, data) in chunks {
+                b.extend_from_slice(*name);
+                b.extend_from_slice(&size.to_le_bytes());
+                b.extend(vec![0; *data]);
+            }
+            b
+        };
+        let film = webp(&[(b"VP8X", 10, 10), (b"ANMF", 5, 6), (b"ANMF", 4, 4), (b"EXIF", 2, 2)]);
+        assert_eq!(super::frames_inside(&film, WebP), 2, "an odd size is padded");
+        assert_eq!(super::frames_inside(&webp(&[(b"ANMF", u32::MAX, 0), (b"ANMF", 4, 4)]), WebP), 1, "a size past the end ends it");
+        assert_eq!(super::frames_inside(b"RIFF", WebP), 0);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (name, size) in [(b"acTL", 8u32), (b"fcTL", 26), (b"IDAT", 3), (b"fcTL", 26), (b"fdAT", 7), (b"IEND", 0)] {
+            png.extend_from_slice(&size.to_be_bytes());
+            png.extend_from_slice(name);
+            png.extend(vec![0xff; size as usize + 4]);
+        }
+        assert_eq!(super::frames_inside(&png, Png), 2, "not the number in acTL");
+    }
+
+    #[test]
+    fn the_pictures_of_a_gif_are_counted_without_decoding() {
+        let count = |b: &[u8]| super::frames_inside(b, image::ImageFormat::Gif);
+        let film = std::fs::read(data("look/anim.gif")).unwrap();
+        assert_eq!(count(&film), 3);
+        assert_eq!(count(&std::fs::read(data("look/a.gif")).unwrap()), 1);
+        for end in 0..film.len() {
+            assert_eq!(count(&film[..end]), 0, "cut after {end} bytes");
+        }
+        // two pictures, the second with colours of its own; an extension between them
+        let mut made = b"GIF89a\x01\0\x01\0\0\0\0".to_vec();
+        made.extend_from_slice(b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0");
+        made.extend_from_slice(b"\x21\xf9\x04\0\0\0\0\0");
+        made.extend_from_slice(b"\x2c\0\0\0\0\x01\0\x01\0\x80\x3b\x3b\x3b\x3b\x3b\x3b\x02\x02\x44\x01\0\x3b");
+        assert_eq!(count(&made), 2);
+        made[28] = 0x55;
+        assert_eq!(count(&made), 0, "no block starts like that");
+    }
+
+    #[test]
+    fn an_animation_gives_the_same_frames_one_by_one() {
+        let whole = decode_full(&data("look/anim.gif"), 4096).unwrap().frames;
+        let film = super::Animation::open(&data("look/anim.gif")).unwrap();
+        // (twice: a long film is read again for every round)
+        for _ in 0..2 {
+            let frames: Vec<_> = film.frames(4096).collect();
+            assert_eq!(frames.len(), whole.len());
+            assert!(frames.iter().zip(&whole).all(|(a, b)| a.0.data == b.0.data && a.1 == b.1));
+        }
+        for still in ["look/a.png", "look/a.webp", "look/rot6.jpg", "look/missing.gif"] {
+            assert!(super::Animation::open(&data(still)).is_none(), "{still}");
+        }
+    }
+
+    #[test]
     fn exif_orientation_read() {
         let d = decode_full(&data("look/rot6.jpg"), 4096).unwrap();
         assert_eq!(d.orientation, 6);
@@ -1436,6 +1719,53 @@ mod tests {
         assert_eq!(decoded.source, DecodedSource::EmbeddedJpeg);
         assert_eq!((decoded.width, decoded.height, decoded.orientation), (800, 1200, 6));
         assert_eq!((decoded.frames[0].0.width, decoded.frames[0].0.height), (683, 1024));
+    }
+
+    #[test]
+    fn orf_preview_comes_from_the_maker_note() {
+        let path = std::env::temp_dir().join(format!("rf-orf-preview-{}.orf", std::process::id()));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&vec![64; 1600 * 1200 * 3], 1600, 1200, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        // The first directory names the Exif directory and the Exif directory names the
+        // maker note. CameraSettings in the maker note names the preview from the first
+        // byte of the maker note. The preview itself sits right after those directories.
+        let mut bytes = b"IIRO\x08\0\0\0".to_vec();
+        let entry = |bytes: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: u32| {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(kind.to_le_bytes());
+            bytes.extend(count.to_le_bytes());
+            bytes.extend(value.to_le_bytes());
+        };
+        bytes.extend(2_u16.to_le_bytes());
+        entry(&mut bytes, 274, 3, 1, 6);
+        entry(&mut bytes, 34665, 4, 1, 38);
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        entry(&mut bytes, 37500, 7, 72 + jpeg.len() as u32, 56);
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(b"OLYMPUS\0II\x03\0");
+        bytes.extend(1_u16.to_le_bytes());
+        entry(&mut bytes, 0x2020, 13, 1, 30);
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(3_u16.to_le_bytes());
+        entry(&mut bytes, 0x0100, 4, 1, 1);
+        entry(&mut bytes, 0x0101, 4, 1, 72);
+        entry(&mut bytes, 0x0102, 4, 1, jpeg.len() as u32);
+        bytes.extend(0_u32.to_le_bytes());
+        assert_eq!(bytes.len(), 128);
+        bytes.extend_from_slice(&jpeg);
+        std::fs::write(&path, &bytes).unwrap();
+        let decoded = decode_raw_preview(&path, 1024).unwrap();
+        assert_eq!(decoded.source, DecodedSource::EmbeddedJpeg);
+        assert_eq!((decoded.width, decoded.height, decoded.orientation), (1200, 1600, 6));
+        // A preview the camera marks as not valid is left alone.
+        bytes[96] = 0;
+        std::fs::write(&path, &bytes).unwrap();
+        let rejected = decode_raw_preview(&path, 1024);
+        std::fs::remove_file(path).unwrap();
+        assert!(rejected.is_none());
     }
 
     #[test]
@@ -1604,6 +1934,101 @@ mod tests {
         assert!(embedded.frames[0].0.data[2].abs_diff(188) <= 2);
         let unconverted = raw_embedded_jpeg(&bytes, 8, 6, false).unwrap();
         assert!(unconverted.frames[0].0.data[2].abs_diff(128) <= 1);
+    }
+
+    /// Issue 2171: an 8-bit PNG's profile was passed over; its transparency stays as it is.
+    #[test]
+    fn directlook_converts_8_bit_pngs_and_keeps_their_alpha() {
+        use image::ImageEncoder;
+        let source = png::Decoder::new(Cursor::new(include_bytes!("../../tests/data/linear16.png"))).read_info().unwrap();
+        let profile = source.info().icc_profile.as_ref().unwrap().to_vec();
+        for (format, pixel) in [(image::ExtendedColorType::Rgb8, &[128u8, 128, 128][..]), (image::ExtendedColorType::Rgba8, &[128, 128, 128, 90][..])] {
+            let encode = |tagged: bool| {
+                let mut bytes = Vec::new();
+                let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+                if tagged {
+                    encoder.set_icc_profile(profile.clone()).unwrap();
+                }
+                encoder.write_image(&pixel.repeat(16 * 8), 16, 8, format).unwrap();
+                with_image_crate(&bytes, 16).unwrap().frames[0].0.data.clone()
+            };
+            let (tagged, plain) = (encode(true), encode(false));
+            assert_ne!(tagged[..3], plain[..3]);
+            assert!(tagged.chunks_exact(4).zip(plain.chunks_exact(4)).all(|(t, p)| t[3] == p[3] && t[..3] == tagged[..3]));
+        }
+    }
+
+    #[test]
+    fn directlook_converts_16_bit_pngs_without_losing_shadow_detail() {
+        use image::ImageEncoder;
+        let source = png::Decoder::new(Cursor::new(include_bytes!("../../tests/data/linear16.png"))).read_info().unwrap();
+        let profile = source.info().icc_profile.as_ref().unwrap().to_vec();
+        let encode = |alpha, tagged| {
+            let mut bytes = Vec::new();
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+            if tagged {
+                encoder.set_icc_profile(profile.clone()).unwrap();
+            }
+            // Most of a step below the first nonzero byte. In linear light the raw 16-bit value
+            // still gives a nonzero sRGB byte, while half light gives 188.
+            let rgb = if alpha { vec![100u16, 32768, 32768, 32768] } else { vec![100, 32768, 32768] };
+            let bytes16 = rgb.into_iter().flat_map(u16::to_ne_bytes).collect::<Vec<_>>().repeat(16 * 8);
+            let format = if alpha { image::ExtendedColorType::Rgba16 } else { image::ExtendedColorType::Rgb16 };
+            encoder.write_image(&bytes16, 16, 8, format).unwrap();
+            bytes
+        };
+        for alpha in [false, true] {
+            let tagged = encode(alpha, true);
+            let untagged = encode(alpha, false);
+            for max_side in [16, 8] {
+                let d = with_image_crate(&tagged, max_side).unwrap();
+                let frame = &d.frames[0].0;
+                let expected_alpha = if alpha { 128 } else { 255 };
+                assert_eq!((d.width, d.height, frame.width, frame.height), (16, 8, max_side, max_side / 2));
+                let original = with_image_crate_oriented(&tagged, max_side, 1, shrink).unwrap();
+                if alpha {
+                    assert_eq!(frame.data, original.frames[0].0.data);
+                } else {
+                    let invalid = frame.data.chunks_exact(4).find(|p| p[0].abs_diff(188) > 2
+                        || p[1].abs_diff(188) > 2 || p[2].abs_diff(5) > 2 || p[3] != expected_alpha);
+                    assert!(invalid.is_none(), "fit={max_side}: {invalid:?}");
+                }
+                assert_eq!(with_image_crate(&untagged, max_side).unwrap().frames[0].0.data, original.frames[0].0.data);
+                assert_eq!(&original.frames[0].0.data[..4], &[128, 128, 0, expected_alpha]);
+            }
+        }
+    }
+
+    #[test]
+    fn directlook_limits_16_bit_png_resize_memory() {
+        assert!(png16_resize_fits(8256, 5504, 654, 436));
+        assert!(!png16_resize_fits(9000, 9000, 4096, 4096));
+    }
+
+    #[test]
+    fn directlook_keeps_windows_srgb_16_bit_png_values() {
+        use image::ImageEncoder;
+        let Some(windows) = std::env::var_os("SystemRoot") else { return };
+        let Ok(profile) = std::fs::read(Path::new(&windows).join("System32/spool/drivers/color/sRGB Color Space Profile.icm")) else { return };
+        if !crate::pane_picture::is_windows_srgb_profile(&profile) { return; }
+        let mut same_name = profile.clone();
+        // Change only the creator signature. The profile still has the same description and colour data.
+        same_name[80..84].copy_from_slice(b"test");
+        let rgb = DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(16, 8, image::Rgb([100, 511, 32768])));
+        let encode = |tagged| {
+            let mut bytes = Vec::new();
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+            if tagged { encoder.set_icc_profile(profile.clone()).unwrap(); }
+            let rgb = [100u16, 511, 32768].into_iter().flat_map(u16::to_ne_bytes).collect::<Vec<_>>().repeat(16 * 8);
+            encoder.write_image(&rgb, 16, 8, image::ExtendedColorType::Rgb16).unwrap();
+            bytes
+        };
+        for max_side in [16, 8] {
+            assert!(tagged_png16(&rgb, max_side, &same_name).is_some());
+            let tagged = with_image_crate(&encode(true), max_side).unwrap();
+            let untagged = with_image_crate(&encode(false), max_side).unwrap();
+            assert_eq!(tagged.frames[0].0.data, untagged.frames[0].0.data);
+        }
     }
 
     /// An 8-bit RGB TIFF of `w` by 2 pixels, with `extra` tags (number, type, values), ordered by the tag's number.

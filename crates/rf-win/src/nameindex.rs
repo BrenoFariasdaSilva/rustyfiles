@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use rf_core::attrs;
 
-use crate::search::{Matcher, for_each_raw};
+use crate::search::{Matcher, contains_ascii_lower, for_each_raw};
 
 const NONE: u32 = u32::MAX;
 const DIR: u8 = 1;
@@ -1032,7 +1032,7 @@ impl Index {
                             }
                             let name = self.names.get(k as u32);
                             let hit = if fast && name.is_ascii() {
-                                name.len() >= needle.len() && name.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+                                contains_ascii_lower(name, needle)
                             } else {
                                 m.is_match(std::str::from_utf8(name).unwrap_or(""))
                             };
@@ -1713,6 +1713,33 @@ mod tests {
         let mut n: Vec<String> = v.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         n.sort();
         n
+    }
+
+    #[test]
+    fn the_indexed_ascii_substring_check_keeps_its_old_answers() {
+        let root = tree("ascii-substring");
+        for name in ["aaaaaaaaaz.txt", "AAAAAAAAAA.txt", "z.txt", "Report.PDF", "document-12345.txt", "café.txt", "Şarkı.mp3"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let ix = Index::build(&root, &AtomicBool::new(false));
+        for query in ["a", "z", "aaaaaaz", "aaaaaa", "RePorT", "12345", "sarki", "cafe", "missing"] {
+            let (matched, any) = ix.name_matches(query);
+            let needle = query.to_ascii_lowercase();
+            let m = Matcher::new(query);
+            let mut expected_any = false;
+            for k in 0..ix.names.len() {
+                let name = ix.names.get(k as u32);
+                let expected = if name.is_ascii() {
+                    name.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+                } else {
+                    m.is_match(std::str::from_utf8(name).unwrap_or(""))
+                };
+                assert_eq!(matched[k / 64] >> (k % 64) & 1 != 0, expected, "{query:?} name {name:?}");
+                expected_any |= expected;
+            }
+            assert_eq!(any, expected_any);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

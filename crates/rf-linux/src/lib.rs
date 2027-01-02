@@ -11,6 +11,7 @@ pub mod collate;
 pub mod convert_documents;
 pub mod dbus;
 pub mod discovery;
+pub mod fileattrs;
 pub mod editor_entries;
 pub mod terminal_entries;
 pub use rf_core::elf;

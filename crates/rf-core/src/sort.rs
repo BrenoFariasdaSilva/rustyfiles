@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
@@ -80,10 +81,6 @@ impl SortSpec {
     }
 
     /// Folders before files (or the reverse), when the spec asks; `None` = decided by the key.
-    fn folder_order(&self, a: &Entry, b: &Entry) -> Option<Ordering> {
-        self.folder_order_when(folders_first_by_name_only(), a, b)
-    }
-
     /// `by_name_only`: [`set_folders_first_by_name_only`].
     fn folder_order_when(&self, by_name_only: bool, a: &Entry, b: &Entry) -> Option<Ordering> {
         if by_name_only && !matches!(self.key, SortKey::Name | SortKey::Path) {
@@ -126,7 +123,13 @@ impl SortSpec {
     /// only where the name decides, and must give [`natural_cmp`]'s order (a sort gives it from
     /// [`NameKeys`]).
     fn compare_with(&self, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
-        self.compare_key_with(a, b, || Ordering::Equal).then_with(|| self.directed(names()))
+        self.compare_with_when(folders_first_by_name_only(), a, b, names)
+    }
+
+    /// [`compare_with`](Self::compare_with) with the folders-first setting handed in, so a sort
+    /// reads it once instead of once per comparison.
+    fn compare_with_when(&self, by_name_only: bool, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
+        self.compare_key_with_when(by_name_only, a, b, || Ordering::Equal).then_with(|| self.directed(names()))
     }
 
     /// [`compare`](Self::compare) by the key alone, without breaking ties by name: entries the
@@ -140,7 +143,12 @@ impl SortSpec {
     /// caller that made it once (see [`NameKeys`]).
     #[inline]
     fn compare_key_with(&self, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
-        if let Some(o) = self.folder_order(a, b) {
+        self.compare_key_with_when(folders_first_by_name_only(), a, b, names)
+    }
+
+    #[inline]
+    fn compare_key_with_when(&self, by_name_only: bool, a: &Entry, b: &Entry, names: impl FnOnce() -> Ordering) -> Ordering {
+        if let Some(o) = self.folder_order_when(by_name_only, a, b) {
             return o;
         }
         if let Some(o) = self.sync_none_order(a, b) {
@@ -167,8 +175,12 @@ impl SortSpec {
     /// [`compare_ranked`](Self::compare_ranked) with the order of the two names handed in (see
     /// [`compare_with`](Self::compare_with)).
     fn compare_ranked_with(&self, a: &Entry, ra: u32, b: &Entry, rb: u32, names: impl FnOnce() -> Ordering) -> Ordering {
+        self.compare_ranked_with_when(folders_first_by_name_only(), a, ra, b, rb, names)
+    }
+
+    fn compare_ranked_with_when(&self, by_name_only: bool, a: &Entry, ra: u32, b: &Entry, rb: u32, names: impl FnOnce() -> Ordering) -> Ordering {
         if !self.key.needs_ranks() {
-            return self.compare_with(a, b, names);
+            return self.compare_with_when(by_name_only, a, b, names);
         }
         if self.key == SortKey::Path {
             // The folder of the hit comes first, so every folder's hits stay one run. "Folders
@@ -178,9 +190,9 @@ impl SortSpec {
             if by_folder != Ordering::Equal {
                 return by_folder;
             }
-            return self.folder_order(a, b).unwrap_or_else(|| self.directed(names()));
+            return self.folder_order_when(by_name_only, a, b).unwrap_or_else(|| self.directed(names()));
         }
-        if let Some(o) = self.folder_order(a, b) {
+        if let Some(o) = self.folder_order_when(by_name_only, a, b) {
             return o;
         }
         if self.key == SortKey::Tag {
@@ -204,24 +216,42 @@ impl SortSpec {
 
     /// Sorts indices into `entries` (we sort indices, not entries, so re-sorting is cheap).
     pub fn sort_indices(&self, entries: &[Entry], idx: &mut [u32]) {
-        // Directory listings often arrive in name order. For a large listing, checking that
-        // order avoids building a key for every name when there is nothing to rearrange.
-        if self.key == SortKey::Name
-            && idx.len() >= 20_000
-            // A change at the end is common after a listing is updated.
-            && self.compare(&entries[idx[idx.len() - 2] as usize], &entries[idx[idx.len() - 1] as usize]) != Ordering::Greater
-            && idx.windows(2).all(|w| self.compare(&entries[w[0] as usize], &entries[w[1] as usize]) != Ordering::Greater)
-        {
-            return;
+        // Read once for the whole sort, not once per comparison.
+        let (spec, by_name_only) = (*self, folders_first_by_name_only());
+        // Directory listings often arrive in name order (NTFS enumerates roughly so). Checking
+        // that order avoids building a key for every name when there is nothing to rearrange.
+        // A few pairs spread over the listing are asked first, so a listing that is not in
+        // order usually fails on one of them instead of after a scan of the whole of it; the
+        // early return still needs every neighbouring pair in order, ties included the way
+        // `sort_big` breaks them, so what it returns is what the sort would have made.
+        if spec.key == SortKey::Name && idx.len() >= 1_000 {
+            let in_order = |at: usize| {
+                let (x, y) = (idx[at], idx[at + 1]);
+                match spec.compare_with_when(by_name_only, &entries[x as usize], &entries[y as usize], || {
+                    natural_cmp(entries[x as usize].shown(), entries[y as usize].shown())
+                }) {
+                    Ordering::Less => true,
+                    Ordering::Equal => x < y,
+                    Ordering::Greater => false,
+                }
+            };
+            let last = idx.len() - 2;
+            if [last / 4, last / 2, last * 3 / 4, last].iter().all(|&at| in_order(at)) && (0..=last).all(in_order) {
+                return;
+            }
         }
-        if !self.names_decide() {
-            sort_big(idx, |&x, &y| self.compare(&entries[x as usize], &entries[y as usize]));
+        if !spec.names_decide() {
+            sort_big(idx, |&x, &y| {
+                spec.compare_with_when(by_name_only, &entries[x as usize], &entries[y as usize], || {
+                    natural_cmp(entries[x as usize].shown(), entries[y as usize].shown())
+                })
+            });
             return;
         }
         let keys = NameKeys::new(entries, idx, COLLATOR.get().copied());
         sort_big(idx, |&x, &y| {
             let (a, b) = (&entries[x as usize], &entries[y as usize]);
-            self.compare_with(a, b, || keys.compare(x, y, a, b))
+            spec.compare_with_when(by_name_only, a, b, || keys.compare(x, y, a, b))
         });
     }
 
@@ -232,10 +262,11 @@ impl SortSpec {
             return self.sort_indices(entries, idx);
         }
         let rank = |i: u32| ranks.get(i as usize).copied().unwrap_or(crate::sortkeys::NO_RANK);
+        let (spec, by_name_only) = (*self, folders_first_by_name_only());
         let keys = NameKeys::new(entries, idx, COLLATOR.get().copied());
         sort_big(idx, |&x, &y| {
             let (a, b) = (&entries[x as usize], &entries[y as usize]);
-            self.compare_ranked_with(a, rank(x), b, rank(y), || keys.compare(x, y, a, b))
+            spec.compare_ranked_with_when(by_name_only, a, rank(x), b, rank(y), || keys.compare(x, y, a, b))
         });
     }
 }
@@ -295,35 +326,76 @@ struct NameKeys {
     /// quarter of the time).
     weights: Vec<u32>,
     /// By entry index: where its key starts in `weights` and how long it is; [`NO_KEY`] for the
-    /// entries not being sorted.
-    spans: Vec<(u32, u32)>,
+    /// entries not being sorted. A small subset of a big folder keeps only its own spans, sorted
+    /// by entry index, instead of a slot for every entry in the folder.
+    spans: Spans,
     /// The characters themselves at the places of the weights the platform's collation orders
     /// (`OTHER` and above), which it must be asked with as `natural_cmp` asks it. Beside
     /// `weights`, and empty until a name holds such a character (a folder of Latin names never
     /// fills it).
     others: Vec<char>,
     collate: Option<fn(char, char) -> Ordering>,
+    /// [`turkish`], read once for the whole sort instead of once per character in [`rank`].
+    turkish: bool,
 }
 
 const NO_KEY: (u32, u32) = (u32::MAX, 0);
 
+enum Spans {
+    Dense(Vec<(u32, u32)>),
+    Sparse(Vec<(u32, (u32, u32))>),
+}
+
+impl Spans {
+    fn get(&self, i: u32) -> Option<(u32, u32)> {
+        match self {
+            Spans::Dense(v) => v.get(i as usize).copied(),
+            Spans::Sparse(v) => v.binary_search_by_key(&i, |&(k, _)| k).ok().map(|at| v[at].1),
+        }
+    }
+}
+
 impl NameKeys {
     fn new(entries: &[Entry], idx: &[u32], collate: Option<fn(char, char) -> Ordering>) -> Self {
-        let mut keys = NameKeys { weights: Vec::new(), spans: vec![NO_KEY; entries.len()], others: Vec::new(), collate };
+        // About twenty weights a name (its letters, the stem's end, a digit run's extra
+        // weights): room for them made once, instead of the block doubling its way there.
+        let sparse = idx.len().saturating_mul(32) < entries.len();
+        let mut keys = NameKeys {
+            weights: Vec::new(),
+            spans: if sparse { Spans::Sparse(Vec::with_capacity(idx.len())) } else { Spans::Dense(vec![NO_KEY; entries.len()]) },
+            others: Vec::new(),
+            collate,
+            turkish: turkish(),
+        };
         if !spread(idx.len()) {
+            keys.weights.reserve(idx.len().saturating_mul(20));
             for &i in idx {
                 if let Some(e) = entries.get(i as usize) {
-                    keys.spans[i as usize] = keys.push_key(e.shown());
+                    let span = keys.push_key(e.shown());
+                    match &mut keys.spans {
+                        Spans::Dense(v) => v[i as usize] = span,
+                        Spans::Sparse(v) => v.push((i, span)),
+                    }
                 }
+            }
+            if let Spans::Sparse(v) = &mut keys.spans {
+                v.sort_unstable_by_key(|&(k, _)| k);
             }
             return keys;
         }
         // a big folder: pieces made on all cores, then put end to end in their order
         use rayon::prelude::*;
+        let turkish = keys.turkish;
         let pieces: Vec<(NameKeys, Vec<(u32, u32, u32)>)> = idx
             .par_chunks(KEY_PIECE)
             .map(|chunk| {
-                let mut piece = NameKeys { weights: Vec::new(), spans: Vec::new(), others: Vec::new(), collate };
+                let mut piece = NameKeys {
+                    weights: Vec::with_capacity(chunk.len().saturating_mul(20)),
+                    spans: Spans::Sparse(Vec::new()),
+                    others: Vec::new(),
+                    collate,
+                    turkish,
+                };
                 let mut spans = Vec::with_capacity(chunk.len());
                 for &i in chunk {
                     if let Some(e) = entries.get(i as usize) {
@@ -344,8 +416,14 @@ impl NameKeys {
             }
             keys.weights.extend_from_slice(&piece.weights);
             for (i, start, len) in spans {
-                keys.spans[i as usize] = (base as u32 + start, len);
+                match &mut keys.spans {
+                    Spans::Dense(v) => v[i as usize] = (base as u32 + start, len),
+                    Spans::Sparse(v) => v.push((i, (base as u32 + start, len))),
+                }
             }
+        }
+        if let Spans::Sparse(v) = &mut keys.spans {
+            v.sort_unstable_by_key(|&(k, _)| k);
         }
         keys
     }
@@ -359,16 +437,40 @@ impl NameKeys {
         (start as u32, (self.weights.len() - start) as u32)
     }
 
-    fn push_part(&mut self, mut name: &str) {
+    fn push_digit_run(&mut self, run: &[u8]) {
+        let zeros = run.iter().take_while(|&&d| d == b'0').count();
+        self.weights.push(DIGIT_RUN);
+        self.weights.push((run.len() - zeros) as u32 + 1);
+        self.weights.extend(run[zeros..].iter().map(|&d| u32::from(d - b'0') + 1));
+        self.weights.push(run.len() as u32 + 1);
+    }
+
+    fn push_part(&mut self, name: &str) {
+        // A plain ASCII part is already in the spelling its order is taken from, so it needs
+        // neither of `as_sorted`'s two scans for a character it cannot hold, nor a `char` at a
+        // time: its bytes weigh what [`RANK_ASCII`] says, the Turkish capital I aside.
+        if name.is_ascii() {
+            let bytes = name.as_bytes();
+            let mut at = 0;
+            while at < bytes.len() {
+                let b = bytes[at];
+                if b.is_ascii_digit() {
+                    let end = digit_end(bytes, at);
+                    self.push_digit_run(&bytes[at..end]);
+                    at = end;
+                } else {
+                    self.weights.push(if self.turkish && b == b'I' { RANK_TURKISH_I } else { RANK_ASCII[b as usize] });
+                    at += 1;
+                }
+            }
+            return;
+        }
+        let name = as_sorted(name);
+        let mut name = &*name;
         while let Some(c) = name.chars().next() {
             if c.is_ascii_digit() {
                 let end = digit_end(name.as_bytes(), 1);
-                let run = &name.as_bytes()[..end];
-                let zeros = run.iter().take_while(|&&d| d == b'0').count();
-                self.weights.push(DIGIT_RUN);
-                self.weights.push((run.len() - zeros) as u32 + 1);
-                self.weights.extend(run[zeros..].iter().map(|&d| u32::from(d - b'0') + 1));
-                self.weights.push(run.len() as u32 + 1);
+                self.push_digit_run(&name.as_bytes()[..end]);
                 name = &name[end..];
             } else {
                 let w = rank(c);
@@ -383,7 +485,7 @@ impl NameKeys {
     }
 
     fn key(&self, i: u32) -> Option<(usize, &[u32])> {
-        let &(start, len) = self.spans.get(i as usize)?;
+        let (start, len) = self.spans.get(i)?;
         let start = start as usize;
         Some((start, self.weights.get(start..start + len as usize)?))
     }
@@ -410,6 +512,43 @@ impl NameKeys {
         let (ca, cb) = (*self.others.get(at_a)?, *self.others.get(at_b)?);
         locale_order(self.collate, ca, cb)
     }
+}
+
+/// Sorts `idx` by the names at those places in `names`, in [`natural_cmp`]'s order, with each
+/// name's key made once instead of comparing the names afresh at every step of the sort.
+pub(crate) fn sort_by_names(names: &[&str], idx: &mut [u32]) {
+    if idx.len() < 32 {
+        idx.sort_by(|&a, &b| natural_cmp(names[a as usize], names[b as usize]));
+        return;
+    }
+    let mut keys = NameKeys {
+        weights: Vec::with_capacity(idx.len().saturating_mul(20)),
+        spans: Spans::Sparse(Vec::new()),
+        others: Vec::new(),
+        collate: COLLATOR.get().copied(),
+        turkish: turkish(),
+    };
+    let mut spans = vec![NO_KEY; names.len()];
+    for &i in idx.iter() {
+        if let Some(name) = names.get(i as usize) {
+            spans[i as usize] = keys.push_key(name);
+        }
+    }
+    keys.spans = Spans::Dense(spans);
+    idx.sort_by(|&a, &b| {
+        let (Some((sa, ka)), Some((sb, kb))) = (keys.key(a), keys.key(b)) else {
+            return natural_cmp(names[a as usize], names[b as usize]);
+        };
+        let by_weights = match ka.iter().zip(kb).position(|(p, q)| p != q) {
+            Some(i) => {
+                let (p, q) = (ka[i], kb[i]);
+                let asked = if p >= OTHER && q >= OTHER { keys.collated(sa + i, sb + i) } else { None };
+                asked.unwrap_or(p.cmp(&q))
+            }
+            None => ka.len().cmp(&kb.len()),
+        };
+        by_weights.then_with(|| names[a as usize].cmp(names[b as usize]))
+    });
 }
 
 /// How many keys come after the first one in a sort by several columns (so four columns at most).
@@ -504,17 +643,22 @@ impl SortSpec {
     /// sort of several keys makes each name's key once too (see [`NameKeys`]).
     #[inline]
     fn compare_then_with(&self, then: &SortThen, a: &Entry, b: &Entry, names: impl Fn() -> Ordering) -> Ordering {
+        self.compare_then_with_when(folders_first_by_name_only(), then, a, b, names)
+    }
+
+    #[inline]
+    fn compare_then_with_when(&self, by_name_only: bool, then: &SortThen, a: &Entry, b: &Entry, names: impl Fn() -> Ordering) -> Ordering {
         if then.is_empty() {
-            return self.compare_with(a, b, &names);
+            return self.compare_with_when(by_name_only, a, b, &names);
         }
-        let mut o = self.compare_key_with(a, b, &names);
+        let mut o = self.compare_key_with_when(by_name_only, a, b, &names);
         for (key, dir) in then.keys.iter().flatten() {
             if o != Ordering::Equal {
                 return o;
             }
             // (no folder preference here: it was applied by the first comparison)
             let next = SortSpec { key: *key, dir: *dir, dirs_first: false, files_first: false };
-            o = next.compare_key_with(a, b, &names);
+            o = next.compare_key_with_when(by_name_only, a, b, &names);
         }
         if o == Ordering::Equal && self.key != SortKey::Name && then.position(SortKey::Name).is_none() { names() } else { o }
     }
@@ -528,14 +672,18 @@ impl SortSpec {
         // A date usually settles the order before the name, even inside a type or sync group.
         let by_date = matches!(self.key, SortKey::Modified | SortKey::Created)
             || (self.key != SortKey::Name && matches!(then.keys[0], Some((SortKey::Modified | SortKey::Created, _))));
-        if by_date || (!self.names_decide() && then.position(SortKey::Name).is_none()) {
-            sort_big(idx, |&x, &y| self.compare_then(then, &entries[x as usize], &entries[y as usize]));
+        let (spec, by_name_only) = (*self, folders_first_by_name_only());
+        if by_date || (!spec.names_decide() && then.position(SortKey::Name).is_none()) {
+            sort_big(idx, |&x, &y| {
+                let (a, b) = (&entries[x as usize], &entries[y as usize]);
+                spec.compare_then_with_when(by_name_only, then, a, b, || natural_cmp(a.shown(), b.shown()))
+            });
             return;
         }
         let keys = NameKeys::new(entries, idx, COLLATOR.get().copied());
         sort_big(idx, |&x, &y| {
             let (a, b) = (&entries[x as usize], &entries[y as usize]);
-            self.compare_then_with(then, a, b, || keys.compare(x, y, a, b))
+            spec.compare_then_with_when(by_name_only, then, a, b, || keys.compare(x, y, a, b))
         });
     }
 }
@@ -602,12 +750,36 @@ fn is_extension(ext: &str) -> bool {
     (ext.starts_with(char::is_alphabetic) && ext.chars().all(char::is_alphanumeric)) || FROM_A_DIGIT.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+/// `part` with every letter and the separate marks written after it as one character, which [`rank`] and the collation know. A Mac
+/// writes names the other way (é as e and U+0301), and the lone accent weighed more than any letter: "Résumé" copied from a Mac
+/// stood after "Rezept" (issue #8548).
+fn composed(part: &str) -> Cow<'_, str> {
+    use unicode_normalization::{IsNormalized, UnicodeNormalization as _, is_nfc_quick};
+    if part.is_ascii() || is_nfc_quick(part.chars()) == IsNormalized::Yes { Cow::Borrowed(part) } else { Cow::Owned(part.nfc().collect()) }
+}
+
+/// `part` with the German sharp s as the two letters it is sorted as: alone it stood after z, so "Fußball" came after "Futter"
+/// (issue #8549).
+fn sharp_s_as_two(part: &str) -> Cow<'_, str> {
+    const SHARP_S: [char; 2] = ['ß', 'ẞ'];
+    if part.is_ascii() || !part.contains(SHARP_S) { Cow::Borrowed(part) } else { Cow::Owned(part.replace(SHARP_S, "ss")) }
+}
+
+/// `part` in the spelling its order is taken from: see [`composed`] and [`sharp_s_as_two`].
+fn as_sorted(part: &str) -> Cow<'_, str> {
+    match composed(part) {
+        Cow::Borrowed(p) => sharp_s_as_two(p),
+        Cow::Owned(p) => Cow::Owned(sharp_s_as_two(&p).into_owned()),
+    }
+}
+
 /// One part of a name in [`natural_cmp`] order. Parts that weigh the same compare equal
 /// here. The whole name breaks that tie once both parts have had their say.
 fn natural_cmp_part(collate: Option<fn(char, char) -> Ordering>, a: &str, b: &str) -> Ordering {
     if a.is_ascii() && b.is_ascii() {
         return natural_ascii(a.as_bytes(), b.as_bytes());
     }
+    let (a, b) = (&*as_sorted(a), &*as_sorted(b));
     let mut ai = a.char_indices().peekable();
     let mut bi = b.char_indices().peekable();
     loop {
@@ -746,50 +918,62 @@ fn is_turkish_word(w: &str) -> bool {
     w.chars().any(|c| matches!(c, 'ç' | 'ğ' | 'ı' | 'ö' | 'ş' | 'ü' | 'Ç' | 'Ğ' | 'İ' | 'Ö' | 'Ş' | 'Ü'))
 }
 
-/// Applies `f(word, turkish_rules)` to each alphanumeric run, keeping separators as they are.
-fn map_words(s: &str, turkish: bool, f: impl Fn(&str, bool) -> String) -> String {
+/// Applies `f(word, turkish_rules, out)` to each alphanumeric run, keeping separators as they
+/// are. The word is a slice of the input and `f` writes straight into the output: building a
+/// string for the word and another for every character in it was most of a case change.
+fn map_words(s: &str, turkish: bool, mut f: impl FnMut(&str, bool, &mut String)) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if !word.is_empty() {
-            out.push_str(&f(word, turkish && is_turkish_word(word)));
-            word.clear();
-        }
-    };
-    for c in s.chars() {
+    let mut start = None;
+    for (i, c) in s.char_indices() {
         if c.is_alphanumeric() {
-            word.push(c);
+            start.get_or_insert(i);
         } else {
-            flush(&mut word, &mut out);
+            if let Some(from) = start.take() {
+                let word = &s[from..i];
+                f(word, turkish && is_turkish_word(word), &mut out);
+            }
             out.push(c);
         }
     }
-    flush(&mut word, &mut out);
+    if let Some(from) = start {
+        let word = &s[from..];
+        f(word, turkish && is_turkish_word(word), &mut out);
+    }
     out
 }
 
-fn upper_char(c: char, tr: bool) -> String {
+fn push_upper(out: &mut String, c: char, tr: bool) {
     match c {
-        'i' if tr => "İ".into(),
-        'ı' => "I".into(),
-        _ => c.to_uppercase().collect(),
+        'i' if tr => out.push('İ'),
+        'ı' => out.push('I'),
+        _ if c.is_ascii() => out.push(c.to_ascii_uppercase()),
+        _ => out.extend(c.to_uppercase()),
     }
 }
 
-fn lower_char(c: char, tr: bool) -> String {
+fn push_lower(out: &mut String, c: char, tr: bool) {
     match c {
-        'I' if tr => "ı".into(),
-        'İ' => "i".into(),
-        _ => c.to_lowercase().collect(),
+        'I' if tr => out.push('ı'),
+        'İ' => out.push('i'),
+        _ if c.is_ascii() => out.push(c.to_ascii_lowercase()),
+        _ => out.extend(c.to_lowercase()),
     }
 }
 
 fn upper_with(s: &str, turkish: bool) -> String {
-    map_words(s, turkish, |w, tr| w.chars().map(|c| upper_char(c, tr)).collect())
+    map_words(s, turkish, |w, tr, out| {
+        for c in w.chars() {
+            push_upper(out, c, tr);
+        }
+    })
 }
 
 fn lower_with(s: &str, turkish: bool) -> String {
-    map_words(s, turkish, |w, tr| w.chars().map(|c| lower_char(c, tr)).collect())
+    map_words(s, turkish, |w, tr, out| {
+        for c in w.chars() {
+            push_lower(out, c, tr);
+        }
+    })
 }
 
 /// "hELLO wORLD-foo" → "Hello World-Foo", with the same per-word Turkish rule.
@@ -806,8 +990,17 @@ fn is_apostrophe(c: char) -> bool {
 /// apostrophe is only joined to the word when it is a contraction or possessive ending (s, t, d,
 /// m, re, ve, ll, am, i, n), so "Life's" stays "Life's" and "ma'am" is not "Ma'Am". Any other part
 /// starts a new word, which keeps the capital of a name: "O'Brien", "D'Angelo".
-fn title_word(w: &str, tr: bool) -> String {
+///
+/// On a Turkish locale the endings Turkish writes after a name are joined too: "Ankara'dan", "Ayşe'nin", "A'dan Z'ye".
+fn title_word(w: &str, turkish: bool) -> String {
     const JOINED: [&str; 10] = ["s", "t", "d", "m", "re", "ve", "ll", "am", "i", "n"];
+    const TURKISH_ENDINGS: &[&str] = &[
+        "a", "e", "ı", "i", "u", "ü", "ya", "ye", "yı", "yi", "yu", "yü", "na", "ne", "nı", "ni", "nu", "nü",
+        "da", "de", "ta", "te", "nda", "nde", "dan", "den", "tan", "ten", "ndan", "nden", "daki", "deki", "taki", "teki", "ndaki", "ndeki", "dakiler", "dekiler", "takiler", "tekiler",
+        "ın", "in", "un", "ün", "nın", "nin", "nun", "nün", "la", "le", "yla", "yle", "ca", "ce", "ça", "çe", "lı", "li", "lu", "lü", "ki",
+        "lar", "ler", "lara", "lere", "ları", "leri", "ların", "lerin", "larda", "lerde", "lardan", "lerden",
+    ];
+    let tr = turkish && is_turkish_word(w);
     let mut out = String::with_capacity(w.len());
     let mut rest = w;
     let mut first = true;
@@ -817,12 +1010,36 @@ fn title_word(w: &str, tr: bool) -> String {
             None => (rest, ""),
         };
         let joined = !first && JOINED.iter().any(|e| part.eq_ignore_ascii_case(e));
+        // (a capital I in an ending may be either i: the vowel before it says which, "ANKARA'NIN" is "Ankara'nın" and "AYŞE'NIN" "Ayşe'nin")
+        let ending = |before: &str| {
+            let back = before.chars().rev().find(|c| "aeıioöuüAEIİOÖUÜ".contains(*c)).is_some_and(|c| "aıouAIOU".contains(c));
+            // the ending as it would be written, compared without building it first
+            [back, !back].into_iter().find_map(|dotless| {
+                TURKISH_ENDINGS.iter().copied().find(|e| {
+                    let mut want = e.chars();
+                    part.chars().all(|c| {
+                        let c = match c {
+                            'I' if dotless => 'ı',
+                            'İ' => 'i',
+                            _ => c,
+                        };
+                        c.to_lowercase().all(|l| want.next() == Some(l))
+                    }) && want.next().is_none()
+                })
+            })
+        };
         let mut cs = part.chars();
         if joined {
-            out.extend(cs.map(|c| lower_char(c, tr)));
+            for c in cs {
+                push_lower(&mut out, c, tr);
+            }
+        } else if let Some(ending) = (!first && turkish).then(|| ending(&w[..w.len() - rest.len()])).flatten() {
+            out.push_str(ending);
         } else if let Some(f) = cs.next() {
-            out.push_str(&upper_char(f, tr));
-            out.extend(cs.map(|c| lower_char(c, tr)));
+            push_upper(&mut out, f, tr);
+            for c in cs {
+                push_lower(&mut out, c, tr);
+            }
         }
         let Some(apos) = tail.chars().next() else { break };
         out.push(apos);
@@ -833,29 +1050,55 @@ fn title_word(w: &str, tr: bool) -> String {
 }
 
 fn title_with(s: &str, turkish: bool) -> String {
+    use unicode_normalization::char::is_combining_mark;
     let mut out = String::with_capacity(s.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if !word.is_empty() {
-            out.push_str(&title_word(word, turkish && is_turkish_word(word)));
-            word.clear();
-        }
-    };
-    // an apostrophe between two letters belongs to the word, so the part after it can be judged
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c.is_alphanumeric() {
-            word.push(c);
-        } else if is_apostrophe(c) && !word.is_empty() && chars.peek().is_some_and(|n| n.is_alphanumeric()) {
-            word.push(c);
+    // the word being gathered, as a slice of the input; its last character is kept beside it
+    let mut start = None;
+    let mut last = None;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        // an apostrophe between two letters belongs to the word, so the part after it can be judged
+        let in_word = c.is_alphanumeric()
+            || (is_combining_mark(c) && last.is_some_and(|p: char| p.is_alphabetic() || is_combining_mark(p)))
+            || (is_apostrophe(c) && start.is_some() && chars.peek().is_some_and(|(_, n)| n.is_alphanumeric()));
+        if in_word {
+            start.get_or_insert(i);
+            last = Some(c);
         } else {
-            flush(&mut word, &mut out);
+            if let Some(from) = start.take() {
+                out.push_str(&title_word(&s[from..i], turkish));
+            }
+            last = None;
             out.push(c);
         }
     }
-    flush(&mut word, &mut out);
+    if let Some(from) = start {
+        out.push_str(&title_word(&s[from..], turkish));
+    }
     out
 }
+
+/// What [`rank`] gives each ASCII character, worked out once: a name's key is made a character
+/// at a time, and the branchy way through `rank` (and its read of the Turkish setting) was paid
+/// for every one of them. The Turkish capital I is the one character whose weight depends on
+/// that setting, so it stands apart.
+const RANK_ASCII: [u32; 128] = {
+    let mut table = [0; 128];
+    let mut at = 0;
+    while at < 128 {
+        let l = (at as u8).to_ascii_lowercase();
+        table[at] = match l {
+            b'a'..=b'z' => 0x1000 + (l - b'a') as u32 * 4,
+            b'0'..=b'9' => 0x100 + l as u32,
+            _ => l as u32,
+        };
+        at += 1;
+    }
+    table
+};
+
+/// The weight of a capital `I` on a Turkish locale: the dotless ı, just before i (see [`rank`]).
+const RANK_TURKISH_I: u32 = 0x1000 + (b'i' - b'a') as u32 * 4 - 2;
 
 /// Case-insensitive sort weight of a character (two digits are compared as numbers before this is asked).
 /// - Punctuation and symbols (ASCII) before digits and letters, as in Explorer. WHY the digits have a weight of their own (issue
@@ -869,6 +1112,11 @@ fn title_with(s: &str, turkish: bool) -> String {
 ///   whose place in the alphabet a code point cannot name (Han, kana, accented Latin).
 #[inline]
 fn rank(c: char) -> u32 {
+    // The table above already holds every ASCII weight; the branches below are for the rest.
+    // (`natural_cmp` and a mixed name's key still weigh their ASCII characters through here.)
+    if c.is_ascii() {
+        return if c == 'I' && TURKISH.load(AtomicOrdering::Relaxed) { RANK_TURKISH_I } else { RANK_ASCII[c as usize] };
+    }
     const LETTERS: u32 = 0x1000;
     const DIGITS: u32 = 0x100;
     let r = |b: char| LETTERS + (b as u32 - 'a' as u32) * 4;
@@ -899,7 +1147,7 @@ fn rank(c: char) -> u32 {
 /// name sorts by its letters, as Explorer sorts it, where the weights above put every one of them after z (Vietnamese names,
 /// Discord, 2026-12-20; French and German names the same). The Turkish letters keep their own places above. `None` for anything
 /// else, which the collation orders.
-fn latin_base(l: char) -> Option<char> {
+pub(crate) fn latin_base(l: char) -> Option<char> {
     match l as u32 {
         // Vietnamese: the block of letters with a tone mark (Ạ U+1EA0 to ỹ U+1EF9) runs a, e, i, o, u, y in order
         0x1EA0..=0x1EB7 => Some('a'),
@@ -1000,6 +1248,38 @@ mod tests {
     }
 
     #[test]
+    fn a_name_from_a_mac_sorts_like_the_same_name_typed_on_windows() {
+        // a Mac writes é as e and a separate accent, a Korean syllable as its letters, が as か and its mark (#8548)
+        let mut v = vec!["Rezept", "Re\u{301}sume\u{301}", "Rest", "E\u{301}cole", "Zoo", "Edel", "U\u{308}ber", "Uhr", "Uwe"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, vec!["E\u{301}cole", "Edel", "Rest", "Re\u{301}sume\u{301}", "Rezept", "Uhr", "Uwe", "U\u{308}ber", "Zoo"]);
+        assert_eq!(natural_cmp("\u{1100}\u{1161}\u{1102}\u{1161}", "나비"), Ordering::Less, "가나 stands before 나비");
+        assert_eq!(natural_cmp("か\u{3099}くせい", "きもち"), Ordering::Less, "がくせい stands before きもち");
+        // the two spellings stand side by side and are still told apart
+        assert_eq!(natural_cmp("Re\u{301}sume\u{301} 2.docx", "Résumé 10.docx"), Ordering::Less);
+        assert_ne!(natural_cmp("Re\u{301}sume\u{301}.docx", "Résumé.docx"), Ordering::Equal);
+        // a sorted folder has the same order
+        let entries: Vec<Entry> = ["Zoo.txt", "Re\u{301}sume\u{301}.txt", "Rezept.txt", "Rest.txt"].iter().map(|n| e(n, EntryKind::File, 0, 0)).collect();
+        let mut idx: Vec<u32> = (0..4).collect();
+        SortSpec::default().sort_indices(&entries, &mut idx);
+        assert_eq!(idx, vec![3, 1, 2, 0]);
+    }
+
+    #[test]
+    fn a_german_sharp_s_sorts_as_two_s_not_after_z() {
+        // the order of the Unicode collation (#8549)
+        let mut v = vec!["Futter", "Fuzzy", "Fußball", "Fussel", "Fuchs", "Straße", "Strauch", "Strand", "Zug", "Masten", "Maße", "Masse"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, vec!["Fuchs", "Fußball", "Fussel", "Futter", "Fuzzy", "Masse", "Maße", "Masten", "Strand", "Straße", "Strauch", "Zug"]);
+        assert_eq!(natural_cmp("STRAẞE 2", "Straße 10"), Ordering::Less, "the capital one too");
+        // a sorted folder has the same order
+        let entries: Vec<Entry> = ["Futter.jpg", "Fußball.jpg", "Fussel.jpg"].iter().map(|n| e(n, EntryKind::File, 0, 0)).collect();
+        let mut idx: Vec<u32> = (0..3).collect();
+        SortSpec::default().sort_indices(&entries, &mut idx);
+        assert_eq!(idx, vec![1, 2, 0]);
+    }
+
+    #[test]
     fn natural_order() {
         let mut v = vec!["file10", "File2", "file1", "a", "B", "file02"];
         v.sort_by(|a, b| natural_cmp(a, b));
@@ -1071,7 +1351,7 @@ mod tests {
             "a", "A", "b", "z", "Z", "file", "File", "_", "-", " ", ".", "~", "(", "0", "00", "007", "1", "9", "10", "42",
             "ç", "Ç", "ı", "I", "i", "İ", "é", "ö", "白", "苹",
         ];
-        const MORE: [&str; 10] = ["大", "あ", "ア", "電", "Ö", "e", "É", "Ñ", "ñ", "à"];
+        const MORE: [&str; 15] = ["大", "あ", "ア", "電", "Ö", "e", "É", "Ñ", "ñ", "à", "e\u{301}", "o\u{308}", "ß", "ẞ", "s"];
         let mut s = seed;
         let mut next = move |n: usize| {
             s ^= s << 13;
@@ -1243,6 +1523,56 @@ mod tests {
             assert!(indices.windows(2).all(|w| spec.compare(&entries[w[0] as usize], &entries[w[1] as usize]) != Ordering::Greater));
             assert_eq!(indices, sorted);
         }
+    }
+
+    #[test]
+    fn the_ascii_weights_are_the_weights_rank_gives() {
+        for b in 0..128u8 {
+            // the Turkish capital I is the one weight that depends on the setting
+            if b != b'I' || !turkish() {
+                assert_eq!(RANK_ASCII[b as usize], rank(b as char), "{b}");
+            }
+        }
+        assert_eq!(RANK_TURKISH_I, rank('ı'));
+        // and a key made the fast way orders a mixed list as `natural_cmp` does
+        let names = ["_x9.txt", "I2.txt", "i10.txt", "file02", "File2", "~a", "9a", "[a]", "Z.txt", "a-1.txt", "a.txt"];
+        let entries: Vec<Entry> = names.iter().map(|n| e(n, EntryKind::File, 0, 0)).collect();
+        let all: Vec<u32> = (0..entries.len() as u32).collect();
+        let keys = NameKeys::new(&entries, &all, None);
+        for &x in &all {
+            for &y in &all {
+                let (a, b) = (&entries[x as usize], &entries[y as usize]);
+                assert_eq!(keys.compare(x, y, a, b), natural_cmp(a.shown(), b.shown()), "{} {}", a.name, b.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_listing_already_in_name_order_is_left_as_it_is() {
+        // folders first, then files, each in name order, with one name twice
+        let mut entries: Vec<Entry> = (0..600).map(|i| e(&format!("folder {i:04}"), EntryKind::Dir, 0, 0)).collect();
+        entries.extend((0..900).map(|i| e(&format!("file {i:04}.txt"), EntryKind::File, 0, 0)));
+        entries.push(e("file 0899.txt", EntryKind::File, 0, 0));
+        let spec = SortSpec::default();
+        let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
+        spec.sort_indices(&entries, &mut idx);
+        assert_eq!(idx, (0..entries.len() as u32).collect::<Vec<_>>());
+        // the same name twice, the later entry first: the sort puts them by entry, so the
+        // check that leaves a listing alone must not leave this one
+        idx.swap(1499, 1500);
+        spec.sort_indices(&entries, &mut idx);
+        assert_eq!(idx, (0..entries.len() as u32).collect::<Vec<_>>());
+        // one pair out of order in the middle is still sorted
+        idx.swap(700, 701);
+        spec.sort_indices(&entries, &mut idx);
+        assert_eq!(idx, (0..entries.len() as u32).collect::<Vec<_>>());
+        // and in the other direction
+        let desc = SortSpec { dir: SortDir::Desc, ..SortSpec::default() };
+        let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
+        desc.sort_indices(&entries, &mut idx);
+        let sorted = idx.clone();
+        desc.sort_indices(&entries, &mut idx);
+        assert_eq!(idx, sorted);
     }
 
     #[test]
@@ -1577,5 +1907,25 @@ mod tests {
         assert_eq!(title_with("MA'AM HAWAI'I", true), "Ma'am Hawai'i", "any case of the source");
         // a name is still capitalized
         assert_eq!(title_with("d'angelo o'brien l'oreal", true), "D'Angelo O'Brien L'Oreal");
+    }
+
+    /// Names from a Mac have their accents as separate characters: "résumé" became "RéSumé".
+    #[test]
+    fn a_separate_accent_keeps_its_word_together_in_title_case() {
+        assert_eq!(title_with("re\u{301}sume\u{301} CAFE\u{301}'S", false), "Re\u{301}sume\u{301} Cafe\u{301}'s");
+        assert_eq!(title_with("a\u{308}pfel u\u{308}ber vie\u{323}\u{302}t", false), "A\u{308}pfel U\u{308}ber Vie\u{323}\u{302}t");
+        assert_eq!(title_with("1\u{fe0f}\u{20e3}photo", false), "1\u{fe0f}\u{20e3}Photo", "a number in a box is not a part of the word");
+    }
+
+    #[test]
+    fn a_turkish_ending_after_an_apostrophe_stays_lowercase_on_a_turkish_locale() {
+        assert_eq!(title_with("ankara'dan izmir'e", true), "Ankara'dan Izmir'e");
+        assert_eq!(title_with("ayşe'nin düğünü, atatürk’ün evi", true), "Ayşe'nin Düğünü, Atatürk’ün Evi", "the curly apostrophe too");
+        assert_eq!(title_with("AYŞE'NİN IŞIK'IN", true), "Ayşe'nin Işık'ın", "any case of the source");
+        assert_eq!(title_with("a'dan z'ye 2026'da", true), "A'dan Z'ye 2026'da");
+        assert_eq!(title_with("o'brien'ın d'angelo'dan", true), "O'Brien'ın D'Angelo'dan", "a name inside keeps its capital");
+        assert_eq!(title_with("ANKARA'NIN İZMİR'İ van gölü'ndeki türkler'in", true), "Ankara'nın İzmir'i Van Gölü'ndeki Türkler'in");
+        assert_eq!(title_with("ANKARA'DAKI AYŞE'NIN AYDIN'IN paris'tekiler", true), "Ankara'daki Ayşe'nin Aydin'ın Paris'tekiler");
+        assert_eq!(title_with("ankara'dan İZMİR'İ", false), "Ankara'Dan İzmir'İ", "other locales are as they were");
     }
 }

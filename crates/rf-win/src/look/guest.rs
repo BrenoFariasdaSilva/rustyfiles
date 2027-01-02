@@ -95,8 +95,8 @@ impl Drop for Running {
 
 fn run(host: isize, mut command: Command, class: &str, shared: &Shared) -> std::io::Result<()> {
     let mut child = Running(command.spawn()?);
-    // (it ends with the file manager too, however that ends)
-    let _job = crate::helper::private_job(&child.0);
+    // (it ends with the file manager too, however that ends, and a model too big for it must not take all the memory, issue 8072)
+    let _job = crate::helper::family_job(&child.0);
     let host = HWND(host as *mut _);
     let mut until = Instant::now() + OPENS_WITHIN;
     let mut guest: Option<HWND> = None;

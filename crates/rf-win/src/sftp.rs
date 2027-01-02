@@ -245,32 +245,144 @@ fn asked(q: Question) -> std::io::Error {
     fail(q.encode())
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SshConfig {
+    host_name: Option<String>,
+    user: Option<String>,
+    port: Option<u16>,
+    identity_files: Vec<PathBuf>,
+}
+
+/// Simple OpenSSH Host-pattern matcher supporting `*`, `?`, and case-insensitive exact names.
+fn ssh_pattern_matches(pattern: &str, host: &str) -> bool {
+    let (p, h) = (pattern.as_bytes(), host.as_bytes());
+    let (mut pi, mut hi) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while hi < h.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&h[hi])) {
+            pi += 1;
+            hi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, hi));
+            pi += 1;
+        } else if let Some((sp, sh)) = star {
+            pi = sp + 1;
+            hi = sh + 1;
+            star = Some((sp, hi));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn ssh_host_matches(patterns: &str, alias: &str) -> bool {
+    let mut matched = false;
+    for raw in patterns.split_whitespace() {
+        let pat = raw.trim_matches('"');
+        if let Some(neg) = pat.strip_prefix('!') {
+            if ssh_pattern_matches(neg, alias) {
+                return false;
+            }
+        } else if ssh_pattern_matches(pat, alias) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+fn expand_ssh_path(raw: &str, home: Option<&Path>) -> PathBuf {
+    let trimmed = raw.trim_matches('"');
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix(r"~\"))
+        && let Some(h) = home
+    {
+        return h.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// `HostName %h.example.com`: `%h` is the name that was typed, `%%` a percent sign, as in OpenSSH.
+fn expand_host_name(raw: &str, alias: &str) -> String {
+    raw.split("%%").map(|part| part.replace("%h", alias)).collect::<Vec<_>>().join("%")
+}
+
+/// Reads HostName, User, Port, and IdentityFile for `alias` from an OpenSSH config file (issue 3712).
+/// Follows OpenSSH's first-value-wins rule for HostName, User, and Port.
+fn parse_ssh_config(text: &str, alias: &str, home: Option<&Path>) -> SshConfig {
+    let mut cfg = SshConfig::default();
+    let mut active = true;
+    // (Notepad's "UTF-8 with BOM" puts a mark before the first `Host`: unread, that block would count for every server)
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, val) = match line.find(|c: char| c.is_ascii_whitespace() || c == '=') {
+            Some(i) => (&line[..i], line[i + 1..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '=').trim()),
+            None => continue,
+        };
+        if key.eq_ignore_ascii_case("host") {
+            active = ssh_host_matches(val, alias);
+            continue;
+        }
+        if key.eq_ignore_ascii_case("match") {
+            active = false;
+            continue;
+        }
+        if !active || val.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("hostname") && cfg.host_name.is_none() {
+            cfg.host_name = Some(expand_host_name(val.trim_matches('"'), alias));
+        } else if key.eq_ignore_ascii_case("user") && cfg.user.is_none() {
+            cfg.user = Some(val.trim_matches('"').to_string());
+        } else if key.eq_ignore_ascii_case("port") && cfg.port.is_none() {
+            cfg.port = val.trim_matches('"').parse().ok();
+        } else if key.eq_ignore_ascii_case("identityfile") {
+            cfg.identity_files.push(expand_ssh_path(val, home));
+        }
+    }
+    cfg
+}
+
+fn load_ssh_config(alias: &str) -> SshConfig {
+    let Ok(dir) = ssh_dir() else { return SshConfig::default() };
+    let Ok(text) = std::fs::read_to_string(dir.join("config")) else { return SshConfig::default() };
+    parse_ssh_config(&text, alias, dir.parent())
+}
+
 async fn connect(u: &SftpUrl) -> std::io::Result<Conn> {
     let target = u.target();
+    let ssh_cfg = load_ssh_config(&u.host);
+    let host = ssh_cfg.host_name.clone().unwrap_or_else(|| u.host.clone());
+    let port = if u.port == 22 { ssh_cfg.port.unwrap_or(22) } else { u.port };
     let seen = Arc::new(Mutex::new(KeyCheck::NotYet));
     let config = Arc::new(client::Config { inactivity_timeout: None, ..Default::default() });
-    let handler = Client { host: u.host.clone(), port: u.port, seen: seen.clone() };
-    let connected = client::connect(config, (u.host.as_str(), u.port), handler).await;
+    let handler = Client { host: host.clone(), port, seen: seen.clone() };
+    let connected = client::connect(config, (host.as_str(), port), handler).await;
     let check = std::mem::take(&mut *seen.lock().unwrap());
     let mut handle = match (connected, check) {
         (Ok(h), KeyCheck::Known) => h,
         (_, KeyCheck::Unknown(key)) => {
             let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
             let algorithm = key.algorithm().to_string();
-            unknown_keys().lock().unwrap().insert(target.clone(), (u.host.clone(), u.port, key));
+            unknown_keys().lock().unwrap().insert(target.clone(), (host.clone(), port, key));
             return Err(asked(Question::UnknownKey { target, algorithm, fingerprint }));
         }
         (_, KeyCheck::Changed) => {
             return Err(fail(
-                crate::tr::tr("The key of {host} differs from the one in known_hosts; not connected").replace("{host}", &u.host),
+                crate::tr::tr("The key of {host} differs from the one in known_hosts; not connected").replace("{host}", &host),
             ))
         }
         (_, KeyCheck::Unreadable(e)) => return Err(fail(format!("known_hosts: {e}"))),
         (Err(e), _) => return Err(fail(format!("{}: {e}", crate::tr::tr("SFTP connection")))),
         (Ok(_), KeyCheck::NotYet) => return Err(fail(crate::tr::tr("SFTP connection"))),
     };
-    let user = u.user_name();
-    let signed = sign_in(&mut handle, &user).await;
+    let user = u.user.clone().or(ssh_cfg.user).unwrap_or_else(|| u.user_name());
+    let signed = sign_in(&mut handle, &user, &ssh_cfg.identity_files).await;
     if !signed.done {
         // A server that does not take a password (one that takes only keys) is not asked for one that cannot work: it says so
         // (a server with only keys allowed asked for a password, PR 1490)
@@ -319,8 +431,8 @@ impl SignedIn {
     }
 }
 
-/// Signs in with a key: the agent's, then the files' without a passphrase.
-async fn sign_in(handle: &mut client::Handle<Client>, user: &str) -> SignedIn {
+/// Signs in with a key: the agent's, then any configured IdentityFile, then the default files without a passphrase.
+async fn sign_in(handle: &mut client::Handle<Client>, user: &str, identity_files: &[PathBuf]) -> SignedIn {
     // (a password is assumed allowed until the server says otherwise: one that never answers with its list is still asked)
     let mut s = SignedIn { done: false, keys: false, password: true };
     // "none" first: its refusal is the list of the ways in the server takes
@@ -346,6 +458,16 @@ async fn sign_in(handle: &mut client::Handle<Client>, user: &str) -> SignedIn {
                 if s.done {
                     return s;
                 }
+            }
+        }
+    }
+    for path in identity_files {
+        let Ok(key) = russh::keys::load_secret_key(path, None) else { continue };
+        s.keys = true;
+        if let Ok(r) = handle.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash)).await {
+            s.take(r);
+            if s.done {
+                return s;
             }
         }
     }
@@ -865,6 +987,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_ssh_config_with_a_byte_order_mark_and_a_name_pattern_is_read_as_openssh_reads_it() {
+        let text = "\u{feff}Host work\n  HostName %h.example.com\n  User ada\n";
+        assert_eq!(parse_ssh_config(text, "work", None).host_name.as_deref(), Some("work.example.com"));
+        let other = parse_ssh_config(text, "elsewhere", None);
+        assert!(other.host_name.is_none() && other.user.is_none(), "the first block is not for every server");
+        assert_eq!(expand_host_name("a%%h", "x"), "a%h");
+    }
+
+    #[test]
     fn a_time_sftp_cannot_carry_is_not_sent() {
         let at = |s: u64| std::time::UNIX_EPOCH + Duration::from_secs(s);
         assert_eq!(unix_secs(at(1_600_000_000)), Some(1_600_000_000));
@@ -1180,5 +1311,38 @@ mod tests {
         delete(&rw, true).expect("delete a folder with all it holds");
         assert!(!names(base).contains(&"rw".to_string()));
         let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn ssh_config_resolves_host_aliases_and_wildcards() {
+        let text = r#"
+Host mybox prod-* !prod-skip
+    HostName 10.0.0.42
+    User=alice
+    Port 2200
+    IdentityFile "~/.ssh/id_custom"
+
+Host mybox
+    HostName should-not-override
+    User should-not-override
+    Port 9999
+    IdentityFile ~/.ssh/id_extra
+
+# global default
+Host *
+    User defaultuser
+    Port 2222
+"#;
+        let home = Path::new("/home/alice");
+        let cfg = super::parse_ssh_config(text, "mybox", Some(home));
+        assert_eq!(cfg.host_name.as_deref(), Some("10.0.0.42"));
+        assert_eq!(cfg.user.as_deref(), Some("alice"));
+        assert_eq!(cfg.port, Some(2200), "first matching value wins");
+        assert_eq!(cfg.identity_files, vec![home.join(".ssh/id_custom"), home.join(".ssh/id_extra")]);
+
+        let skipped = super::parse_ssh_config(text, "prod-skip", Some(home));
+        assert_eq!(skipped.host_name, None);
+        assert_eq!(skipped.user.as_deref(), Some("defaultuser"));
+        assert_eq!(skipped.port, Some(2222));
     }
 }

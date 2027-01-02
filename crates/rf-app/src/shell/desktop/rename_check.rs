@@ -8,7 +8,7 @@
 //! EXTENSIONS. When the settings hide extensions the box holds the name without its extension and the extension is put back on what
 //! was typed; the part of the text that starts selected is the name without its extension (a whole folder name).
 
-use rf_core::rename::{RenameError, split_ext, validate};
+use rf_core::rename::{RenameError, split_ext, tidy_name, validate};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
@@ -46,6 +46,10 @@ pub fn hidden_extension(name: &str, is_dir: bool, extensions_shown: bool) -> Opt
 
 /// `typed` is what is in the box.
 pub fn check(old: &str, typed: &str, hidden_ext: Option<&str>) -> Check {
+    // (before the spaces are trimmed: with the extension hidden, "doc2   .docx" is in the box as "doc2   ")
+    if old.strip_suffix(hidden_ext.unwrap_or_default()) == Some(typed) {
+        return Check::Unchanged;
+    }
     let typed = typed.trim();
     if typed.is_empty() {
         return Check::Unchanged;
@@ -66,6 +70,15 @@ pub fn check(old: &str, typed: &str, hidden_ext: Option<&str>) -> Check {
         });
     }
     Check::Rename(new_name)
+}
+
+/// [`check`] of the typed name made into one Windows allows (`rf_core::rename::tidy_name`). A name that was not changed stays as it is,
+/// also one that `tidy_name` would write otherwise: leaving the box must not rename the item.
+pub fn check_tidied(old: &str, typed: &str, hidden_ext: Option<&str>) -> Check {
+    match check(old, typed, hidden_ext) {
+        Check::Unchanged => Check::Unchanged,
+        _ => check(old, &tidy_name(typed.trim()), hidden_ext),
+    }
 }
 
 /// Whether a change of extension is being made (the file list asks "are you sure" per its setting).
@@ -116,6 +129,24 @@ mod tests {
         assert_eq!(check("x", "CON", None), Check::Refuse(Problem::Reserved));
         assert_eq!(check("x", "nul.txt", None), Check::Refuse(Problem::Reserved));
         assert_eq!(check("x", &"a".repeat(256), None), Check::Refuse(Problem::TooLong));
+    }
+
+    #[test]
+    fn characters_windows_does_not_allow_are_tidied() {
+        assert_eq!(check_tidied("a.txt", "Notes: Q4.txt", None), Check::Rename("Notes - Q4.txt".into()));
+        assert_eq!(check_tidied("a.txt", "Notes: Q4?", Some(".txt")), Check::Rename("Notes - Q4.txt".into()), "the hidden extension is put back");
+        assert_eq!(check_tidied("a.txt", "a?.txt", None), Check::Unchanged, "nothing else was typed");
+        assert_eq!(check_tidied("a.txt", "???", Some(".txt")), Check::Unchanged, "nothing is left of it");
+        assert_eq!(check_tidied("a.txt", "report.\u{a0}", None), Check::Rename("report".into()), "a pasted no-break space does not keep the dot");
+        assert_eq!(check_tidied("a.txt", "CON", None), Check::Refuse(Problem::Reserved), "the other rules are kept");
+    }
+
+    #[test]
+    fn a_name_that_was_not_changed_is_not_tidied() {
+        assert_eq!(check_tidied("doc2   .docx", "doc2   .docx", None), Check::Unchanged);
+        assert_eq!(check_tidied("doc2   .docx", "doc2   ", Some(".docx")), Check::Unchanged);
+        assert_eq!(check("doc2   .docx", "doc2   ", Some(".docx")), Check::Unchanged, "also with the setting off");
+        assert_eq!(check_tidied("v1..txt", "v1.", Some(".txt")), Check::Unchanged);
     }
 
     #[test]

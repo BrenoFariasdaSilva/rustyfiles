@@ -914,10 +914,7 @@ impl Render for DialogView {
                 }
             }))
             .child(
-                v_flex()
-                    .id("dialog-card")
-                    .role(Role::Dialog)
-                    .aria_label(self.title.clone())
+                rf_ui::a11y::dialog(v_flex().id("dialog-card"), self.title.clone(), about(self.rich.as_ref(), self.message.as_ref()))
                     .relative()
                     .w(px(if self.rich.is_some() { RICH_W } else { PLAIN_W }))
                     .when(!windowed, |d| d.max_h(window.viewport_size().height - px(CARD_MARGIN)))
@@ -1089,6 +1086,12 @@ fn rich_body(title: &SharedString, message: Option<SharedString>, r: &Rich, p: &
                         .child(div().flex_shrink_0().max_w(relative(0.6)).text_xs().text_ellipsis().overflow_hidden().whitespace_nowrap().text_color(p.text_tertiary).child(end))
                 })))
         }))
+}
+
+/// What a dialog is about, for a screen reader: the item of a [`Rich`] one and the message.
+fn about(rich: Option<&Rich>, message: Option<&SharedString>) -> Option<SharedString> {
+    let parts: Vec<&str> = rich.map(|r| r.item.1.as_ref()).into_iter().chain(message.map(|m| m.as_ref())).collect();
+    (!parts.is_empty()).then(|| parts.join("\n").into())
 }
 
 /// The button after `from` going `step` (round); from none: the first going forward, the last going back.

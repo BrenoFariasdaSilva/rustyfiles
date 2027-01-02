@@ -69,8 +69,12 @@ fn check_supported(sps: &Sps) -> Result<()> {
 
 impl H264Decoder {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut file = File::open(path)?;
-        let movie = crate::container::read(&mut file)?;
+        Self::open_movie(path, &crate::container::read(&mut File::open(path)?)?)
+    }
+
+    /// [`Self::open`] with the file's index read already (`movie` read from `path`).
+    pub fn open_movie(path: &Path, movie: &crate::mp4::Movie) -> Result<Self> {
+        let file = File::open(path)?;
         let track = movie.video().ok_or(Error::Invalid("no video track"))?.clone();
         let Codec::H264 { config } = &track.codec else { return Err(Error::Unsupported("not an H.264 track")) };
         let cfg = nal::avcc(config)?;

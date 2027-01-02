@@ -420,8 +420,8 @@ pub(crate) fn windows_dir() -> String {
 ///   `CreateProcess` on the program's exact path, with the shortcut's arguments, working folder and show command. `CreateProcess` does
 ///   NOT raise a UAC prompt: a program whose manifest asks for administrator rights fails with `ERROR_ELEVATION_REQUIRED` and is
 ///   reported as not started. `ShellExecuteEx` shows the consent dialog for such a program (`SEE_MASK_FLAG_NO_UI` only hides error
-///   boxes), so it is never used for an `.exe`. (A shortcut that itself asks to run as administrator is skipped by the plan before it
-///   gets here.)
+///   boxes), so it is used for an `.exe` only where no dialog can come: [`elevates_silently`] and [`asks_only_for_ui_access`]. (A
+///   shortcut that itself asks to run as administrator is skipped by the plan before it gets here.)
 /// * Anything else (a `.bat`, a document run through its association, a shortcut to a non-file target) goes through `ShellExecuteEx`
 ///   on the shell thread, as the file itself. That path cannot be shown to be free of a prompt: an association whose handler elevates
 ///   would show one. It is what Explorer does for such files.
@@ -465,6 +465,43 @@ const NEEDS_ADMIN: &str = "the program asks for administrator rights; not starte
 /// there, and rustyfiles as the shell skipped it (Discord 2026-12-20: SteelSeries GG did not start at sign-in in shell mode). Pure.
 fn elevates_silently(consent_admin: Option<u32>, limited_admin: bool) -> bool {
     limited_admin && consent_admin == Some(0)
+}
+
+/// Whether a program's manifest asks for `uiAccess` and NOT for administrator rights (`level="asInvoker" uiAccess="true"`). Pure.
+///
+/// WHY: `CreateProcess` answers `ERROR_ELEVATION_REQUIRED` for such a program too (seen with Windows' own on-screen keyboard, Magnifier
+/// and Narrator), although Windows starts it with no question when the shell asks. It was taken for one that needs an administrator
+/// and skipped (Discord: SteelSeries GG, whose manifest says `asInvoker`, came up silently with Explorer and never in shell mode).
+fn asks_only_for_ui_access(manifest: &[u8]) -> bool {
+    let text = match manifest {
+        [0xFF, 0xFE, rest @ ..] => String::from_utf16_lossy(&rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        _ => String::from_utf8_lossy(manifest).into_owned(),
+    };
+    // Visual Studio's template keeps the other levels in a comment
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("<!--") {
+        plain.push_str(&rest[..at]);
+        rest = rest[at..].find("-->").map_or("", |end| &rest[at + end + 3..]);
+    }
+    plain.push_str(rest);
+    let Some(tag) = plain.find("requestedExecutionLevel").map(|at| &plain[at..]) else { return false };
+    let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
+    let attribute = |name: &str| {
+        let value = tag[tag.find(name)? + name.len()..].trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        value[1..].split(quote).next()
+    };
+    attribute("level").is_some_and(|v| v.eq_ignore_ascii_case("asInvoker")) && attribute("uiAccess").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// [`asks_only_for_ui_access`] for the program at `program`; no when "Run this program as an administrator" is ticked for it, where
+/// Windows would ask.
+fn starts_with_no_question(program: &str) -> bool {
+    let path = Path::new(program);
+    !crate::compat::read(path).run_as_admin
+        && !crate::compat::read_all_users(path).run_as_admin
+        && crate::dock::iconload::manifest_bytes(path).is_some_and(|m| asks_only_for_ui_access(&m))
 }
 
 /// [`elevates_silently`] for this sign-in: the token's elevation type and the UAC policy value, both read only.
@@ -627,8 +664,9 @@ impl Launcher for ShellLauncher {
             .unwrap_or_else(|| Err(LaunchError::Failed("Windows did not answer in time; the program may still start".into())));
             match made {
                 // a program that asks for administrator rights: through the shell as Explorer does, only where Windows raises it with
-                // no question (`elevates_silently`); otherwise it stays not started, and no sign-in shows a UAC prompt
-                Err(LaunchError::Failed(m)) if m == NEEDS_ADMIN && this_session_elevates_silently() => {
+                // no question (`elevates_silently`), or where it wants no administrator at all (`asks_only_for_ui_access`); otherwise it
+                // stays not started, and no sign-in shows a UAC prompt
+                Err(LaunchError::Failed(m)) if m == NEEDS_ADMIN && (this_session_elevates_silently() || starts_with_no_question(&e.program)) => {
                     let (file, params, dir) = (e.program.clone(), e.args.clone(), e.working_dir.clone());
                     crate::sta::call(LAUNCH_LIMIT, move || shell_execute(&file, &params, &dir, show, wait.is_some()))
                         .ok_or_else(|| LaunchError::Failed("the shell thread did not answer in time; the program may still start".into()))??
@@ -860,6 +898,39 @@ mod tests {
         }
         assert!(!elevates_silently(None, true), "no policy value: the default, which asks");
         assert!(!elevates_silently(Some(0), false), "a standard user or an elevated token: not this case");
+    }
+
+    /// Only `asInvoker` with `uiAccess` is started without administrator rights and without a question; what a comment says is not read.
+    #[test]
+    fn a_program_that_asks_only_for_ui_access_is_told_from_one_that_needs_an_administrator() {
+        let m = |tag: &str| format!("<?xml version='1.0'?><assembly><trustInfo>{tag}</trustInfo></assembly>").into_bytes();
+        assert!(asks_only_for_ui_access(&m(r#"<requestedExecutionLevel level="asInvoker" uiAccess="true"/>"#)));
+        assert!(asks_only_for_ui_access(&m("<ms:requestedExecutionLevel\r\n  uiAccess = 'TRUE'\r\n  level = 'asInvoker' />")));
+        for other in [
+            r#"<requestedExecutionLevel level="asInvoker" uiAccess="false"/>"#,
+            r#"<requestedExecutionLevel level="asInvoker"/>"#,
+            r#"<requestedExecutionLevel level="requireAdministrator" uiAccess="true"/>"#,
+            r#"<requestedExecutionLevel level="highestAvailable" uiAccess="true"/>"#,
+            r#"<!-- <requestedExecutionLevel level="asInvoker" uiAccess="true"/> --><requestedExecutionLevel level="requireAdministrator"/>"#,
+            r#"<!-- <requestedExecutionLevel level="asInvoker" uiAccess="true"/>"#,
+            r#"<requestedExecutionLevel level="" uiAccess="#,
+            "",
+        ] {
+            assert!(!asks_only_for_ui_access(&m(other)), "{other}");
+        }
+        let wide: Vec<u8> = [0xFF, 0xFE].into_iter().chain(r#"<requestedExecutionLevel level="asInvoker" uiAccess="true"/>"#.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert!(asks_only_for_ui_access(&wide));
+    }
+
+    /// Windows' own programs, read only: the on-screen keyboard asks for `uiAccess`, the command prompt for nothing.
+    #[test]
+    fn the_manifest_of_windows_own_programs_is_read() {
+        let system = Path::new(&windows_dir()).join("System32");
+        let asks = |name: &str| crate::dock::iconload::manifest_bytes(&system.join(name)).map(|m| asks_only_for_ui_access(&m));
+        if system.join("osk.exe").exists() {
+            assert_eq!(asks("osk.exe"), Some(true));
+        }
+        assert_eq!(asks("cmd.exe"), Some(false));
     }
 
     /// A start that does not come back is given up after the limit, and what it answers later is not lost.

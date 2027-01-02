@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use rf_win::settingscat::{Entry, Launch};
 
-use crate::quick_search::{Item, Section, Target, fold, score_folded};
+use crate::quick_search::{Item, ParsedQuery, Section, Target, fold, score_folded};
 use crate::t;
 
 /// The most rows of this kind in a result list.
@@ -48,16 +48,17 @@ fn fold_entry(e: &Entry) -> Folded {
     Folded { name: fold(&e.name), words: e.keywords.split(';').map(|w| fold(w.trim())).filter(|w| !w.is_empty()).collect(), entry: e.clone() }
 }
 
-/// How well an entry answers the folded query `q`: its name as every other name is matched; else one of its search words, when the
+/// How well an entry answers the query `q`: its name as every other name is matched; else one of its search words, when the
 /// query is that word (or, from three letters on, begins it). A name always ranks above a word.
-fn rank(f: &Folded, q: &str) -> Option<i32> {
-    if let Some(s) = score_folded(&f.name, q, false) {
+fn rank(f: &Folded, parsed: &ParsedQuery) -> Option<i32> {
+    let q = parsed.folded();
+    if let Some(s) = score_folded(&f.name, parsed, false) {
         // a Settings page itself before the settings on the pages (seen on the user's copy: "fare" gave "Fare tuşları", a setting
         // of the accessibility page, above "Fare ayarları", the page the word means)
         let page = f.entry.place.is_empty() && !f.entry.launch.is_classic();
         return Some(s + if page { PAGE_FIRST } else { 0 });
     }
-    if q.chars().count() < KEYWORD_QUERY {
+    if parsed.char_len() < KEYWORD_QUERY {
         return None;
     }
     let mut best = None;
@@ -74,21 +75,20 @@ fn rank(f: &Folded, q: &str) -> Option<i32> {
     if best.is_some() {
         return best;
     }
-    let tokens: Vec<&str> = q.split_whitespace().collect();
-    if tokens.len() >= 2 {
+    if parsed.token_count() >= 2 {
         let has_word = |hay: &str, tok: &str| hay.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(tok));
-        if tokens.iter().all(|t| has_word(&f.name, t)) {
+        if parsed.tokens().all(|t| has_word(&f.name, t)) {
             let page = f.entry.place.is_empty() && !f.entry.launch.is_classic();
             return Some(260 + if page { PAGE_FIRST } else { 0 });
         }
-        if tokens.iter().all(|t| has_word(&f.name, t) || f.words.iter().any(|w| has_word(w, t))) {
+        if parsed.tokens().all(|t| has_word(&f.name, t) || f.words.iter().any(|w| has_word(w, t))) {
             return Some(220);
         }
     }
     None
 }
 
-fn rows_of(all: &[Folded], q: &str, lift: &dyn Fn(&Target) -> i32) -> Vec<Item> {
+fn rows_of(all: &[Folded], q: &ParsedQuery, lift: &dyn Fn(&Target) -> i32) -> Vec<Item> {
     let mut hits: Vec<(i32, &Folded)> = all.iter().filter_map(|f| rank(f, q).map(|s| (s, f))).collect();
     // the best first; of equals a Settings page before a Control Panel entry, then the shorter name
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.entry.launch.is_classic().cmp(&b.1.entry.launch.is_classic())).then(a.1.name.len().cmp(&b.1.name.len())).then(a.1.name.cmp(&b.1.name)));
@@ -131,8 +131,8 @@ fn where_of(e: &Entry) -> Where {
     }
 }
 
-/// The settings rows for the folded query `q` (not blank). `lift` is what the user's own use adds to a row.
-pub(crate) fn find(q: &str, lift: &dyn Fn(&Target) -> i32) -> Vec<Item> {
+/// The settings rows for the query `q` (not blank). `lift` is what the user's own use adds to a row.
+pub(crate) fn find(q: &ParsedQuery, lift: &dyn Fn(&Target) -> i32) -> Vec<Item> {
     match folded() {
         Some(all) => rows_of(&all, q, lift),
         None => Vec::new(),
@@ -180,7 +180,7 @@ mod tests {
     /// The rows' names and how each is opened (the text under a name is in the display language of the moment, which other tests
     /// change while this one runs: it is not compared).
     fn titles(q: &str) -> Vec<(String, String)> {
-        rows_of(&sample(), &fold(q), &|_| 0)
+        rows_of(&sample(), &ParsedQuery::new(fold(q)), &|_| 0)
             .into_iter()
             .map(|i| match i.target {
                 Target::Setting { launch, .. } => (i.title, launch),
@@ -232,22 +232,22 @@ mod tests {
             entry("Fare ayarları", "", "", Launch::Page("SettingsPageMouse".into())),
             entry("Fare işaretçisi stili", "Fare işaretçisi ve dokunma", "", Launch::Page("SettingsPagePointer".into())),
         ];
-        let rows = rows_of(&all, &fold("fare"), &|_| 0);
+        let rows = rows_of(&all, &ParsedQuery::new(fold("fare")), &|_| 0);
         assert_eq!(rows[0].title, "Fare ayarları");
         // but an exact name of a setting still beats a page that only begins with the word
-        let rows = rows_of(&all, &fold("fare tuşları"), &|_| 0);
+        let rows = rows_of(&all, &ParsedQuery::new(fold("fare tuşları")), &|_| 0);
         assert_eq!(rows[0].title, "Fare tuşları");
     }
 
     #[test]
     fn there_are_at_most_four_rows() {
         let many: Vec<Folded> = (0..30).map(|i| entry(&format!("Ekran ayarı {i}"), "Ekran", "", Launch::Page(format!("P{i}")))).collect();
-        assert_eq!(rows_of(&many, &fold("ekran"), &|_| 0).len(), MAX_SETTINGS);
+        assert_eq!(rows_of(&many, &ParsedQuery::new(fold("ekran")), &|_| 0).len(), MAX_SETTINGS);
     }
 
     #[test]
     fn what_the_user_opens_often_comes_first() {
-        let rows = rows_of(&sample(), &fold("ses"), &|t| if matches!(t, Target::Setting { name, .. } if name == "Ses düzeyi karıştırıcısı") { 500 } else { 0 });
+        let rows = rows_of(&sample(), &ParsedQuery::new(fold("ses")), &|t| if matches!(t, Target::Setting { name, .. } if name == "Ses düzeyi karıştırıcısı") { 500 } else { 0 });
         assert_eq!(rows[0].title, "Ses düzeyi karıştırıcısı");
     }
 
@@ -257,8 +257,8 @@ mod tests {
             entry("Add or remove programs", "Apps & features", "uninstall", Launch::Page("SettingsPageAppsSizes".into())),
             entry("Bluetooth and other devices settings", "", "bluetooth;pairing", Launch::Page("SettingsPageDevices".into())),
         ];
-        assert_eq!(rows_of(&all, &fold("add remove"), &|_| 0)[0].title, "Add or remove programs");
-        assert_eq!(rows_of(&all, &fold("bluetooth"), &|_| 0)[0].title, "Bluetooth and other devices settings");
-        assert_eq!(rows_of(&all, &fold("bluetooth pairing"), &|_| 0)[0].title, "Bluetooth and other devices settings");
+        assert_eq!(rows_of(&all, &ParsedQuery::new(fold("add remove")), &|_| 0)[0].title, "Add or remove programs");
+        assert_eq!(rows_of(&all, &ParsedQuery::new(fold("bluetooth")), &|_| 0)[0].title, "Bluetooth and other devices settings");
+        assert_eq!(rows_of(&all, &ParsedQuery::new(fold("bluetooth pairing")), &|_| 0)[0].title, "Bluetooth and other devices settings");
     }
 }

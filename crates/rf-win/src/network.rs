@@ -124,6 +124,41 @@ pub fn network_shortcuts() -> Vec<(String, PathBuf)> {
     shortcuts_in(&dir)
 }
 
+/// Takes one of [`network_shortcuts`] away by its name. Only the shortcut: nothing on the server is touched, or even asked for, so it
+/// works with the server switched off (issue 8853).
+pub fn remove_network_shortcut(name: &str) -> std::io::Result<()> {
+    let dir = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Network Shortcuts")).ok_or(std::io::ErrorKind::NotFound)?;
+    remove_shortcut_in(&dir, name)
+}
+
+/// The two files Windows makes for a location and then the folder, by name and never recursively: a folder holding anything else stays.
+fn remove_shortcut_in(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+    let place = dir.join(name);
+    if place.parent() != Some(dir) || !place.join("target.lnk").is_file() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    // (Windows marks the folder read-only, so that it reads desktop.ini; such a folder cannot be removed)
+    let writable = |p: &std::path::Path| {
+        if let Ok(m) = std::fs::metadata(p)
+            && m.permissions().readonly()
+        {
+            let mut perm = m.permissions();
+            perm.set_readonly(false);
+            let _ = std::fs::set_permissions(p, perm);
+        }
+    };
+    for file in ["target.lnk", "desktop.ini"] {
+        let p = place.join(file);
+        writable(&p);
+        match std::fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    writable(&place);
+    std::fs::remove_dir(&place)
+}
+
 fn shortcuts_in(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<(String, PathBuf)> = rd
@@ -353,6 +388,32 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, "Phone");
         assert!(got[0].1.to_string_lossy().trim_end_matches('/').eq_ignore_ascii_case("ftp://192.0.2.1"), "{got:?}");
+    }
+
+    /// Issue 8853: the location goes with the two files Windows made for it, and nothing beside or under it is taken along.
+    #[test]
+    fn removing_a_network_location_takes_only_its_shortcut() {
+        let dir = std::env::temp_dir().join(format!("rf-netloc-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for place in ["Phone", "Kept", "Full"] {
+            std::fs::create_dir_all(dir.join(place)).unwrap();
+            std::fs::write(dir.join(place).join("target.lnk"), "x").unwrap();
+            std::fs::write(dir.join(place).join("desktop.ini"), "x").unwrap();
+        }
+        std::fs::write(dir.join("Full").join("mine.txt"), "x").unwrap();
+        let mut read_only = std::fs::metadata(dir.join("Phone")).unwrap().permissions();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(dir.join("Phone"), read_only).unwrap();
+        remove_shortcut_in(&dir, "Phone").unwrap();
+        assert!(!dir.join("Phone").exists());
+        assert!(dir.join("Kept").join("target.lnk").is_file());
+        assert!(remove_shortcut_in(&dir, "Full").is_err());
+        assert!(dir.join("Full").join("mine.txt").is_file());
+        for not_one in ["", "..", "Gone", r"Kept\..\Kept"] {
+            assert!(remove_shortcut_in(&dir, not_one).is_err(), "{not_one}");
+        }
+        assert!(dir.join("Kept").join("target.lnk").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

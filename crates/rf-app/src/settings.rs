@@ -156,11 +156,9 @@ impl SettingsExt for Settings {
             gpui_platform_windows::hybrid::set_mode(renderer_mode(self.renderer, crate::background::DOCK_PROCESS.load(Ordering::Relaxed)));
         }
         // HyperGlass is the graphics card's: with the CPU renderer chosen the Glass backdrop shows as Acrylic (`rf_settings::glass_gpu`)
-        let cpu = match env_renderer_pref() {
-            Some(p) => p == RendererPref::Cpu,
-            None => self.renderer == RendererPref::Cpu,
-        };
-        set_glass_cpu_renderer(cpu);
+        let renderer = env_renderer_pref().unwrap_or(self.renderer);
+        set_glass_cpu_renderer(renderer == RendererPref::Cpu);
+        set_glass_card_chosen(renderer == RendererPref::Gpu);
     }
 
     fn apply_text_size(&self) {
@@ -338,8 +336,13 @@ pub(crate) fn window_theme_changed(old: &Settings, new: &Settings) -> bool {
 
 /// Whether the files' icons come from somewhere else now, so that every picture made is a wrong one. Another light or dark theme is not
 /// that: Windows' icons and the thumbnails are the same in both, and an icon pack's pictures are kept per appearance.
-fn icon_source_changed(old: &Settings, new: &Settings) -> bool {
+pub(crate) fn icon_source_changed(old: &Settings, new: &Settings) -> bool {
     new.icon_theme != old.icon_theme || new.icon_theme_pack != old.icon_theme_pack || new.theme_folder != old.theme_folder
+}
+
+/// Whether the custom shortcut table changed, so active GPUI key bindings must be rebuilt.
+pub(crate) fn keybindings_changed(old: &Settings, new: &Settings) -> bool {
+    old.keybindings != new.keybindings
 }
 
 /// Cached value of `Settings::catch_explorer_windows` so Dock click actions can check it without reading settings on the worker thread.
@@ -391,6 +394,10 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         crate::hyperdrive::apply(s.hyperdrive_enabled, cx);
     }
     s.apply_side_effects();
+    // Rebuild active shortcuts whenever a reset, import or other settings update changes `[keybindings]`.
+    if keybindings_changed(&old, &s) && crate::actions::is_bound(cx) {
+        crate::actions::rebind(cx);
+    }
     // GPUI's own animations (the message windows) ask GPUI, not `animations()`, and it was told only when a tab was opened: until then
     // a change of Settings > Animations did nothing to them.
     if s.animations != old.animations {
@@ -411,19 +418,36 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     });
     // (Ferry follows its settings: started, stopped, started anew, or shown to others differently)
     crate::ferry::apply(cx);
-    if icon_pack_changed || theme_changed {
+    follow_icon_source(icon_pack_changed, theme_changed, cx);
+    // (the material, HyperGlass' values and the language are in the add-ons' look too)
+    crate::addon_look::refresh(cx);
+    cx.refresh_windows();
+}
+
+/// The files' icons come from somewhere else (`source`), or the app went light or dark (`theme`): what was made before is forgotten.
+///
+/// The Dock's process, which draws our desktop, calls this too when it reads the settings again. It did not, and kept its pictures:
+/// a desktop icon stayed the old one at the size it had been drawn at, while every other size showed the new icon theme.
+pub(crate) fn follow_icon_source(source: bool, theme: bool, cx: &mut App) {
+    if source || theme {
         // A newly installed pack must be visible without a restart, and a system-theme switch must pick the other variant.
         crate::icon_theme::clear_caches();
     }
-    if icon_pack_changed {
+    if source {
         // (not for another theme alone: every row drew our placeholder icon until its own was made again)
         crate::image_cache::clear_for_pack_change(cx);
         crate::icon_theme::refresh_packs();
         prewarm_icon_pack(cx);
     }
-    // (the material, HyperGlass' values and the language are in the add-ons' look too)
-    crate::addon_look::refresh(cx);
-    cx.refresh_windows();
+}
+
+/// Bookkeeping only (`starts`, `first_start_ms`): what no window draws and no side effect reads. It goes into the global and to the
+/// file, and that is all: no copy of the old settings to compare with, no `apply_side_effects` over again, no window refreshed, and
+/// `changes` is not counted up, as with the suggestions' card. Through [`update`] counting a start before the first window cost two
+/// clones of all the settings, every side effect a second time and a refresh of no window yet.
+pub fn update_bookkeeping(cx: &mut App, f: impl FnOnce(&mut Settings)) {
+    cx.update_global::<Settings, _>(|s, _| f(s));
+    cx.global::<Settings>().clone().save_in_background(|_| {});
 }
 
 /// What a press on a switch does: turns the setting `set` writes the other way round. `on` is what the switch showed when it was
@@ -449,11 +473,12 @@ fn flip_in(s: &mut Settings, stale: bool, on: bool, set: fn(&mut Settings, bool)
 /// written once the changes have settled (the pane resize does the same), so a drag is not hundreds of writes.
 pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let old = cx.global::<Settings>().clone();
+    // Only the theme is compared below, so keep that one small value instead of cloning all settings on every step of a drag.
+    let old_theme = cx.global::<Settings>().theme;
     cx.update_global::<Settings, _>(|s, _| f(s));
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cx.global::<Settings>().apply_side_effects();
-    let look_changed = old.theme != cx.global::<Settings>().theme;
+    let look_changed = old_theme != cx.global::<Settings>().theme;
     if look_changed {
         apply_window_theme(cx);
         crate::icon_theme::clear_caches();
@@ -1120,6 +1145,13 @@ show_hidden = true").unwrap();
         // a settings file written before the switch existed reads as off
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert!(!old.double_click_closes_tab);
+    }
+
+    #[test]
+    fn a_middle_click_on_the_tab_bar_does_not_open_a_tab_until_asked() {
+        assert!(!Settings::default().middle_click_opens_tab, "off by default as a new setting");
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.middle_click_opens_tab);
     }
 
     #[test]
@@ -2153,6 +2185,29 @@ mod hidden_recent_tests {
         assert!(bad != good, "the test file really has a theme line to spoil");
         let slow = Settings::parse_lenient(&bad).unwrap();
         assert!(slow.show_hidden && slow.dismissed_update.as_deref() == Some("9.9.9"));
+    }
+
+    #[test]
+    fn keybindings_changed_detects_resets_imports_and_ignores_other_settings() {
+        use super::{Settings, keybindings_changed};
+        let mut custom = Settings::default();
+        custom.keybindings.record("f8", "ToggleDualPane");
+
+        let mut page_reset = custom.clone();
+        crate::settings_reset::reset_fields(&mut page_reset, crate::settings_nav::Sub::Shortcuts);
+        assert!(keybindings_changed(&custom, &page_reset), "resetting the Shortcuts page clears custom bindings");
+
+        let mut all_reset = custom.clone();
+        crate::settings_reset::reset_all_fields(&mut all_reset);
+        assert!(keybindings_changed(&custom, &all_reset), "resetting all settings clears custom bindings");
+
+        let mut imported = Settings::default();
+        imported.keybindings.record("f9", "ToggleDualPane");
+        assert!(keybindings_changed(&custom, &imported), "importing different shortcuts replaces bindings");
+
+        let mut unrelated = custom.clone();
+        unrelated.show_hidden = !unrelated.show_hidden;
+        assert!(!keybindings_changed(&custom, &unrelated), "unrelated setting changes keep bindings as they are");
     }
 
     #[test]

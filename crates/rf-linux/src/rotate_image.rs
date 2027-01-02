@@ -6,6 +6,8 @@
 //!   would move every offset of the EXIF part, and a maker's note has offsets of its own that cannot be followed), and it is not
 //!   re-encoded behind the user's back either: it says so.
 //! * PNG, BMP and a GIF of one picture: the pixels are turned and written back in the same format, which loses nothing in these.
+//!   An animated PNG is refused, as an animated GIF is, and a still PNG keeps what it holds beside the pixels (its texts and its
+//!   colour profile among them), the same way the Windows build keeps them.
 //!
 //! The result is written to a new file next to the original and replaces it only when it is complete, with the original's
 //! permissions. Formats that cannot be turned without a loss here (WebP, ICO, TIFF with several pages, HEIC) are not offered.
@@ -188,13 +190,38 @@ fn scratch_next_to(path: &Path) -> Result<(PathBuf, std::fs::File)> {
     bail!("a place for the new file could not be made")
 }
 
-/// Writes what `write` gives over `path` through a new file: the original is replaced only when the new one is complete, and keeps its permissions.
+/// Gives the file `to` the `user.` extended attributes of `from`: the tags, stars and comment other file managers put on a picture. The new
+/// file took the old one's place without them (#8676). What cannot be written is left out: the picture is turned all the same.
+fn copy_user_attributes(from: &Path, to: &std::fs::File) {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let Ok(from) = std::ffi::CString::new(from.as_os_str().as_bytes()) else { return };
+    // asked twice: how long the answer is, then the answer itself
+    let read = |call: &dyn Fn(*mut u8, usize) -> isize| {
+        let mut buf = vec![0u8; usize::try_from(call(std::ptr::null_mut(), 0)).ok()?];
+        let n = usize::try_from(call(buf.as_mut_ptr(), buf.len())).ok()?;
+        buf.truncate(n);
+        Some(buf)
+    };
+    // SAFETY: the path and each name are C strings, `to` stays open, and every buffer is given with its own length
+    let Some(names) = read(&|p, len| unsafe { libc::listxattr(from.as_ptr(), p.cast(), len) }) else { return };
+    for name in names.split_inclusive(|b| *b == 0).filter(|n| n.starts_with(b"user.")) {
+        let Ok(name) = std::ffi::CStr::from_bytes_with_nul(name) else { continue };
+        let Some(value) = read(&|p, len| unsafe { libc::getxattr(from.as_ptr(), name.as_ptr(), p.cast(), len) }) else { continue };
+        if unsafe { libc::fsetxattr(to.as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) } != 0 {
+            log::info!("rotate: {name:?} is not kept: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
+/// Writes what `write` gives over `path` through a new file: the original is replaced only when the new one is complete, and keeps its
+/// permissions, tags and comment.
 fn replace_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
     let permissions = std::fs::metadata(path)?.permissions();
     let (tmp, mut file) = scratch_next_to(path)?;
     let done = (|| -> Result<()> {
         write(&mut file)?;
         file.flush()?;
+        copy_user_attributes(path, &file);
         file.sync_all()?;
         drop(file);
         std::fs::set_permissions(&tmp, permissions)?;
@@ -207,9 +234,78 @@ fn replace_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()
     done
 }
 
+/// A PNG's chunks: the name, and the whole chunk (length, name, data, checksum). `None`: no PNG, or a damaged one.
+fn png_chunks(png: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+    let mut rest = png.strip_prefix(PNG_SIGNATURE)?;
+    let mut chunks = Vec::new();
+    loop {
+        let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let name: [u8; 4] = rest.get(4..8)?.try_into().ok()?;
+        let (chunk, after) = rest.split_at_checked(len.checked_add(12)?)?;
+        chunks.push((name, chunk));
+        if &name == b"IEND" {
+            return Some(chunks);
+        }
+        rest = after;
+    }
+}
+
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// The turned PNG `new` (as the encoder wrote it) with what `old` holds beside the pixels, byte for byte and in its order, in place
+/// of what the encoder made up. The same rule as the Windows build (`rf_win::rotate`).
+fn png_with_parts(old: &[u8], new: &[u8]) -> Result<Vec<u8>> {
+    let damaged = || anyhow::Error::msg("the PNG file is damaged");
+    let (old, new) = (png_chunks(old).ok_or_else(damaged)?, png_chunks(new).ok_or_else(damaged)?);
+    // (IHDR's data starts at 8: width, height, bits, color type)
+    let colors = |chunks: &[([u8; 4], &[u8])]| chunks.first().and_then(|(_, ihdr)| Some((*ihdr.get(16)?, *ihdr.get(17)?)));
+    let (was, is) = (colors(&old).ok_or_else(damaged)?, colors(&new).ok_or_else(damaged)?);
+    let has = |name: &[u8; 4]| old.iter().any(|(n, _)| n == name);
+    // (gray with transparency can come back as RGB: the profile of a gray picture does not fit that)
+    if has(b"iCCP") && (was.1 & 2 == 0) != (is.1 & 2 == 0) {
+        bail!("this PNG cannot be turned without changing its colours. The file was left as it was");
+    }
+    let kept = |name: &[u8; 4]| match name {
+        b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND" => false,
+        b"cHRM" | b"gAMA" | b"iCCP" | b"sRGB" | b"cICP" | b"mDCV" | b"cLLI" | b"sPLT" | b"tIME" => true,
+        b"sBIT" | b"bKGD" => was == is,
+        // (the PNG specification: a small fourth letter is a chunk that may be copied to a changed picture)
+        _ => name[3].is_ascii_lowercase(),
+    };
+    let first = |name: &[u8; 4]| old.iter().position(|(n, _)| n == name);
+    let pixels = first(b"IDAT").ok_or_else(damaged)?;
+    let palette = first(b"PLTE").unwrap_or(pixels).min(pixels);
+
+    let mut out = PNG_SIGNATURE.to_vec();
+    let put_old = |out: &mut Vec<u8>, part: std::ops::Range<usize>| {
+        for (name, chunk) in &old[part] {
+            if name == b"pHYs" && chunk.len() == 21 {
+                // the resolution across is the one down now: x (4 bytes), y (4), unit, then the checksum of name and data
+                let mut turned = chunk.to_vec();
+                turned[8..12].copy_from_slice(&chunk[12..16]);
+                turned[12..16].copy_from_slice(&chunk[8..12]);
+                let sum = crc32fast::hash(&turned[4..17]);
+                turned[17..].copy_from_slice(&sum.to_be_bytes());
+                out.extend_from_slice(&turned);
+            } else if kept(name) {
+                out.extend_from_slice(chunk);
+            }
+        }
+    };
+    let put_new = |out: &mut Vec<u8>, names: &[&[u8; 4]]| new.iter().filter(|(n, _)| names.contains(&n)).for_each(|(_, chunk)| out.extend_from_slice(chunk));
+    put_new(&mut out, &[b"IHDR"]);
+    put_old(&mut out, 0..palette);
+    put_new(&mut out, &[b"PLTE", b"tRNS"]);
+    put_old(&mut out, palette..pixels);
+    put_new(&mut out, &[b"IDAT"]);
+    put_old(&mut out, pixels..old.len());
+    put_new(&mut out, &[b"IEND"]);
+    Ok(out)
+}
+
 /// Turns the pixels of a PNG, BMP or one-picture GIF and writes it back in the same format.
 fn turn_pixels(path: &Path, clockwise: bool) -> Result<()> {
-    use image::{ImageDecoder, ImageFormat};
+    use image::{ImageDecoder, ImageEncoder, ImageFormat};
     let format = match ext_of(path).as_str() {
         "png" => ImageFormat::Png,
         "bmp" => ImageFormat::Bmp,
@@ -221,13 +317,31 @@ fn turn_pixels(path: &Path, clockwise: bool) -> Result<()> {
         let decoder = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(std::fs::File::open(path)?))?;
         ensure!(decoder.into_frames().take(2).count() < 2, "an animated GIF cannot be turned");
     }
-    let decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+    let old_png = if format == ImageFormat::Png { std::fs::read(path)? } else { Vec::new() };
+    // (the decoder sees the first picture of an animated PNG only: turning it would throw the rest away with no warning)
+    ensure!(!png_chunks(&old_png).is_some_and(|c| c.iter().any(|(n, _)| n == b"acTL")), "an animated PNG cannot be turned");
+    let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     image::Limits::default().reserve(decoder.total_bytes())?;
+    let profile = decoder.icc_profile().ok().flatten();
     let img = image::DynamicImage::from_decoder(decoder)?;
     let turned = if clockwise { img.rotate90() } else { img.rotate270() };
     replace_with(path, |f| {
+        if png_chunks(&old_png).is_some() {
+            // (what the file holds beside the pixels goes back byte for byte: its texts and its colour profile among them)
+            let mut buf = Vec::new();
+            turned.write_to(&mut std::io::Cursor::new(&mut buf), ImageFormat::Png)?;
+            return Ok(f.write_all(&png_with_parts(&old_png, &buf)?)?);
+        }
         let mut out = std::io::BufWriter::new(&mut *f);
-        turned.write_to(&mut out, format)?;
+        match profile {
+            // (what its colours mean: without it a picture from a wide-gamut screen looks washed out or too strong, #8677)
+            Some(profile) if format == ImageFormat::Png => {
+                let mut encoder = image::codecs::png::PngEncoder::new(&mut out);
+                encoder.set_icc_profile(profile)?;
+                turned.write_with_encoder(encoder)?;
+            }
+            _ => turned.write_to(&mut out, format)?,
+        }
         out.flush()?;
         Ok(())
     })
@@ -319,6 +433,31 @@ mod tests {
         }
         for no in ["a.webp", "a.ico", "a.tif", "a.heic", "a.txt", "a"] {
             assert!(!can_rotate(Path::new(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_turned_picture_keeps_its_tags_and_its_stars() {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        let s = Scratch::new("tags");
+        for name in ["a.jpg", "a.png"] {
+            let path = s.file(name);
+            picture().save(&path).unwrap();
+            for (key, value) in [(c"user.xdg.tags", "beach,summer"), (c"user.baloo.rating", "8"), (c"user.empty", "")] {
+                // SAFETY: C strings, and the value with its own length
+                if unsafe { libc::setxattr(c(&path).as_ptr(), key.as_ptr(), value.as_ptr().cast(), value.len(), 0) } != 0 {
+                    eprintln!("skipped: the temp folder's file system has no extended attributes");
+                    return;
+                }
+            }
+            rotate(&path, true).unwrap();
+            for (key, value) in [(c"user.xdg.tags", "beach,summer"), (c"user.baloo.rating", "8"), (c"user.empty", "")] {
+                let mut buf = [0u8; 64];
+                // SAFETY: as above
+                let n = unsafe { libc::getxattr(c(&path).as_ptr(), key.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+                assert_eq!(usize::try_from(n).ok().map(|n| &buf[..n]), Some(value.as_bytes()), "{name}: {key:?}");
+            }
         }
     }
 
@@ -475,6 +614,86 @@ mod tests {
         picture().save(&bmp).unwrap();
         rotate(&bmp, true).unwrap();
         assert_eq!(image::open(&bmp).unwrap().dimensions(), (2, 4));
+    }
+
+    #[test]
+    fn a_turned_png_keeps_its_colour_profile() {
+        use image::ImageEncoder;
+        let profile = |path: &Path| image::ImageReader::open(path).unwrap().into_decoder().unwrap().icc_profile().unwrap();
+        let s = Scratch::new("profile");
+        let path = s.file("a.png");
+        let mut encoder = image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap());
+        encoder.set_icc_profile(b"Display P3 would be here".to_vec()).unwrap();
+        picture().write_with_encoder(encoder).unwrap();
+        assert!(profile(&path).is_some());
+        rotate(&path, true).unwrap();
+        assert_eq!(profile(&path).as_deref(), Some(&b"Display P3 would be here"[..]));
+        assert_eq!(image::open(&path).unwrap().dimensions(), (2, 4));
+        // one without a profile gets none
+        let plain = s.file("plain.png");
+        picture().save(&plain).unwrap();
+        rotate(&plain, true).unwrap();
+        assert_eq!(profile(&plain), None);
+    }
+
+    /// Issue 9001: only the first picture was read, and written over all of them.
+    #[test]
+    fn an_animated_png_is_refused_and_left_as_it_is() {
+        let s = Scratch::new("apng");
+        let many = s.file("many.png");
+        let mut enc = png::Encoder::new(std::fs::File::create(&many).unwrap(), 2, 1);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_animated(2, 0).unwrap();
+        let mut w = enc.write_header().unwrap();
+        for shade in [10, 200] {
+            w.write_image_data(&[shade; 6]).unwrap();
+        }
+        w.finish().unwrap();
+        let before = std::fs::read(&many).unwrap();
+        let err = rotate(&many, true).unwrap_err();
+        assert!(format!("{err:#}").contains("animated"), "{err:#}");
+        assert_eq!(std::fs::read(&many).unwrap(), before);
+    }
+
+    fn chunk(name: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut c = (data.len() as u32).to_be_bytes().to_vec();
+        c.extend_from_slice(name);
+        c.extend_from_slice(data);
+        c.extend_from_slice(&crc32fast::hash(&c[4..]).to_be_bytes());
+        c
+    }
+
+    /// The test picture as a PNG with `before` after its header and `after` before its end.
+    fn png_bytes(before: &[Vec<u8>], after: &[Vec<u8>]) -> Vec<u8> {
+        let mut plain = Vec::new();
+        picture().write_to(&mut std::io::Cursor::new(&mut plain), image::ImageFormat::Png).unwrap();
+        // (signature 8 and IHDR 25 bytes; IEND 12)
+        [&plain[..33], &before.concat(), &plain[33..plain.len() - 12], &after.concat(), &plain[plain.len() - 12..]].concat()
+    }
+
+    #[test]
+    fn an_animated_png_is_refused_and_a_still_one_keeps_its_notes() {
+        let s = Scratch::new("png-notes");
+        let animated = s.file("animated.png");
+        let data = png_bytes(&[chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0])], &[]);
+        std::fs::write(&animated, &data).unwrap();
+        let err = rotate(&animated, true).unwrap_err();
+        assert!(format!("{err:#}").contains("animated"), "{err:#}");
+        assert_eq!(std::fs::read(&animated).unwrap(), data, "the file is as it was");
+
+        let path = s.file("a.png");
+        let note = chunk(b"tEXt", b"Note\0keep me");
+        let resolution = |x: u32, y: u32| chunk(b"pHYs", &[&x.to_be_bytes()[..], &y.to_be_bytes(), &[1]].concat());
+        let late = chunk(b"tIME", &[7, 234, 11, 3, 10, 0, 0]);
+        std::fs::write(&path, png_bytes(&[note.clone(), resolution(300, 150)], &[late.clone()])).unwrap();
+        rotate(&path, true).unwrap();
+        let after = std::fs::read(&path).unwrap();
+        let chunks = png_chunks(&after).unwrap();
+        let has = |part: &[u8]| chunks.iter().any(|(_, c)| *c == part);
+        assert!(has(&note), "the text note stays");
+        assert!(has(&late), "the time stays");
+        assert!(has(&resolution(150, 300)), "the resolution turns with the picture");
+        assert_eq!(image::open(&path).unwrap().dimensions(), (2, 4));
     }
 
     #[test]

@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use gpui::*;
@@ -199,7 +201,14 @@ pub struct ArchiveView {
     /// The shown rows (built when the tree or the open folders change, not every frame).
     rows: Option<Rc<Vec<ShownRow>>>,
     scroll: UniformListScrollHandle,
+    stop: Arc<AtomicBool>,
     _task: Task<()>,
+}
+
+impl Drop for ArchiveView {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// (depth, key, name, is a folder, size, date, open, icon)
@@ -210,7 +219,10 @@ impl ArchiveView {
         let p = path.clone();
         let opts = crate::archive_view::options(&path);
         // the tree is built off the UI thread too (hundreds of thousands of entries take a while)
-        let task = cx.background_spawn(async move { rf_archive::list_with(&p, &opts).map(|list| build_tree(&list)) });
+        // (given up when the window goes on to another file, see `Drop`)
+        let stop = Arc::new(AtomicBool::new(false));
+        let gone = stop.clone();
+        let task = cx.background_spawn(async move { rf_archive::list_until(&p, &opts, &|| gone.load(Ordering::Relaxed)).map(|list| build_tree(&list)) });
         let task = cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |v, cx| {
@@ -234,7 +246,7 @@ impl ArchiveView {
                 cx.notify();
             });
         });
-        Self { path, tree: None, error: None, open: HashSet::new(), rows: None, scroll: UniformListScrollHandle::new(), _task: task }
+        Self { path, tree: None, error: None, open: HashSet::new(), rows: None, scroll: UniformListScrollHandle::new(), stop, _task: task }
     }
 
     fn kind_label(&self) -> String {

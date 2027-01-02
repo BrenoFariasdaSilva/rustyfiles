@@ -5,6 +5,7 @@
 //! of the subfolders ([`crate::treecompare`]) that something inside it differs ([`compare_with_inside`]). The comparison reads
 //! nothing from the disk but the contents check ([`same_content`]), which the caller runs off the UI thread.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -72,6 +73,34 @@ pub fn name_key(name: &str) -> String {
     name.chars().flat_map(char::to_lowercase).collect()
 }
 
+/// [`name_key`] without the allocation when the name already is its key, as a name written in lower case is, and as every name
+/// is on Linux: looking a mark up by name then allocates nothing.
+pub(crate) fn name_key_cow(name: &str) -> Cow<'_, str> {
+    let already = cfg!(target_os = "linux")
+        || name.chars().all(|c| {
+            let mut lower = c.to_lowercase();
+            lower.next() == Some(c) && lower.next().is_none()
+        });
+    if already { Cow::Borrowed(name) } else { Cow::Owned(name_key(name)) }
+}
+
+/// The [`name_key`] of every item, in the items' order: made once and shared by everything that compares the items, instead of
+/// remaking a name's key at every step of the comparison.
+pub(crate) fn name_keys(items: &[Item]) -> Vec<String> {
+    items.iter().map(|i| name_key(i.name)).collect()
+}
+
+/// Where each key of the right side sits in it, borrowing the keys instead of owning a second copy of each. Of two right items
+/// with one key the later one is the one compared, as collecting them into a map by key gave; the earlier one is then matched
+/// by nothing and is unique on its side.
+pub(crate) fn right_index(right_keys: &[String]) -> HashMap<&str, usize> {
+    let mut index = HashMap::with_capacity(right_keys.len());
+    for (i, key) in right_keys.iter().enumerate() {
+        index.insert(key.as_str(), i);
+    }
+    index
+}
+
 /// A finished contents check of one pair of files, kept with the facts it was made on: once a file changes, it no longer counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContentCheck {
@@ -108,7 +137,7 @@ pub struct Marks {
 
 impl Marks {
     pub fn get(&self, name: &str) -> Option<Mark> {
-        self.by_key.get(&name_key(name)).copied()
+        self.by_key.get(name_key_cow(name).as_ref()).copied()
     }
 }
 
@@ -128,28 +157,47 @@ pub fn compare(left: &[Item], right: &[Item], checks: &ContentChecks) -> Compari
 /// [`compare`], with `inside` saying by [`name_key`] which folders that both sides have differ inside (from a walk of the
 /// subfolders): those get [`Mark::DiffersInside`] on both sides instead of counting as equal.
 pub fn compare_with_inside(left: &[Item], right: &[Item], checks: &ContentChecks, inside: &dyn Fn(&str) -> bool) -> Comparison {
-    let right_by_key: HashMap<String, &Item> = right.iter().map(|i| (name_key(i.name), i)).collect();
+    let (left_keys, right_keys) = (name_keys(left), name_keys(right));
+    compare_with_keys(left, right, &left_keys, &right_keys, &right_index(&right_keys), checks, inside)
+}
+
+/// [`compare_with_inside`] on keys made already ([`name_keys`] of each side and [`right_index`] of the right ones), for a caller
+/// that compares the same listings more than once: a key is cloned only for an item that gets a mark.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compare_with_keys(
+    left: &[Item],
+    right: &[Item],
+    left_keys: &[String],
+    right_keys: &[String],
+    right_index: &HashMap<&str, usize>,
+    checks: &ContentChecks,
+    inside: &dyn Fn(&str) -> bool,
+) -> Comparison {
+    debug_assert_eq!(left.len(), left_keys.len());
+    debug_assert_eq!(right.len(), right_keys.len());
     let mut out = Comparison::default();
-    let mut matched: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for l in left {
-        let key = name_key(l.name);
-        let Some(r) = right_by_key.get(&key) else {
-            out.left.add(key, Mark::Unique);
+    // by place in the right listing, not by name: of two right items with one key only the later is compared (see
+    // `right_index`), and the earlier one is unique on its side even when both are spelled the same
+    let mut matched = vec![false; right.len()];
+    for (l, key) in left.iter().zip(left_keys) {
+        let Some(&at) = right_index.get(key.as_str()) else {
+            out.left.add(key.clone(), Mark::Unique);
             continue;
         };
-        matched.insert(r.name);
-        let marks = match pair_marks(l, r, checks.get(&key)) {
-            None if l.dir && r.dir && inside(&key) => Some((Mark::DiffersInside, Mark::DiffersInside)),
+        matched[at] = true;
+        let r = &right[at];
+        let marks = match pair_marks(l, r, checks.get(key.as_str())) {
+            None if l.dir && r.dir && inside(key) => Some((Mark::DiffersInside, Mark::DiffersInside)),
             m => m,
         };
         if let Some((lm, rm)) = marks {
             out.left.add(key.clone(), lm);
-            out.right.add(key, rm);
+            out.right.add(key.clone(), rm);
         }
     }
-    for r in right {
-        if !matched.contains(r.name) {
-            out.right.add(name_key(r.name), Mark::Unique);
+    for (key, was_matched) in right_keys.iter().zip(&matched) {
+        if !was_matched {
+            out.right.add(key.clone(), Mark::Unique);
         }
     }
     out
@@ -214,36 +262,42 @@ impl ContentPair {
 /// The pairs a contents check reads, leaving out those already checked on the same facts. Empty files are equal without
 /// reading them.
 pub fn content_pairs(left: &[Item], right: &[Item], checks: &ContentChecks) -> Vec<ContentPair> {
-    let right_by_key: HashMap<String, &Item> = right.iter().map(|i| (name_key(i.name), i)).collect();
+    let (left_keys, right_keys) = (name_keys(left), name_keys(right));
+    content_pairs_with_keys(left, right, &left_keys, &right_index(&right_keys), checks)
+}
+
+/// [`content_pairs`] on keys made already, as [`compare_with_keys`] takes them: a key is cloned only for a pair that is given
+/// back.
+pub(crate) fn content_pairs_with_keys(left: &[Item], right: &[Item], left_keys: &[String], right_index: &HashMap<&str, usize>, checks: &ContentChecks) -> Vec<ContentPair> {
+    debug_assert_eq!(left.len(), left_keys.len());
     left.iter()
-        .filter(|l| !l.dir && l.size > 0)
-        .filter_map(|l| {
-            let key = name_key(l.name);
-            let r = right_by_key.get(&key)?;
+        .zip(left_keys)
+        .filter(|(l, _)| !l.dir && l.size > 0)
+        .filter_map(|(l, key)| {
+            let r = &right[*right_index.get(key.as_str())?];
             if r.dir || pair_marks(l, r, None).is_some() {
                 return None;
             }
-            let pair = ContentPair { key, left_name: l.name.to_string(), right_name: r.name.to_string(), size: l.size, left_ms: l.modified_ms, right_ms: r.modified_ms };
-            match checks.get(&pair.key) {
-                Some(c) if *c == pair.checked(c.same) => None,
-                _ => Some(pair),
+            match checks.get(key.as_str()) {
+                Some(c) if *c == ContentCheck { size: l.size, left_ms: l.modified_ms, right_ms: r.modified_ms, same: c.same } => None,
+                _ => Some(ContentPair { key: key.clone(), left_name: l.name.to_string(), right_name: r.name.to_string(), size: l.size, left_ms: l.modified_ms, right_ms: r.modified_ms }),
             }
         })
         .collect()
 }
 
-/// Whether two readers give the same bytes. `cancelled` is asked between chunks; `None` when it said yes. `progress` gets the
+/// Whether two readers give the same bytes. `cancelled` is asked between reads; `None` when it said yes. `progress` gets the
 /// bytes read from each side since the last call.
 pub fn same_reader(a: &mut dyn Read, b: &mut dyn Read, progress: &mut dyn FnMut(u64), cancelled: &dyn Fn() -> bool) -> std::io::Result<Option<bool>> {
     const CHUNK: usize = 1 << 20;
     let mut x = vec![0u8; CHUNK];
     let mut y = vec![0u8; CHUNK];
     loop {
+        let Some(n) = fill(a, &mut x, cancelled)? else { return Ok(None) };
+        let Some(m) = fill(b, &mut y, cancelled)? else { return Ok(None) };
         if cancelled() {
             return Ok(None);
         }
-        let n = fill(a, &mut x)?;
-        let m = fill(b, &mut y)?;
         if n != m || x[..n] != y[..m] {
             return Ok(Some(false));
         }
@@ -256,9 +310,13 @@ pub fn same_reader(a: &mut dyn Read, b: &mut dyn Read, progress: &mut dyn FnMut(
 
 /// Reads until `buf` is full or the reader ends: a reader may give less than asked for before its end (a network file does),
 /// and the two sides' chunks must line up.
-fn fill(r: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
+fn fill(r: &mut dyn Read, buf: &mut [u8], cancelled: &dyn Fn() -> bool) -> std::io::Result<Option<usize>> {
     let mut n = 0;
     while n < buf.len() {
+        // Filling a single chunk can take hundreds of reads on a slow share.
+        if cancelled() {
+            return Ok(None);
+        }
         match r.read(&mut buf[n..]) {
             Ok(0) => break,
             Ok(k) => n += k,
@@ -266,14 +324,24 @@ fn fill(r: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
             Err(e) => return Err(e),
         }
     }
-    Ok(n)
+    Ok(Some(n))
 }
 
 /// Whether two files have the same contents (see [`same_reader`]). Files of other sizes are told apart without reading them.
 pub fn same_content(a: &Path, b: &Path, progress: &mut dyn FnMut(u64), cancelled: &dyn Fn() -> bool) -> std::io::Result<Option<bool>> {
+    if cancelled() {
+        return Ok(None);
+    }
     let mut fa = std::fs::File::open(a)?;
+    if cancelled() {
+        return Ok(None);
+    }
     let mut fb = std::fs::File::open(b)?;
-    if fa.metadata()?.len() != fb.metadata()?.len() {
+    let same_size = fa.metadata()?.len() == fb.metadata()?.len();
+    if cancelled() {
+        return Ok(None);
+    }
+    if !same_size {
         return Ok(Some(false));
     }
     same_reader(&mut fa, &mut fb, progress, cancelled)
@@ -383,6 +451,26 @@ mod tests {
         assert_eq!(c.right.summary.total(), 0, "{:?}", c.right);
     }
 
+    /// A listing should not hold one name twice, but if it does, the later item is the one compared and the earlier one is
+    /// matched by nothing: unique on its side, and counted.
+    #[test]
+    fn the_later_of_two_right_items_with_one_name_is_the_one_compared() {
+        let left = [file("a.txt", 5, T)];
+        let right = [file("a.txt", 9, T), file("a.txt", 5, T)];
+        let c = compare(&left, &right, &ContentChecks::new());
+        assert_eq!(c.left.summary.total(), 0);
+        assert_eq!(c.right.get("a.txt"), Some(Mark::Unique));
+        assert_eq!(c.right.summary, Summary { unique: 1, ..Summary::default() });
+        // and the pair read for contents is with that same later item, whose size is the left one's
+        assert_eq!(content_pairs(&left, &right, &ContentChecks::new()).len(), 1);
+        // the other way round the later item is the one of another size, so they differ, and the earlier is still unique
+        let right = [file("a.txt", 5, T), file("a.txt", 9, T)];
+        let c = compare(&left, &right, &ContentChecks::new());
+        assert_eq!(c.left.get("a.txt"), Some(Mark::Differs));
+        assert_eq!(c.right.summary, Summary { unique: 1, differs: 1, ..Summary::default() });
+        assert!(content_pairs(&left, &right, &ContentChecks::new()).is_empty());
+    }
+
     #[test]
     fn a_composed_and_a_decomposed_name_are_two_files() {
         // NTFS keeps both in one folder: "é" composed on one side, decomposed (as a Mac writes it) on the other
@@ -457,6 +545,24 @@ mod tests {
     fn short_reads_do_not_make_equal_files_differ() {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i % 97) as u8).collect();
         assert_eq!(same_reader(&mut Trickle(&data), &mut &data[..], &mut |_| {}, &|| false).unwrap(), Some(true));
+    }
+
+    #[test]
+    fn cancelling_a_short_read_stops_before_the_next_read() {
+        let data = [0; 64];
+        let mut left = Trickle(&data);
+        let mut right = &data[..];
+        let asked = std::cell::Cell::new(false);
+        let answer = same_reader(&mut left, &mut right, &mut |_| panic!("unfinished chunk"), &|| asked.replace(true));
+        assert_eq!(answer.unwrap(), None);
+        assert_eq!(left.0.len(), data.len() - 7);
+        assert_eq!(right.len(), data.len());
+    }
+
+    #[test]
+    fn a_cancelled_comparison_does_not_open_the_next_pair() {
+        let missing = Path::new("");
+        assert_eq!(same_content(missing, missing, &mut |_| {}, &|| true).unwrap(), None);
     }
 
     #[test]

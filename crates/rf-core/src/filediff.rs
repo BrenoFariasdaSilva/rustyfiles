@@ -78,11 +78,7 @@ pub fn diff_lines<S: AsRef<str>>(a: &[S], b: &[S], cancelled: &dyn Fn() -> bool)
 }
 
 fn diff_lines_capped<S: AsRef<str>>(a: &[S], b: &[S], max_edits: usize, cancelled: &dyn Fn() -> bool) -> Option<LineDiff> {
-    // every distinct line gets a number: the search compares numbers, not strings
-    let mut ids: HashMap<&str, u32> = HashMap::new();
-    let a_ids = number(&mut ids, a.iter().map(AsRef::as_ref));
-    let b_ids = number(&mut ids, b.iter().map(AsRef::as_ref));
-    let (edits, coarse) = edit_script(&a_ids, &b_ids, max_edits, cancelled)?;
+    let (edits, coarse) = edit_script(a, b, max_edits, cancelled)?;
     Some(rows_of(&edits, coarse))
 }
 
@@ -98,12 +94,16 @@ fn number<'a>(ids: &mut HashMap<&'a str, u32>, lines: impl Iterator<Item = &'a s
 /// The edit script turning `a` into `b`: the common start and end are taken off first (most
 /// edits touch a few places of a long file), then Myers' greedy search finds the shortest script
 /// for the middle. Past `max_edits` the middle is removed and added as a whole (`true`).
-fn edit_script(a: &[u32], b: &[u32], max_edits: usize, cancelled: &dyn Fn() -> bool) -> Option<(Vec<Edit>, bool)> {
-    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
-    let (ma, mb) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
+fn edit_script<S: AsRef<str>>(a: &[S], b: &[S], max_edits: usize, cancelled: &dyn Fn() -> bool) -> Option<(Vec<Edit>, bool)> {
+    // Most edits have long unchanged edges. Compare those directly before allocating the
+    // interner; only the differing middle needs numeric line IDs for Myers' search.
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x.as_ref() == y.as_ref()).count();
+    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x.as_ref() == y.as_ref()).count();
+    let mut ids: HashMap<&str, u32> = HashMap::new();
+    let ma = number(&mut ids, a[prefix..a.len() - suffix].iter().map(AsRef::as_ref));
+    let mb = number(&mut ids, b[prefix..b.len() - suffix].iter().map(AsRef::as_ref));
     let mut edits: Vec<Edit> = (0..prefix).map(|i| Edit::Same(i, i)).collect();
-    let (middle, coarse) = match myers(ma, mb, max_edits, cancelled)? {
+    let (middle, coarse) = match myers(&ma, &mb, max_edits, cancelled)? {
         Some(m) => (m, false),
         None => ((0..ma.len()).map(Edit::Removed).chain((0..mb.len()).map(Edit::Added)).collect(), true),
     };
@@ -269,7 +269,8 @@ pub fn copy_block(left: &str, right: &str, d: &LineDiff, block: usize, from: Sid
     let ending = line_ending(if target_text.contains('\n') { target_text } else { source_text });
     let mut out = lines.join(ending);
     let last_break = if target_text.is_empty() { source_text.ends_with('\n') } else { target_text.ends_with('\n') };
-    if last_break && !lines.is_empty() {
+    // Without a break of its own, a final empty line disappears when the file is read again.
+    if !lines.is_empty() && (last_break || lines.last() == Some(&"")) {
         out.push_str(ending);
     }
     Some(out)
@@ -314,12 +315,18 @@ fn scan(a: &mut impl Read, b: &mut impl Read, mut at: u64, mut skipping: bool, c
         }
         let (na, nb) = (fill(a, &mut ba)?, fill(b, &mut bb)?);
         let n = na.min(nb);
-        for i in 0..n {
-            let differ = ba[i] != bb[i];
-            if skipping {
-                skipping = differ;
-            } else if differ {
-                return Ok(Some(at + i as u64));
+        // Comparing slices lets the standard library skip equal blocks at word/vector speed.
+        // A nonempty equal block also ends the run that next_difference was skipping.
+        if n > 0 && ba[..n] == bb[..n] {
+            skipping = false;
+        } else {
+            for i in 0..n {
+                let differ = ba[i] != bb[i];
+                if skipping {
+                    skipping = differ;
+                } else if differ {
+                    return Ok(Some(at + i as u64));
+                }
             }
         }
         if na != nb {
@@ -404,6 +411,22 @@ mod tests {
         assert!(d.is_same());
         assert_eq!(kinds(&d), [RowKind::Same; 3]);
         assert!(diff(&[], &[]).rows.is_empty());
+    }
+
+    #[test]
+    fn long_unchanged_edges_keep_the_original_line_numbers() {
+        let mut a = vec!["same"; 10_001];
+        let mut b = a.clone();
+        a[5_000] = "before";
+        b[5_000] = "after";
+        let d = diff(&a, &b);
+        check(&a, &b, &d);
+        assert_eq!(d.hunks, [5_000]);
+        assert_eq!((d.removed, d.added), (1, 1));
+        assert_eq!(d.rows[5_000], Row { kind: RowKind::Changed, left: Some(5_000), right: Some(5_000) });
+        let d = diff(&a, &a);
+        assert!(d.is_same());
+        assert_eq!(d.rows.len(), a.len());
     }
 
     #[test]
@@ -559,6 +582,20 @@ mod tests {
     }
 
     #[test]
+    fn identical_chunks_between_difference_runs_and_unequal_lengths() {
+        let a = vec![7u8; CHUNK * 3 + 3];
+        let mut b = a.clone();
+        b[..CHUNK].fill(8);
+        b[CHUNK * 2 + 2] = 9;
+        assert_eq!(bytes_first(&a, &b), Some(0));
+        assert_eq!(next_difference(&mut Cursor::new(&a), &mut Cursor::new(&b), 0, &never).unwrap(), Some((CHUNK * 2 + 2) as u64));
+        b.push(8);
+        assert_eq!(next_difference(&mut Cursor::new(&a), &mut Cursor::new(&b), (CHUNK * 2 + 2) as u64, &never).unwrap(), Some(a.len() as u64));
+        assert_eq!(next_difference(&mut Cursor::new(&a), &mut Cursor::new(&b), a.len() as u64, &never).unwrap(), None);
+        assert_eq!(bytes_first(&a, &a), None);
+    }
+
+    #[test]
     fn a_cancelled_scan_says_so() {
         let e = first_difference(&mut Cursor::new(b"a"), &mut Cursor::new(b"b"), &|| true).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Interrupted);
@@ -602,6 +639,13 @@ mod tests {
         assert_eq!(copy("", "x\r\ny\r\n", 0, Side::Right).unwrap(), "x\r\ny\r\n");
         // nor has a text of one line with no break: the copied lines' ending joins them, and no last break is added
         assert_eq!(copy("a\r\nb\r\n", "a", 0, Side::Left).unwrap(), "a\r\nb");
+    }
+
+    #[test]
+    fn copying_a_blank_line_at_the_end_keeps_it() {
+        assert_eq!(copy("a\n\n", "a", 0, Side::Left).unwrap(), "a\n\n");
+        assert_eq!(copy("a\r\nb", "a\n\n", 0, Side::Right).unwrap(), "a\r\n\r\n");
+        assert_eq!(copy("\n", "b", 0, Side::Left).unwrap(), "\n");
     }
 
     #[test]

@@ -13,6 +13,7 @@
 //!
 //! Blocking: call from a worker thread.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
@@ -545,8 +546,12 @@ pub fn run(steps: &[Step], opts: &RunOptions, recycler: &dyn Recycler, progress:
         progress(take, take, "");
         match recycler.recycle(&paths) {
             Ok(pairs) => {
+                // The originals go in a set, normalized once each: looking every path up in the
+                // list normalized both sides again on every comparison, so a run that recycled
+                // thousands of files did that work millions of times.
+                let recycled: HashSet<String> = pairs.iter().map(|(orig, _)| norm(orig)).collect();
                 for p in &paths {
-                    if !pairs.iter().any(|(orig, _)| norm(orig) == norm(p)) {
+                    if !recycled.contains(&norm(p)) {
                         rep.failed.push(Failure { path: p.clone(), message: tx("Geri Dönüşüm Kutusu'na gönderilemedi").to_string() });
                     }
                 }
@@ -1096,6 +1101,49 @@ mod tests {
         let rep = go(&p.steps, &RunOptions::manual(now()), &NoBin);
         assert_eq!(rep.skipped, [Skip { path: d2.p("a.tmpx"), why: Why::NoRecycleBin }]);
         assert!(d2.p("a.tmpx").exists());
+    }
+
+    #[test]
+    fn files_the_bin_does_not_report_are_listed_as_failed_in_order() {
+        // A bin that reports most files back, in the other order and spelled with capitals and
+        // forward slashes, and says nothing about every seventh one. The ones it does not report
+        // are the failures, in the order they were sent; a file sent twice is listed twice, and
+        // one reported twice is still just reported.
+        struct SomeMissing;
+        impl Recycler for SomeMissing {
+            fn can_recycle(&self, _: &Path) -> bool {
+                true
+            }
+            fn recycle(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+                let mut out: Vec<(PathBuf, PathBuf)> = paths
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i < 240 && i % 7 != 3)
+                    .map(|(_, p)| (PathBuf::from(p.to_string_lossy().replace('\\', "/").to_uppercase()), PathBuf::from(r"C:\$Recycle.Bin\x")))
+                    .collect();
+                out.reverse();
+                out.push(out[0].clone());
+                Ok(out)
+            }
+        }
+        let d = Dir::new("bin-missing");
+        let mut steps: Vec<Step> = (0..240)
+            .map(|i| {
+                let source = d.write(&format!("file-{i:03}.tmpx"), "x");
+                Step { source, dest: Dest::Recycle, rule_id: 1, rule_name: "çöp".into(), root: d.0.clone(), subfolders: false, size: 0, modified_ms: 0 }
+            })
+            .collect();
+        // the same file sent twice: once the bin never reports, once it does
+        steps.push(steps[3].clone());
+        steps.push(steps[4].clone());
+        let rep = go(&steps, &RunOptions::manual(now()), &SomeMissing);
+        assert!(rep.skipped.is_empty(), "{rep:?}");
+        assert_eq!(rep.record.recycled.len(), 207);
+        let mut want: Vec<PathBuf> = (0..240).filter(|i| i % 7 == 3).map(|i| d.p(&format!("file-{i:03}.tmpx"))).collect();
+        want.push(d.p("file-003.tmpx"));
+        let failed: Vec<PathBuf> = rep.failed.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(failed, want);
+        assert!(rep.failed.iter().all(|f| f.message == tx("Geri Dönüşüm Kutusu'na gönderilemedi")));
     }
 
     #[test]

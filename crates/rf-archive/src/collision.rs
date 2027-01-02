@@ -6,6 +6,7 @@
 //! policy. Nothing here touches the disk: `plan` groups the listed members and `CollisionFilter`
 //! leaves out the entries a chosen policy does not extract.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -72,79 +73,146 @@ pub fn plan(entries: &[ArchiveEntry], case_insensitive: bool) -> Vec<CaseConflic
 /// original index so `KeepFirst` / `KeepLast` can leave out identical-name duplicates by archive
 /// order, however parallel decoder workers schedule them.
 pub(crate) fn plan_ordered(entries: &[(usize, &ArchiveEntry)], case_insensitive: bool) -> Vec<CaseConflict> {
-    // key -> (entries at that exact destination, earliest child that needs it as a directory)
-    let mut buckets: HashMap<String, Vec<ConflictEntry>> = HashMap::new();
-    let mut order_of_key: Vec<String> = Vec::new();
-    let mut implicit_dir: HashMap<String, (usize, String, PathBuf)> = HashMap::new();
+    // Count destinations first. Most archives have no clash, so a ConflictEntry, with its cloned
+    // member name, destination and relative path, is built only for a member of a real collision.
+    struct Count {
+        n: u32,
+        first: usize,
+        seq: u32,
+        file: bool,
+        dir: bool,
+    }
+    let mut counts: HashMap<String, Count> = HashMap::with_capacity(entries.len());
+    let mut next_seq = 0u32;
+    // Members after the first at one destination, in listing order: (position, destination number)
+    let mut repeats: Vec<(usize, u32)> = Vec::new();
+    // Folded ancestor -> the earliest child that needs it as a folder, as (archive order, position,
+    // ancestor length in that child's destination). The folder itself is rebuilt from that child,
+    // and only if a file actually meets it.
+    let mut implicit_dir: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    // Ancestors already recorded, as spelled: a folder shared by many members is folded once.
+    let mut seen_ancestors: HashSet<String> = HashSet::new();
 
-    for &(ix, e) in entries {
+    for (pos, &(ix, e)) in entries.iter().enumerate() {
         if e.is_link {
             continue;
         }
-        let Ok(Some(rel)) = sanitize(&e.path) else { continue };
-        let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-        if parts.is_empty() {
-            continue;
-        }
+        let Some((dest, _rel)) = destination(e) else { continue };
         // every strict ancestor of a member is a directory the extraction needs
-        let mut anc = String::new();
-        let mut anc_path = PathBuf::new();
-        for (i, part) in parts.iter().enumerate() {
-            if i > 0 {
-                anc.push('/');
+        for (slash, _) in dest.match_indices('/') {
+            let anc = &dest[..slash];
+            if seen_ancestors.contains(anc) {
+                continue;
             }
-            anc.push_str(part);
-            anc_path.push(part);
-            if i + 1 < parts.len() {
-                let folded = if case_insensitive { anc.to_lowercase() } else { anc.clone() };
-                implicit_dir.entry(folded).or_insert_with(|| (ix, anc.clone(), anc_path.clone()));
+            seen_ancestors.insert(anc.to_owned());
+            implicit_dir.entry(fold(anc, case_insensitive)).or_insert((ix, pos, slash));
+        }
+        let key = fold_owned(dest, case_insensitive);
+        match counts.entry(key) {
+            Entry::Occupied(mut slot) => {
+                let count = slot.get_mut();
+                count.n += 1;
+                count.file |= !e.is_dir;
+                count.dir |= e.is_dir;
+                repeats.push((pos, count.seq));
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(Count { n: 1, first: pos, seq: next_seq, file: !e.is_dir, dir: e.is_dir });
+                next_seq += 1;
             }
         }
-        let dest = parts.join("/");
-        let key = if case_insensitive { dest.to_lowercase() } else { dest.clone() };
-        if !buckets.contains_key(&key) {
-            order_of_key.push(key.clone());
-        }
-        buckets.entry(key).or_default().push(ConflictEntry {
-            path: e.path.clone(),
-            dest,
-            size: e.size,
-            is_dir: e.is_dir,
-            modified_ms: e.modified_ms,
-            rel,
-            order: ix,
-        });
     }
 
-    let mut out = Vec::new();
-    for key in order_of_key {
-        let mut members = buckets.remove(&key).unwrap_or_default();
-        if members.is_empty() {
-            continue;
+    // A destination clashes when a file shares it with another member, or with a folder a child
+    // needs. Folders alone merge, and one member alone is no collision.
+    struct Bucket {
+        seq: u32,
+        key: String,
+        dir: bool,
+        positions: Vec<usize>,
+    }
+    let mut buckets: Vec<Bucket> = Vec::new();
+    for (key, count) in counts {
+        if count.file && (count.n > 1 || implicit_dir.contains_key(&key)) {
+            buckets.push(Bucket { seq: count.seq, key, dir: count.dir, positions: vec![count.first] });
         }
-        if !members.iter().any(|m| m.is_dir)
-            && let Some((order, dest, rel)) = implicit_dir.get(&key)
+    }
+    if buckets.is_empty() {
+        return Vec::new();
+    }
+    // the order destinations were first listed in, as the groups were built before
+    buckets.sort_by_key(|b| b.seq);
+    let at: HashMap<u32, usize> = buckets.iter().enumerate().map(|(i, b)| (b.seq, i)).collect();
+    for (pos, seq) in repeats {
+        if let Some(&i) = at.get(&seq) {
+            buckets[i].positions.push(pos);
+        }
+    }
+
+    let mut out = Vec::with_capacity(buckets.len());
+    for bucket in buckets {
+        let mut members: Vec<ConflictEntry> = bucket.positions.iter().filter_map(|&pos| member(entries[pos])).collect();
+        if !bucket.dir
+            && let Some(&(order, pos, len)) = implicit_dir.get(&bucket.key)
+            && let Some((dest, _rel)) = destination(entries[pos].1)
         {
+            let anc = &dest[..len];
             members.push(ConflictEntry {
-                path: format!("{dest}/"),
-                dest: dest.clone(),
+                path: format!("{anc}/"),
+                dest: anc.to_owned(),
                 size: 0,
                 is_dir: true,
                 modified_ms: 0,
-                rel: rel.clone(),
-                order: *order,
+                rel: anc.split('/').collect(),
+                order,
             });
         }
-        // no collision: one entry (also an implicit directory alone is no member), or only folders
-        if members.len() < 2 || members.iter().all(|m| m.is_dir) {
-            continue;
-        }
         members.sort_by_key(|m| m.order);
-        out.push(CaseConflict { name: key, entries: members });
+        out.push(CaseConflict { name: bucket.key, entries: members });
     }
     // archive-like order: the first member listed decides where a group appears
     out.sort_by_key(|c| c.entries.iter().map(|e| e.order).min().unwrap_or(usize::MAX));
     out
+}
+
+/// Where a member is written, `/`-separated, with its relative path. `None` for a name extraction
+/// refuses or the archive root.
+fn destination(e: &ArchiveEntry) -> Option<(String, PathBuf)> {
+    let Ok(Some(rel)) = sanitize(&e.path) else { return None };
+    let mut dest = String::with_capacity(rel.as_os_str().len());
+    for (i, comp) in rel.components().enumerate() {
+        if i > 0 {
+            dest.push('/');
+        }
+        dest.push_str(&comp.as_os_str().to_string_lossy());
+    }
+    if dest.is_empty() {
+        return None;
+    }
+    Some((dest, rel))
+}
+
+fn member((order, e): (usize, &ArchiveEntry)) -> Option<ConflictEntry> {
+    let (dest, rel) = destination(e)?;
+    Some(ConflictEntry { path: e.path.clone(), dest, size: e.size, is_dir: e.is_dir, modified_ms: e.modified_ms, rel, order })
+}
+
+/// The name the destination compares by. A plain lower-case ASCII name is already that name, so it
+/// is not folded into a second string.
+fn fold(name: &str, case_insensitive: bool) -> String {
+    if case_insensitive && !name.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        name.to_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn fold_owned(name: String, case_insensitive: bool) -> String {
+    if case_insensitive && !name.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        name.to_lowercase()
+    } else {
+        name
+    }
 }
 
 /// The entries extraction leaves out for `choice`.
@@ -240,43 +308,54 @@ impl CollisionFilter {
     /// `order` is its position in the archive listing (needed for identical-name duplicates);
     /// formats that are not preflighted pass `None` and only use the name-based sets.
     pub(crate) fn admits(&self, rel: &Path, is_dir: bool, order: Option<usize>) -> bool {
-        if !self.skip_dirs.is_empty() {
-            // strict ancestors only; the entry's own key is checked below
-            let parts: Vec<_> = rel.components().collect();
-            let mut anc = String::new();
-            for (i, part) in parts.iter().enumerate() {
-                if i + 1 == parts.len() {
-                    break;
-                }
-                if i > 0 {
-                    anc.push('/');
-                }
-                anc.push_str(&part.as_os_str().to_string_lossy());
-                // `skip_dirs` holds the same keys `plan` made: folded on a case-insensitive
-                // destination, exact spelling on a case-sensitive one (issue 5103).
-                let dropped = if self.case_insensitive {
-                    self.skip_dirs.contains(&anc.to_lowercase())
-                } else {
-                    self.skip_dirs.contains(anc.as_str())
-                };
-                if dropped {
-                    return false;
-                }
-            }
-        }
-        let key = member_key(rel, is_dir);
-        if self.skip.contains(&key) {
-            return false;
+        // The common extraction skips nothing, so no member needs a key built for it.
+        if self.skip.is_empty() && self.skip_dirs.is_empty() && self.skip_orders.is_empty() {
+            return true;
         }
         if order.is_some_and(|o| self.skip_orders.contains(&o)) {
             return false;
         }
-        true
+        if !self.skip_dirs.is_empty() {
+            // strict ancestors only; the entry's own key is checked below
+            let mut parts = rel.components().peekable();
+            let mut anc = String::with_capacity(rel.as_os_str().len());
+            while let Some(part) = parts.next() {
+                if parts.peek().is_none() {
+                    break;
+                }
+                if !anc.is_empty() {
+                    anc.push('/');
+                }
+                let name = part.as_os_str().to_string_lossy();
+                // `skip_dirs` holds the same keys `plan` made: folded on a case-insensitive
+                // destination, exact spelling on a case-sensitive one (issue 5103). Folding
+                // each folder once as it is added gives the same key as folding the whole
+                // ancestor path again at every level.
+                if self.case_insensitive && name.is_ascii() {
+                    anc.extend(name.bytes().map(|b| b.to_ascii_lowercase() as char));
+                } else if self.case_insensitive {
+                    anc.push_str(&name.to_lowercase());
+                } else {
+                    anc.push_str(&name);
+                }
+                if self.skip_dirs.contains(anc.as_str()) {
+                    return false;
+                }
+            }
+        }
+        self.skip.is_empty() || !self.skip.contains(&member_key(rel, is_dir))
     }
 }
 
 fn member_key(rel: &Path, is_dir: bool) -> MemberKey {
-    (rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"), is_dir)
+    let mut key = String::with_capacity(rel.as_os_str().len());
+    for part in rel.components() {
+        if !key.is_empty() {
+            key.push('/');
+        }
+        key.push_str(&part.as_os_str().to_string_lossy());
+    }
+    (key, is_dir)
 }
 
 #[cfg(test)]
@@ -450,6 +529,29 @@ mod tests {
     }
 
     #[test]
+    fn deep_shared_folders_plan_nothing_until_a_file_meets_one_of_them() {
+        let mut entries: Vec<ArchiveEntry> = (0..100).map(|i| ent(&format!("a/b/c/file{i}.txt"), false)).collect();
+        entries.push(ent("a/b/", true));
+        entries.push(ent("A/B/", true));
+        assert!(plan(&entries, true).is_empty(), "shared folders and folders that only differ by case merge");
+
+        // Both files meet a folder the first child needs, so both groups start at that child;
+        // the file listed first keeps its group first.
+        let entries = [ent("a/b/c/file.txt", false), ent("a/b", false), ent("a", false)];
+        let conflicts = plan(&entries, true);
+        assert_eq!(conflicts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a/b", "a"]);
+        assert_eq!(paths(&conflicts[0]), ["a/b/", "a/b"]);
+        assert_eq!(paths(&conflicts[1]), ["a/", "a"]);
+
+        // A folder name folds on its own, not as the start of the child's whole path: the last
+        // letter of this Greek name folds one way at the end of a name and another way inside one.
+        let entries = [ent("ΟΣ", false), ent("ΟΣ/x.txt", false)];
+        let conflicts = plan(&entries, true);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(paths(&conflicts[0]), ["ΟΣ", "ΟΣ/"]);
+    }
+
+    #[test]
     fn parallel_rar_decoder_keeps_the_chosen_identical_duplicate_by_archive_order() {
         use crate::rar::fixture::{Item, volume};
         let base = std::env::temp_dir().join(format!("rf-collision-rar-{}", std::process::id()));
@@ -566,5 +668,33 @@ mod tests {
             let filter = CollisionFilter::for_choice(&conflicts, choice, true);
             assert!(!filter.file_yields_name(Path::new("Foo")), "{choice:?}");
         }
+    }
+
+    #[test]
+    fn a_filter_that_skips_nothing_admits_every_member_and_a_skipped_folder_still_skips_its_files() {
+        let empty = CollisionFilter::default();
+        for (order, p, dir) in [(0, "photos/a.jpg", false), (1, "photos/", true), (2, "readme.txt", false)] {
+            assert!(admits_at(&empty, order, p, dir), "{p}");
+        }
+
+        // Identical names skip by archive order alone, with no name or folder sets to consult.
+        let entries = [ent("same.txt", false), ent("same.txt", false)];
+        let conflicts = plan(&entries, true);
+        let first = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepFirst, true);
+        assert!(admits_at(&first, 0, "same.txt", false));
+        assert!(!admits_at(&first, 1, "same.txt", false));
+
+        // Every file under the dropped folder leaves, however it spells the folder; the
+        // folder beside it keeps its files. The Greek folder pins the folded ancestor key:
+        // its last letter folds differently at the end of a name than inside one.
+        let entries = [ent("Archive/Dropped", false), ent("Archive/Dropped/a.txt", false), ent("ΟΣ", false), ent("ΟΣ/b.txt", false)];
+        let conflicts = plan(&entries, true);
+        let keep_files = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepFirst, true);
+        for i in 0..100 {
+            assert!(!admits(&keep_files, &format!("archive/DROPPED/deep/file{i}.txt"), false), "file{i}");
+            assert!(admits(&keep_files, &format!("archive/kept/file{i}.txt"), false), "file{i}");
+        }
+        assert!(!admits(&keep_files, "ΟΣ/deep/b.txt", false));
+        assert!(admits(&keep_files, "ΟΣΑ/b.txt", false));
     }
 }

@@ -443,9 +443,26 @@ fn flatten_folder_rows(list: &[(String, bool, u64)], base: &Path, tree: &FolderT
 fn folder_rows(mut all: Vec<Entry>, shown: &rf_core::entry::Filter) -> (Vec<(String, bool, u64)>, usize) {
     let shown = shown.prepare();
     all.retain(|e| shown.accepts(e));
-    all.sort_by(|a, b| b.is_dir().cmp(&a.is_dir()).then_with(|| rf_core::sort::natural_cmp(a.shown(), b.shown())));
     let total = all.len();
-    (all.into_iter().take(LISTED).map(|e| (e.shown().to_string(), e.is_dir(), e.size)).collect(), total)
+    let first = first_sorted(all, LISTED, |a, b| b.is_dir().cmp(&a.is_dir()).then_with(|| rf_core::sort::natural_cmp(a.shown(), b.shown())));
+    (first.into_iter().map(|e| (e.shown().to_string(), e.is_dir(), e.size)).collect(), total)
+}
+
+/// The first `n` of `all` in `cmp` order, ties in listing order as a stable sort leaves them:
+/// the rest is partitioned away instead of sorted, so a folder of a hundred thousand entries
+/// is not sorted whole to show [`LISTED`] rows.
+fn first_sorted<T>(all: Vec<T>, n: usize, cmp: impl Fn(&T, &T) -> std::cmp::Ordering) -> Vec<T> {
+    if all.len() <= n {
+        let mut all = all;
+        all.sort_by(|a, b| cmp(a, b));
+        return all;
+    }
+    let mut indexed: Vec<(usize, T)> = all.into_iter().enumerate().collect();
+    let by = |a: &(usize, T), b: &(usize, T)| cmp(&a.1, &b.1).then(a.0.cmp(&b.0));
+    indexed.select_nth_unstable_by(n - 1, by);
+    indexed.truncate(n);
+    indexed.sort_by(by);
+    indexed.into_iter().map(|(_, v)| v).collect()
 }
 
 /// The file list's filter, for the folder contents the preview shows.
@@ -478,6 +495,9 @@ fn list_folder_rows(path: &Path, shown: &rf_core::entry::Filter, stopped: &dyn F
     }
     Some(folder_rows(all, shown))
 }
+
+/// How long an archive that has just changed is left alone before it is listed again.
+const ARCHIVE_REST: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The most rows of an archive's or a folder's list.
 const LISTED: usize = 200;
@@ -532,15 +552,17 @@ fn downloaded_note(p: &Palette) -> AnyElement {
 /// of its own that scrolls sideways under a scrollbar once it is wider than the pane. The Markdown view's table showed neither: a
 /// wide sheet was cut off with no bar ("you can't scroll sideways, and there is no bar for it", where Excel's own preview could),
 /// and it drew grey on grey. `sheet`: a spreadsheet's cells stay on one line, as in Excel; a Word table's cells wrap.
-fn office_text(id: &'static str, text: &str, sheet: bool, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
+fn office_text(id: &'static str, text: &SharedString, sheet: bool, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     if sheet {
         return sheet_view(id, text, p, window, cx);
     }
     let mut col = v_flex().w_full().gap_3();
     // (cut into its pieces once, not at every frame)
-    let blocks = window.use_keyed_state((id, usize::MAX), cx, |_, _| (text.to_string(), std::rc::Rc::new(office_blocks(text))));
-    if blocks.read(cx).0 != text {
-        blocks.update(cx, |b, _| *b = (text.to_string(), std::rc::Rc::new(office_blocks(text))));
+    // The stored clone keeps the text alive, so identity is a safe same-text test: comparing the whole document
+    // every frame read every byte of an unchanged file. A different allocation with the same words reparses once.
+    let blocks = window.use_keyed_state((id, usize::MAX), cx, |_, _| (text.clone(), std::rc::Rc::new(office_blocks(text))));
+    if !std::ptr::eq(blocks.read(cx).0.as_ref(), text.as_ref()) {
+        blocks.update(cx, |b, _| *b = (text.clone(), std::rc::Rc::new(office_blocks(text))));
     }
     let blocks = blocks.read(cx).1.clone();
     for (i, block) in blocks.iter().enumerate() {
@@ -548,7 +570,7 @@ fn office_text(id: &'static str, text: &str, sheet: bool, p: &Palette, window: &
             OfficeBlock::Text(md) => {
                 // (parsed once: this runs at every frame)
                 let doc = window.use_keyed_state((id, i), cx, |_, _| (md.clone(), crate::look::viewers::markdown::parse(md)));
-                if doc.read(cx).0 != *md {
+                if !std::ptr::eq(doc.read(cx).0.as_ref(), md.as_ref()) {
                     doc.update(cx, |d, _| *d = (md.clone(), crate::look::viewers::markdown::parse(md)));
                 }
                 let doc = doc.read(cx).1.clone();
@@ -620,11 +642,11 @@ fn office_sheets(md: &str) -> Vec<OfficeSheet> {
 /// A workbook read by rustyfiles, shown as Excel shows it: its sheets as tabs over one sheet at a time (the user asked for "the
 /// sheets as choices at the top"), the sheet in a box that scrolls both ways, with its two bars always on the box's edges: a bar
 /// under a long table was out of sight until one had scrolled down to its end. The caller gives the height (the box fills it).
-fn sheet_view(id: &'static str, text: &str, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
+fn sheet_view(id: &'static str, text: &SharedString, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     // (read out of the text once, not at every frame)
-    let sheets = window.use_keyed_state((id, usize::MAX), cx, |_, _| (text.to_string(), std::rc::Rc::new(office_sheets(text))));
-    if sheets.read(cx).0 != text {
-        sheets.update(cx, |s, _| *s = (text.to_string(), std::rc::Rc::new(office_sheets(text))));
+    let sheets = window.use_keyed_state((id, usize::MAX), cx, |_, _| (text.clone(), std::rc::Rc::new(office_sheets(text))));
+    if !std::ptr::eq(sheets.read(cx).0.as_ref(), text.as_ref()) {
+        sheets.update(cx, |s, _| *s = (text.clone(), std::rc::Rc::new(office_sheets(text))));
     }
     let sheets = sheets.read(cx).1.clone();
     // which tab is chosen, for which workbook (a cheap print of the text: its length and its start), so another file opens on its
@@ -741,7 +763,7 @@ fn office_grid(rows: &[Vec<String>], sheet: bool, p: &Palette) -> impl IntoEleme
 /// A piece of the Markdown `rf_win::docs` makes of an Office file: prose, or a table's rows (head first) with its cells unescaped.
 #[derive(Debug, PartialEq)]
 enum OfficeBlock {
-    Text(String),
+    Text(std::rc::Rc<str>),
     Table(Vec<Vec<String>>),
 }
 
@@ -761,7 +783,7 @@ fn office_blocks(md: &str) -> Vec<OfficeBlock> {
                 rows.push(table_cells(n));
             }
             if !text.trim().is_empty() {
-                out.push(OfficeBlock::Text(std::mem::take(&mut text)));
+                out.push(OfficeBlock::Text(std::mem::take(&mut text).into()));
             }
             text.clear();
             out.push(OfficeBlock::Table(rows));
@@ -771,7 +793,7 @@ fn office_blocks(md: &str) -> Vec<OfficeBlock> {
         }
     }
     if !text.trim().is_empty() {
-        out.push(OfficeBlock::Text(text));
+        out.push(OfficeBlock::Text(text.into()));
     }
     out
 }
@@ -1268,7 +1290,10 @@ impl Preview {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(Icon::new(icons::icon_for(cat)).size(px(160.)).text_color(theme::kind_color(cat, p.dark)))
+                    .child(match self.images.update(cx, |c, cx| c.file_placeholder(&dir, &e, 256, false, cx)) {
+                        Some(icon) => img(icon).size(px(160.)).object_fit(ObjectFit::Contain).into_any_element(),
+                        None => Icon::new(icons::icon_for(cat)).size(px(160.)).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
+                    })
                     .into_any_element(),
             }
         };
@@ -1864,7 +1889,7 @@ impl Preview {
                 .h(px(4.))
                 .rounded_full()
                 .bg(p.pressed)
-                .child(div().h_full().rounded_full().bg(p.accent).w(relative(frac)))
+                .child(crate::rtl::from_the_left(div()).h_full().rounded_full().bg(p.accent).w(relative(frac)))
                 .into_any_element(),
         };
         h_flex()
@@ -2191,6 +2216,8 @@ impl Preview {
                 });
             }));
         }
+        // the same file with another size or date: it is being written
+        let changed = matches!((&self.target, &target), (Some((old, _)), Some((path, _))) if old == path);
         self.target = target;
         self.changed_at = std::time::Instant::now();
         if let Some((_, e)) = &self.target {
@@ -2291,12 +2318,29 @@ impl Preview {
                     })
                 })
             } else if crate::archive_view::is_browsable(path) {
+                // Given up when the selection goes on, and an archive that is still being written is listed once it rests. Each size it
+                // grew to started another reading of it beside the ones before, which all went on to the end (issue 8945: a tar of
+                // 18 GB, every processor core busy, also after the tab was closed).
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.contents_cancel = stop.clone();
+                let rest = changed.then(|| cx.background_executor().timer(ARCHIVE_REST));
                 Some(cx.background_spawn(async move {
-                    let all = crate::archive_view::list_inside(&p, Path::new("")).ok()?;
+                    if let Some(rest) = rest {
+                        rest.await;
+                    }
+                    let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
+                    let all = crate::archive_view::list_inside_until(&p, Path::new(""), &stopped).ok()?;
                     let total = all.len();
-                    let mut v: Vec<(String, bool, u64)> = all.into_iter().map(|e| (e.name.to_string(), e.is_dir(), e.size)).collect();
-                    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-                    v.truncate(LISTED);
+                    // each name lowered once, not once per comparison
+                    let v: Vec<(String, bool, u64, String)> = all.into_iter().map(|e| {
+                        let name = e.name.to_string();
+                        let lower = name.to_lowercase();
+                        (name, e.is_dir(), e.size, lower)
+                    }).collect();
+                    let v: Vec<(String, bool, u64)> = first_sorted(v, LISTED, |a, b| b.1.cmp(&a.1).then_with(|| a.3.cmp(&b.3)))
+                        .into_iter()
+                        .map(|(name, dir, size, _)| (name, dir, size))
+                        .collect();
                     Some(Extra::Archive(v, total))
                 }))
             } else if &*e.ext == "lnk" {
@@ -3090,8 +3134,8 @@ impl Preview {
             let preview_win_icons = !has_text && peek_cat.is_none() && peek.is_none() && cx.global::<crate::settings::Settings>().effective_windows_preview_icons().applies(e.is_dir());
             // (a program's, a shortcut's or a `.url`'s own icon is the file's own picture, not a placeholder for one still loading: it comes
             //  from `thumb_or_hold` whatever this setting says, so it is not asked for twice — issue 3290)
-            let windows_icon = if !has_text && peek_cat.is_none() && peek.is_none() && thumb.is_none() && preview_win_icons && !icons::has_own_icon(&e) {
-                self.images.update(cx, |c, cx| c.windows_icon(&dir, &e, 256, cx))
+            let placeholder = if !has_text && peek.is_none() && thumb.is_none() && !icons::has_own_icon(&e) {
+                self.images.update(cx, |c, cx| c.file_placeholder(&dir, &e, 256, preview_win_icons, cx))
             } else {
                 None
             };
@@ -3113,7 +3157,7 @@ impl Preview {
                     .child(code_text(text, None, window, cx))
                     .into_any_element()
             } else {
-                match (thumb, windows_icon) {
+                match (thumb, placeholder) {
                     (Some(im), _) => img(im).w_full().map(|i| if fill { i.h_full() } else { i.h(px(image_h)) }).object_fit(ObjectFit::Contain).into_any_element(),
                     (None, Some(icon)) => img(icon).size(px(128.)).object_fit(ObjectFit::Contain).into_any_element(),
                     (None, None) if preview_win_icons => div().size(px(96.)).flex_shrink_0().into_any_element(),
@@ -3575,6 +3619,17 @@ mod clear_tip_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_first_rows_are_the_stable_sorts_first_rows_ties_included() {
+        // names that tie under the comparison keep listing order, at the cut too
+        let all: Vec<(i32, usize)> = (0..1000).map(|i| ((i % 7) as i32, i)).collect();
+        let mut sorted = all.clone();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(super::first_sorted(all.clone(), 200, |a, b| a.0.cmp(&b.0)), sorted[..200]);
+        assert_eq!(super::first_sorted(all.clone(), 2000, |a, b| a.0.cmp(&b.0)), sorted);
+        assert!(super::first_sorted(Vec::<i32>::new(), 200, |a, b| a.cmp(b)).is_empty());
+    }
+
     #[test]
     fn common_extensionless_text_files_are_text_like() {
         let entry = |name: &str| rf_core::Entry::new(name, rf_core::EntryKind::File, 256, 0, 0, 0);

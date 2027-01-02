@@ -401,7 +401,7 @@ impl DesktopView {
                 self.begin_drag(window, cx);
             }
         }
-        // a drag of icons that can only be moved on the layout (system icons, the Public Desktop's) never turns into the system's file
+        // a drag of icons that can only be moved on the layout (system icons) never turns into the system's file
         // drag: it stays here, and where the button comes up decides the monitor (see `finish_drag`)
         let layout_only = self.drag.as_ref().is_some_and(|d| self.layout_only(&d.ids));
         let Some(d) = &mut self.drag else { return };
@@ -449,9 +449,8 @@ impl DesktopView {
         let Some(d) = self.drag.as_ref() else { return false };
         let layout_only = self.layout_only(&d.ids);
         let paths = self.paths_of(&d.ids);
-        let under_public = self.under_public(&paths);
         let button_held = rf_win::dnd::held_drag_button().is_some();
-        if !should_handoff_drag(d.files && !paths.is_empty(), layout_only, self.read_only(), under_public, button_held) {
+        if !should_handoff_drag(d.files && !paths.is_empty(), layout_only, self.read_only(), button_held) {
             return false;
         }
         self.leave_window_with_the_drag(window, cx);
@@ -479,11 +478,9 @@ impl DesktopView {
         if paths.is_empty() {
             return;
         }
-        // a drag out can MOVE files, and nothing is moved out of the Public Desktop from here
-        if self.under_public(&paths) {
-            self.refuse(Refusal::NotYours, cx);
-            return;
-        }
+        // a drag out can MOVE files, and nothing is moved out of the Public Desktop from here: with one of its items among them they can
+        // be copied or linked only. (It was refused before, the user's own files too: issue 8728.)
+        let copy_only = self.under_public(&paths);
         let _ = window;
         let icons = std::mem::take(&mut self.drag_icons);
         let start = d.start;
@@ -501,7 +498,7 @@ impl DesktopView {
                 })
                 .collect();
             let picture = drag_picture::compose(&pieces, start);
-            if let Err(e) = rf_win::dnd::drag_out_with_picture(owner, ui_thread, &paths, picture) {
+            if let Err(e) = rf_win::dnd::drag_out_with_picture(owner, ui_thread, &paths, picture, copy_only) {
                 log::warn!("desktop drag out: {e:#}");
             }
         });
@@ -557,14 +554,14 @@ impl DesktopView {
         Some(Over { id: id.clone(), accepts: self.accepts_of_item(it) })
     }
 
-    /// Whether these icons can only be moved on the layout, never handed to another program: a system icon has no file, and nothing is
-    /// moved or copied out of the Public Desktop from here. Only in cover mode with more than one monitor, where the other monitors are
+    /// Whether these icons can only be moved on the layout, never handed to another program: a system icon has no file.
+    /// Only in cover mode with more than one monitor, where the other monitors are
     /// other windows of this very desktop and a drag that leaves the window is a move to that monitor.
     fn layout_only(&self, ids: &[ItemId]) -> bool {
         if self.cover.is_none() || self.backend.as_ref().is_none_or(|b| b.specs.len() < 2) {
             return false;
         }
-        ids.iter().any(|i| self.item(i).is_some_and(|it| it.is_virtual() || it.origin == Origin::Public))
+        ids.iter().any(|i| self.item(i).is_some_and(|it| it.is_virtual()))
     }
 
     /// The icons of `d` put down on monitor `to`: only the layout changes.
@@ -797,8 +794,8 @@ impl SlowClick {
 
 /// Whether an active internal desktop drag should be handed off to Windows OLE drag instead of
 /// cancelled when switching away from the desktop (for example on Alt+Tab). Pure.
-pub(super) fn should_handoff_drag(has_file_drag: bool, layout_only: bool, read_only: bool, under_public: bool, button_held: bool) -> bool {
-    has_file_drag && !layout_only && !read_only && !under_public && button_held
+pub(super) fn should_handoff_drag(has_file_drag: bool, layout_only: bool, read_only: bool, button_held: bool) -> bool {
+    has_file_drag && !layout_only && !read_only && button_held
 }
 
 /// Whether a desktop item opens on one click under the single-click setting (issue 5013): the same choices as the file
@@ -818,12 +815,11 @@ mod single_click_tests {
 
     #[test]
     fn an_active_file_drag_hands_off_to_ole_while_the_mouse_button_is_held() {
-        assert!(should_handoff_drag(true, false, false, false, true));
-        assert!(!should_handoff_drag(false, false, false, false, true), "no file drag in progress");
-        assert!(!should_handoff_drag(true, true, false, false, true), "layout-only items stay on the desktop");
-        assert!(!should_handoff_drag(true, false, true, false, true), "read-only preview never starts an OLE drag");
-        assert!(!should_handoff_drag(true, false, false, true, true), "Public Desktop items cannot be moved out");
-        assert!(!should_handoff_drag(true, false, false, false, false), "mouse button already released");
+        assert!(should_handoff_drag(true, false, false, true));
+        assert!(!should_handoff_drag(false, false, false, true), "no file drag in progress");
+        assert!(!should_handoff_drag(true, true, false, true), "layout-only items stay on the desktop");
+        assert!(!should_handoff_drag(true, false, true, true), "read-only preview never starts an OLE drag");
+        assert!(!should_handoff_drag(true, false, false, false), "mouse button already released");
     }
 
     #[test]

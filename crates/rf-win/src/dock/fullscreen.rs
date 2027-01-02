@@ -224,6 +224,14 @@ pub fn is_fullscreen(fg: Option<&Foreground>, monitor: Rect) -> bool {
     !fg.caption || (fg.uwp_frame && fg.rect == monitor) || fg.borderless_popup || (fg.frameless && fg.rect == monitor)
 }
 
+/// Whether the window in front is a shell window that reaches over more than `monitor`. Explorer's desktop is one window over every
+/// monitor: a click on the second monitor's desktop puts it in front, and it "covered" the first monitor too, where a full-screen video
+/// still played on top of it. The Dock came up over the video (Discord, 2027-01-01). Such a window says nothing about one monitor:
+/// what is on top there is looked up instead.
+fn spans_monitors(fg: &Foreground, monitor: Rect) -> bool {
+    fg.shell && fg.rect != monitor && fg.rect.covers(&monitor)
+}
+
 /// `WS_CAPTION` is `WS_BORDER | WS_DLGFRAME`: both bits make a title bar.
 pub const WS_CAPTION_BITS: u32 = 0x00C0_0000;
 
@@ -417,7 +425,7 @@ pub fn on_monitor(monitor: Rect) -> bool {
     let fg_hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
     let fg = window_info(fg_hwnd);
     if let Some(ref fg) = fg {
-        if fg.rect.covers(&monitor) {
+        if fg.rect.covers(&monitor) && !spans_monitors(fg, monitor) {
             return is_fullscreen(Some(fg), monitor);
         }
     }
@@ -690,11 +698,62 @@ pub fn mode_differs(current: (u32, u32), saved: (u32, u32)) -> bool {
     current.0 > 0 && current.1 > 0 && saved.0 > 0 && saved.1 > 0 && current != saved
 }
 
+/// The size a monitor runs at now and the one saved for it (the registry's mode); 0 by 0 for what could not be read.
+/// `device`: its name for GDI, ending in a zero.
+fn modes(device: &[u16]) -> ((u32, u32), (u32, u32)) {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS, EnumDisplaySettingsW};
+    let read = |which| {
+        let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        // SAFETY: a plain read; the name ends in a zero and the structure says its size.
+        if unsafe { EnumDisplaySettingsW(windows::core::PCWSTR(device.as_ptr()), which, &mut dm) }.as_bool() { (dm.dmPelsWidth, dm.dmPelsHeight) } else { (0, 0) }
+    };
+    (read(ENUM_CURRENT_SETTINGS), read(ENUM_REGISTRY_SETTINGS))
+}
+
+/// How long after a change of the monitors a resolution that is not the saved one counts as a game that is starting.
+const GAME_STARTS_FOR: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The monitors as [`Settling::seen`] saw them last, and since when they are so.
+#[derive(Default)]
+struct Settling {
+    monitors: Vec<(String, Rect)>,
+    /// `None`: they have not changed since the first look.
+    changed: Option<std::time::Instant>,
+}
+
+impl Settling {
+    /// Whether the monitors changed less than [`GAME_STARTS_FOR`] ago.
+    fn seen(&mut self, monitors: Vec<(String, Rect)>, now: std::time::Instant) -> bool {
+        if self.monitors != monitors {
+            self.changed = (!self.monitors.is_empty()).then_some(now);
+            self.monitors = monitors;
+        }
+        self.changed.is_some_and(|at| now.duration_since(at) < GAME_STARTS_FOR)
+    }
+}
+
+/// Whether a game is just switching a monitor to its own resolution. The work area must not be touched then: some games answer by
+/// dropping to a small window in the top left corner. WHY [`on_monitor`] is not enough (issue 5832): while the game starts, a small
+/// helper window of its own is in front for a moment, no full-screen program is found, and the Dock took its room again for the new
+/// resolution in the middle of the start. Only a program's own switch differs from the saved mode; a resolution picked in Settings is
+/// saved. The modes are read only in the seconds after the monitors changed.
+pub fn game_is_starting() -> bool {
+    static SEEN: std::sync::Mutex<Option<Settling>> = std::sync::Mutex::new(None);
+    let monitors: Vec<(String, Rect)> = super::monitors::displays().into_iter().map(|d| (d.name, d.info.rect)).collect();
+    let names: Vec<String> = monitors.iter().map(|(n, _)| n.clone()).collect();
+    let recent = SEEN.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(Settling::default).seen(monitors, std::time::Instant::now());
+    recent
+        && names.iter().any(|n| {
+            let device: Vec<u16> = n.encode_utf16().chain([0]).collect();
+            let (current, saved) = modes(&device);
+            mode_differs(current, saved)
+        })
+}
+
 /// Whether the monitor of the window in front runs at another resolution than the registry's mode for it (see [`exclusive_full_screen`]).
 fn foreground_monitor_mode_changed() -> bool {
     use windows::Win32::Graphics::Gdi::{
-        DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
-        MonitorFromWindow,
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     // SAFETY: plain reads of the foreground window's monitor and of its display modes; a monitor that went meanwhile fails and answers no.
@@ -708,12 +767,8 @@ fn foreground_monitor_mode_changed() -> bool {
         if !GetMonitorInfoW(mon, &mut mi.monitorInfo).as_bool() {
             return false;
         }
-        let device = windows::core::PCWSTR(mi.szDevice.as_ptr());
-        let read = |which| {
-            let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
-            if EnumDisplaySettingsW(device, which, &mut dm).as_bool() { (dm.dmPelsWidth, dm.dmPelsHeight) } else { (0, 0) }
-        };
-        mode_differs(read(ENUM_CURRENT_SETTINGS), read(ENUM_REGISTRY_SETTINGS))
+        let (current, saved) = modes(&mi.szDevice);
+        mode_differs(current, saved)
     }
 }
 
@@ -844,6 +899,27 @@ mod tests {
     }
 
     #[test]
+    fn a_change_of_the_monitors_counts_for_the_seconds_after_it() {
+        use std::time::{Duration, Instant};
+        let at = |w: i32, h: i32| vec![("one".to_string(), Rect::new(0, 0, w, h))];
+        let (mut s, t) = (Settling::default(), Instant::now());
+        assert!(!s.seen(at(3840, 2160), t), "the first look is no change");
+        assert!(s.seen(at(1920, 1080), t + Duration::from_secs(60)));
+        assert!(s.seen(at(1920, 1080), t + Duration::from_secs(74)));
+        assert!(!s.seen(at(1920, 1080), t + Duration::from_secs(76)), "a resolution that stays is given its room");
+        assert!(s.seen(at(3840, 2160), t + Duration::from_secs(90)), "(and back; the saved mode is the current one then)");
+    }
+
+    #[test]
+    fn the_modes_of_every_monitor_are_readable() {
+        for d in super::super::monitors::displays() {
+            let device: Vec<u16> = d.name.encode_utf16().chain([0]).collect();
+            let (current, saved) = modes(&device);
+            assert!(current.0 > 0 && saved.0 > 0, "{}: {current:?} {saved:?}", d.name);
+        }
+    }
+
+    #[test]
     fn the_log_line_names_the_window_in_front_and_the_one_in_the_middle() {
         // read-only; with nothing in front (a locked session) the line says "none"
         let line = seen_on(super::super::system::primary_monitor().expect("a primary monitor").rect);
@@ -928,6 +1004,16 @@ mod tests {
         assert!(is_fullscreen(Some(&fg(MON)), MON));
         // a borderless window a few px bigger than the monitor
         assert!(is_fullscreen(Some(&fg(Rect::new(-1, -1, 1921, 1081))), MON));
+    }
+
+    #[test]
+    fn a_desktop_over_every_monitor_does_not_answer_for_one() {
+        let shell = |rect| Foreground { shell: true, ..fg(rect) };
+        assert!(spans_monitors(&shell(Rect::new(0, 0, 3840, 1080)), MON));
+        assert!(spans_monitors(&shell(Rect::new(-1920, 0, 1920, 1080)), MON));
+        assert!(!spans_monitors(&shell(MON), MON), "the only monitor: the desktop in front is the answer");
+        assert!(!spans_monitors(&shell(Rect::new(1920, 0, 3840, 1080)), MON), "another monitor's own desktop window");
+        assert!(!spans_monitors(&fg(Rect::new(0, 0, 3840, 1080)), MON), "a game over two monitors");
     }
 
     #[test]

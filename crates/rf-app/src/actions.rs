@@ -22,6 +22,8 @@ gpui::actions!(
         SelectLast,
         SelectAll,
         SelectSameType,
+        SelectSameStart,
+        CalculateFolderSizes,
         ExtendNext,
         ExtendPrev,
         ExtendFirst,
@@ -174,7 +176,7 @@ gpui::actions!(
 );
 
 pub const FOLDER_CTX: &str = "FolderView";
-/// Where a key the user gives to "Select the same type" works: not in a text field.
+/// Where a key the user gives to "Select the same type" or "Select the same first character" works: not in a text field.
 const SAME_TYPE_CTX: &str = "FolderView && !Input";
 /// The folder tree's key context. Tab is bound in it (to [`LeaveTree`]) because rf-ui binds Tab at the window's
 /// root to "focus the next tab stop": a binding is matched before any key listener is asked, so the tree's own key handler never
@@ -233,6 +235,11 @@ pub fn rebind(cx: &mut App) {
     cx.set_global(Bound(start..end));
 }
 
+/// Whether this process has bound the file manager's shortcuts ([`rebind`] ran at startup).
+pub(crate) fn is_bound(cx: &App) -> bool {
+    cx.has_global::<Bound>()
+}
+
 /// User overrides from settings.toml `[keybindings]`. Invalid entries are logged and skipped.
 fn bind_user(cx: &mut App) {
     let map = cx.global::<crate::settings::Settings>().keybindings.clone();
@@ -263,7 +270,7 @@ fn bind_user(cx: &mut App) {
 pub(crate) fn user_binding(keys: &str, action: Box<dyn Action>, cx: &App) -> Result<KeyBinding, InvalidKeystrokeError> {
     // ("Input" is the context for every text box; a rule with `!` is false when it is anywhere on the focus path)
     // (Backspace and Delete alone belong to the text box as well: it passes them on when there is nothing to delete)
-    let outside_text = if action.name() == SelectSameType.name() { KeyBindingContextPredicate::parse(SAME_TYPE_CTX).ok().map(std::rc::Rc::new) } else if types_text(keys) || deletes(keys) { KeyBindingContextPredicate::parse("!Input").ok().map(std::rc::Rc::new) } else { None };
+    let outside_text = if action.name() == SelectSameType.name() || action.name() == SelectSameStart.name() { KeyBindingContextPredicate::parse(SAME_TYPE_CTX).ok().map(std::rc::Rc::new) } else if types_text(keys) || deletes(keys) { KeyBindingContextPredicate::parse("!Input").ok().map(std::rc::Rc::new) } else { None };
     KeyBinding::load(keys, action, outside_text, false, None, cx)
 }
 
@@ -308,8 +315,8 @@ fn own_deleting_keys(cx: &App) -> Vec<String> {
 }
 
 /// Whether the user gave Backspace alone to a command: it then goes neither back nor to the folder above.
-pub(crate) fn backspace_is_taken(cx: &App) -> bool {
-    own_deleting_keys(cx).iter().any(|k| k == "backspace")
+pub(crate) fn backspace_is_taken(s: &crate::settings::Settings) -> bool {
+    s.keybindings.pairs().any(|(keys, _)| keys == "backspace")
 }
 
 /// "rustyfiles::DuplicateItems" → "DuplicateItems" (settings.toml may hold either).
@@ -526,6 +533,7 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-n", NewWindow, None),
         KeyBinding::new("ctrl-shift-s", AddToShelf, f),
         KeyBinding::new("ctrl-space", ToggleSelection, f),
+        KeyBinding::new("ctrl-k", CalculateFolderSizes, f),
         // every group folded, or every group open again (issue 181)
         KeyBinding::new("ctrl-shift-g", ToggleAllGroups, f),
         KeyBinding::new("f11", ToggleFullscreen, None),

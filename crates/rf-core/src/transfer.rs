@@ -59,6 +59,17 @@ impl SpeedMeter {
             self.stretch = Some((t, done));
         }
         self.last_done = done;
+        // reports closer than ten milliseconds say the same thing twice: the newer one
+        // replaces the older instead of the window keeping tens of thousands of samples
+        // from a fast copy of small files. The first sample stays: it is the average's base.
+        if self.samples.len() >= 2 {
+            if let Some(back) = self.samples.back_mut() {
+                if t - back.0 < 0.01 {
+                    back.1 = done;
+                    return;
+                }
+            }
+        }
         self.samples.push_back((t, done));
         // keep exactly one sample at or before the window's start: it is the average's base
         let cutoff = t - SPEED_WINDOW_SECS;
@@ -178,6 +189,12 @@ impl SpeedHistory {
         self.last = Some(done);
         if self.buckets.is_empty() {
             self.buckets.push_back(0);
+            self.at = ix;
+        }
+        if ix.saturating_sub(self.at) > HISTORY_BARS as u64 {
+            // a gap past the kept bars: every old bar is gone, do not walk it bucket by bucket
+            self.buckets.clear();
+            self.buckets.resize(HISTORY_BARS, 0);
             self.at = ix;
         }
         while self.at < ix {
@@ -927,6 +944,19 @@ mod tests {
         assert!(n[0] > 0.85);
         assert_eq!(normalized(&[0.0, 0.0]), vec![0.0, 0.0]);
         assert!(normalized(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_history_after_a_long_gap_starts_from_empty_bars() {
+        let mut h = SpeedHistory::default();
+        h.push(0.0, 100);
+        h.push(2.0, 300);
+        let year = 365.0 * 24.0 * 3600.0;
+        h.push(year, 400);
+        // the 100 bytes since the last report land in the newest bar; the rest are empty
+        assert_eq!(h.bars(year).last(), Some(&200.0));
+        assert_eq!(h.bars(year).len(), HISTORY_BARS);
+        assert!(h.bars(year)[..HISTORY_BARS - 1].iter().all(|&b| b == 0.0));
     }
 
     #[test]

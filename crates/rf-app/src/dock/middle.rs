@@ -172,6 +172,11 @@ fn wheel_target(s: Option<&Settings>, running: bool) -> WheelTarget {
     }
 }
 
+/// Whether the wheel anywhere over the middle island turns the system's overall volume (issue 3770).
+fn scroll_volume_anywhere_on(s: Option<&Settings>) -> bool {
+    s.is_some_and(|s| s.dock_scroll_volume_anywhere)
+}
+
 /// What a middle click on an app's icon does (issue 4209).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MiddleClick {
@@ -1325,7 +1330,36 @@ impl MiddleIsland {
         }
         let Some(DockItem::App(a)) = self.items.get(ix) else { return };
         let a = a.clone();
+        if wheel_target(cx.try_global::<Settings>(), a.running()) != WheelTarget::None {
+            cx.stop_propagation();
+        }
         self.app_scrolled(&a, ev, cx);
+    }
+
+    /// The wheel over the middle island outside an app icon (empty glass, separators, places): turns the system's overall volume
+    /// when `dock_scroll_volume_anywhere` is enabled (issue 3770).
+    fn island_scrolled(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.drag.is_some() || !scroll_volume_anywhere_on(cx.try_global::<Settings>()) {
+            return;
+        }
+        let lines = match ev.delta {
+            ScrollDelta::Lines(p) => if p.y != 0.0 { p.y } else { p.x },
+            ScrollDelta::Pixels(p) => f32::from(p.y) / WHEEL_PX_PER_LINE,
+        };
+        if !self.vol_rest.0.is_empty() {
+            self.vol_rest = (String::new(), 0.0);
+        }
+        let notches = rf_win::appvolume::take_notches(&mut self.vol_rest.1, rf_win::appvolume::notches_of_lines(lines, rf_win::appvolume::wheel_lines()));
+        if notches == 0 {
+            return;
+        }
+        let step = super::right::wheel_step(cx.try_global::<Settings>(), true);
+        if let Some(right) = host::right_island_on(super::host::MonId::HOME, cx)
+            && right.update(cx, |r, cx| r.volume_on_bar(notches, step, cx))
+        {
+            return;
+        }
+        let _ = super::right::turn_system_volume(notches, step, true);
     }
 
     /// The wheel over an app's icon, here or on the left island: its launchers are drawn from this island's list, and a level turned
@@ -1609,9 +1643,21 @@ impl MiddleIsland {
         });
         let Some(launch) = launch else { return };
         let name = app.name.clone();
+        let window = rf_win::switcher::mru::last_used_first(&app.windows).first().copied();
         std::thread::spawn(move || {
-            if let Err(e) = rf_win::dock::launch::open_files(&launch, &files) {
-                log::warn!("dock: {name} could not open the dropped files: {e:#}");
+            match rf_win::dock::launch::open_files(&launch, &files) {
+                Ok(true) => {}
+                // (an app that opens no files: its window comes forward, as a click on its icon brings it)
+                Ok(false) => {
+                    log::info!("dock: {name} opens no files");
+                    match window {
+                        Some(hwnd) => rf_win::dock::launch::activate(hwnd),
+                        None => {
+                            let _ = rf_win::dock::launch::start(&launch);
+                        }
+                    }
+                }
+                Err(e) => log::warn!("dock: {name} could not open the dropped files: {e:#}"),
             }
         });
         cx.notify();
@@ -2176,7 +2222,13 @@ fn format_task_title(win_title: Option<&str>, app_name: &str) -> String {
         return app_name.to_string();
     };
     let app = app_name.trim();
-    if app.is_empty() || wt.to_lowercase().contains(&app.to_lowercase()) {
+    // The common case needs no lowercased copies of both strings to test containment.
+    let contains = if wt.is_ascii() && app.is_ascii() {
+        !app.is_empty() && wt.as_bytes().windows(app.len()).any(|w| w.eq_ignore_ascii_case(app.as_bytes()))
+    } else {
+        wt.to_lowercase().contains(&app.to_lowercase())
+    };
+    if app.is_empty() || contains {
         wt.to_string()
     } else {
         format!("{wt} - {app}")
@@ -2594,7 +2646,9 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
                         });
                     let hover_bg = pal.hover_fill().hsla();
-                    rf_ui::a11y::toggle_button(div().id(("dock-item", ix)), task_button_title(item, &self.last_groups, self.last_foreground), in_front)
+                    // Worked out once per cell: the accessibility label and the visible title are the same words.
+                    let title = task_button_title(item, &self.last_groups, self.last_foreground);
+                    rf_ui::a11y::toggle_button(div().id(("dock-item", ix)), title.clone(), in_front)
                         .absolute()
                         .left(u(0.0))
                         .bottom(u(task_foot))
@@ -2622,7 +2676,7 @@ impl Render for MiddleIsland {
                                     .text_size(u(title_size))
                                     .text_color(if in_front { pal.text().hsla() } else { pal.text_secondary().hsla() })
                                     .when(in_front, |d| d.font_weight(gpui::FontWeight::MEDIUM))
-                                    .child(task_button_title(item, &self.last_groups, self.last_foreground)),
+                                    .child(title),
                             )
                         })
                         .when_some(hud, |d, (glyph, text, fill)| {
@@ -2970,6 +3024,7 @@ impl Render for MiddleIsland {
                         me.pointer_moved(x, strength, ev.pressed_button.is_some(), cx);
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(|me, _, _, cx| me.right_down(cx)))
+                    .on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.island_scrolled(ev, cx)))
                     .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_right_click(ev.position, ev.modifiers.shift, cx)))
                     .on_mouse_up(MouseButton::Middle, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_middle_click(ev.position, cx)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.pressed_at(ev.position, ev.click_count, cx)))
@@ -3293,6 +3348,7 @@ mod tests {
     fn task_button_title_shows_window_title_and_app_name() {
         assert_eq!(format_task_title(Some("notes.rs - Visual Studio Code"), "Visual Studio Code"), "notes.rs - Visual Studio Code");
         assert_eq!(format_task_title(Some("draft.md"), "Notepad"), "draft.md - Notepad");
+        assert_eq!(format_task_title(Some("DRAFT.MD - notepad"), "Notepad"), "DRAFT.MD - notepad");
         assert_eq!(format_task_title(Some("   "), "Explorer"), "Explorer");
         assert_eq!(format_task_title(None, "Explorer"), "Explorer");
     }
@@ -3665,6 +3721,10 @@ mod tests {
         assert_eq!(wheel_target(Some(&s(false, false)), true), WheelTarget::None, "both off: nothing turns");
         assert_eq!(wheel_target(Some(&s(false, false)), false), WheelTarget::None);
         assert_eq!(Settings::default().dock_scroll_volume_overall, false, "the new switch is off until asked for");
+        assert_eq!(Settings::default().dock_scroll_volume_anywhere, false, "the new switch is off until asked for");
+        assert!(!super::scroll_volume_anywhere_on(None));
+        assert!(!super::scroll_volume_anywhere_on(Some(&Settings::default())));
+        assert!(super::scroll_volume_anywhere_on(Some(&Settings { dock_scroll_volume_anywhere: true, ..Default::default() })));
     }
 
     /// What a middle click on an app's icon does: another instance as always, unless `dock_middle_click_end_task` is on and the app

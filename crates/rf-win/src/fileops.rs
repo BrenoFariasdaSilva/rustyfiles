@@ -125,23 +125,38 @@ pub fn shell_copy(sources: &[PathBuf], dest_dir: &Path, flags: u32) -> anyhow::R
     shell_copy_by(sources, dest_dir, move || new_op(flags))
 }
 
-/// Copies `sources` into `dest_dir` with the shell's engine and its own windows: a protected folder brings Windows' question for
-/// administrator rights. `false`: the user said no there, which needs no message of ours.
+/// Copies `sources` into `dest_dir` with the shell's engine: a protected folder brings Windows' question for administrator rights, and
+/// nothing else of Windows' is shown. `false`: the user said no there, which needs no message of ours. A folder that refuses an
+/// administrator too is an error.
 pub fn copy_asking(sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
     needs_shell(Op::Copy)?;
     let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
     engine(Op::Copy, move |life| {
-        let op = new_op(FOFX_SHOWELEVATIONPROMPT.0)?;
+        // (with its error windows on, the engine showed "access denied" for a folder of the Store's apps, and the Cancel there counted
+        // as the user's "No": nothing was made and nothing was said, issue 7547)
+        let op = new_op(FOFX_SHOWELEVATIONPROMPT.0 | FOF_NOERRORUI.0 as u32)?;
         let dest = item(&dest_dir)?;
         for s in &sources {
             unsafe { op.CopyItem(&item(s)?, &dest, PCWSTR::null(), None)? };
             life.beat();
         }
-        match perform_tracked(&op, quiet_tracker(), life) {
-            Err(e) if said_no(&e) => Ok(false),
-            r => r,
-        }
+        let tracker = quiet_tracker();
+        let done = perform_tracked(&op, tracker.clone(), life);
+        let failures: Vec<HRESULT> = tracker.failures.lock().unwrap().iter().map(|(h, _)| *h).collect();
+        asked_copy_end(done, &failures)
     })
+}
+
+/// How [`copy_asking`] ended, from the engine's answer and what it said for each item: a "No" is `false`, and an item it could not
+/// copy is an error even where the engine only calls the operation aborted. Pure.
+fn asked_copy_end(done: anyhow::Result<bool>, failures: &[HRESULT]) -> anyhow::Result<bool> {
+    if done.as_ref().is_err_and(said_no) || failures.iter().any(|h| declined(*h)) {
+        return Ok(false);
+    }
+    match failures.first() {
+        Some(h) if done.is_ok() => Err(windows::core::Error::from_hresult(*h).into()),
+        _ => done,
+    }
 }
 
 /// Whether the shell's engine ended because the user answered "Cancel" or "No" (ERROR_CANCELLED, COPYENGINE_E_USER_CANCELLED).
@@ -2003,6 +2018,23 @@ mod tests {
         });
         assert!(!d.join("tree").exists() && !d.join("lone.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue 7547: a folder that takes no shortcut from an administrator either must end as an error, so that the desktop is offered.
+    #[test]
+    fn a_refused_copy_is_an_error_and_a_no_is_not() {
+        let denied = COPYENGINE_E_ACCESS_DENIED_DEST;
+        assert!(matches!(asked_copy_end(Ok(true), &[]), Ok(true)));
+        // the engine calls it "aborted", or done, and the item says why
+        for done in [false, true] {
+            let e = asked_copy_end(Ok(done), &[denied]).unwrap_err();
+            assert_eq!(e.downcast_ref::<windows::core::Error>().unwrap().code(), denied);
+        }
+        // the user's "No", from the call or from the item
+        let no = || anyhow::Error::from(windows::core::Error::from_hresult(ERROR_CANCELLED.to_hresult()));
+        assert!(matches!(asked_copy_end(Err(no()), &[denied]), Ok(false)));
+        assert!(matches!(asked_copy_end(Ok(false), &[COPYENGINE_E_USER_CANCELLED]), Ok(false)));
+        assert!(matches!(asked_copy_end(Ok(false), &[]), Ok(false)));
     }
 
     /// Issue 3622: what the QUIET pass of a delete (error windows off, no elevation flag: nothing is asked, no UAC) reports for an

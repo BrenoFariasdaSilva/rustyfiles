@@ -8,7 +8,8 @@
 //!   the added and removed ones, and each `applications` folder's `mimeinfo.cache` lists the rest.
 //! - A program starts with its `Exec=` line, the files put in for its field codes (`%f %F %u %U`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::ctxmenu::ShellIcon;
@@ -168,7 +169,8 @@ pub fn other_apps(ext: &str) -> Vec<App> {
 /// The programs of `all` that open files and are not in `offered`, by name.
 fn others(offered: &[String], all: Vec<Entry>) -> Vec<Entry> {
     // (`offered` holds desktop ids: two programs can share one display name, issue 3725)
-    let mut out: Vec<Entry> = all.into_iter().filter(|e| !e.no_display && takes_files(&e.exec) && !offered.contains(&e.id)).collect();
+    let offered: HashSet<&str> = offered.iter().map(String::as_str).collect();
+    let mut out: Vec<Entry> = all.into_iter().filter(|e| !e.no_display && takes_files(&e.exec) && !offered.contains(e.id.as_str())).collect();
     out.sort_by_key(|e| e.name.to_lowercase());
     out.dedup_by(|a, b| a.id == b.id);
     out
@@ -187,7 +189,7 @@ pub(crate) fn language(var: impl Fn(&str) -> Option<String>) -> String {
 /// Every application of the data folders, each desktop id once (the first folder's wins; `a/b.desktop` is `a-b.desktop`).
 fn all_apps(dirs: &Dirs) -> Vec<Entry> {
     let lang = language(|k| std::env::var(k).ok());
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for d in &dirs.data {
         let apps = d.join("applications");
@@ -208,7 +210,7 @@ fn all_apps(dirs: &Dirs) -> Vec<Entry> {
                 if seen.contains(&id) {
                     continue;
                 }
-                seen.push(id.clone());
+                seen.insert(id.clone());
                 if let Ok(text) = std::fs::read_to_string(&path)
                     && let Some(entry) = parse_entry(&id, &path, &text, &lang)
                 {
@@ -434,7 +436,7 @@ pub fn invoke(ext: &str, id: &str, items: &[PathBuf]) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no program {id:?} for {ext}"))?;
     let dir = items.first().and_then(|p| entry.start_in(p));
     for argv in command_lines(&entry, items) {
-        let argv = if entry.terminal { crate::shell::in_terminal(argv)? } else { argv };
+        let argv = if entry.terminal { in_terminal(argv)? } else { argv };
         let (program, args) = argv.split_first().ok_or_else(|| anyhow::anyhow!("{}: empty Exec line", entry.id))?;
         crate::shell::spawn_detached(Path::new(program), args, dir.as_deref())?;
     }
@@ -537,7 +539,7 @@ pub(crate) fn open_as(mime: &str, path: &Path) -> bool {
     let dir = entry.start_in(path);
     command_lines(&entry, std::slice::from_ref(&path.to_path_buf()))
         .into_iter()
-        .map(|argv| if entry.terminal { crate::shell::in_terminal(argv).unwrap_or_default() } else { argv })
+        .map(|argv| if entry.terminal { in_terminal(argv).unwrap_or_default() } else { argv })
         .all(|argv| argv.split_first().is_some_and(|(program, args)| crate::shell::spawn_detached(Path::new(program), args, dir.as_deref()).is_ok()))
 }
 
@@ -563,10 +565,8 @@ fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
             push(id, &mut ids);
         }
     }
-    for t in &types {
-        for id in cached_ids(t, &dirs.data, &aliases) {
-            push(&id, &mut ids);
-        }
+    for id in cached_ids(&types, &dirs.data, &aliases) {
+        push(&id, &mut ids);
     }
     let removed = |id: &str| types.iter().any(|t| lists.removed.get(t).is_some_and(|r| r.iter().any(|x| x == id)));
     let mut out: Vec<Entry> = Vec::new();
@@ -583,25 +583,66 @@ fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
     out
 }
 
-/// The MIME type of an extension: the heaviest `*.ext` glob of shared-mime-info.
-fn mime_of(ext: &str, data: &[PathBuf]) -> Option<String> {
-    let want = format!("*.{ext}");
-    // (a case-sensitive glob that matches wins over a case-blind one of the same weight: `*.C` is C++, `*.c` is C)
-    let mut best: Option<((u32, bool), String)> = None;
-    for d in data {
-        let Ok(text) = std::fs::read_to_string(d.join("mime/globs2")) else { continue };
+/// The parsed `globs2` tables, kept until a file changes: opening a file asked for its type
+/// by reading and scanning the whole database, every time. Case-sensitive globs are keyed as
+/// written, case-blind ones lower-cased; each key keeps its heaviest entry, first on a tie,
+/// as the scan did.
+struct Globs {
+    stamps: Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)>,
+    sensitive: HashMap<String, ((u32, bool), String)>,
+    blind: HashMap<String, ((u32, bool), String)>,
+}
+
+static GLOBS: std::sync::Mutex<Option<Globs>> = std::sync::Mutex::new(None);
+
+fn globs(data: &[PathBuf]) -> std::sync::MutexGuard<'static, Option<Globs>> {
+    let stamps: Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)> = data
+        .iter()
+        .map(|d| {
+            let path = d.join("mime/globs2");
+            let stamp = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+            (path, stamp)
+        })
+        .collect();
+    let mut cache = GLOBS.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_some_and(|g| g.stamps == stamps) {
+        return cache;
+    }
+    let mut sensitive: HashMap<String, ((u32, bool), String)> = HashMap::new();
+    let mut blind: HashMap<String, ((u32, bool), String)> = HashMap::new();
+    for (path, _) in &stamps {
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             let mut parts = line.splitn(4, ':');
             let (Some(weight), Some(mime), Some(glob)) = (parts.next(), parts.next(), parts.next()) else { continue };
             let case_sensitive = parts.next().is_some_and(|f| f.split(',').any(|f| f == "cs"));
-            let hit = if case_sensitive { glob == want } else { glob.eq_ignore_ascii_case(&want) };
             let rank = (weight.parse::<u32>().unwrap_or(50), case_sensitive);
-            if hit && best.as_ref().is_none_or(|(r, _)| rank > *r) {
-                best = Some((rank, mime.to_string()));
+            let (table, key) = if case_sensitive {
+                (&mut sensitive, glob.to_string())
+            } else {
+                (&mut blind, glob.to_ascii_lowercase())
+            };
+            let entry = table.entry(key).or_insert_with(|| (rank, mime.to_string()));
+            if rank > entry.0 {
+                *entry = (rank, mime.to_string());
             }
         }
     }
-    best.map(|(_, m)| m)
+    *cache = Some(Globs { stamps, sensitive, blind });
+    cache
+}
+
+/// The MIME type of an extension: the heaviest `*.ext` glob of shared-mime-info.
+fn mime_of(ext: &str, data: &[PathBuf]) -> Option<String> {
+    let want = format!("*.{ext}");
+    // (a case-sensitive glob that matches wins over a case-blind one of the same weight: `*.C` is C++, `*.c` is C)
+    let cache = globs(data);
+    let table = cache.as_ref()?;
+    [table.sensitive.get(&want), table.blind.get(&want.to_ascii_lowercase())]
+        .into_iter()
+        .flatten()
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, mime)| mime.clone())
 }
 
 /// The MIME type aliases of shared-mime-info (`mime/aliases`: `alias canonical`, e.g. `video/x-matroska video/matroska`).
@@ -767,16 +808,30 @@ impl MimeApps {
     }
 }
 
-/// The desktop ids `mimeinfo.cache` lists for `mime` (or any of its aliases), folder by folder.
-fn cached_ids(mime: &str, data: &[PathBuf], aliases: &Aliases) -> Vec<String> {
+/// The desktop ids `mimeinfo.cache` lists for each of `types` (or any of their aliases), type
+/// by type and folder by folder. Each cache file is read and scanned once for all the types:
+/// a type with parents used to re-read every file once per ancestor.
+fn cached_ids(types: &[String], data: &[PathBuf], aliases: &Aliases) -> Vec<String> {
+    let texts: Vec<String> = data
+        .iter()
+        .map(|d| std::fs::read_to_string(d.join("applications/mimeinfo.cache")).unwrap_or_default())
+        .collect();
+    let folders: Vec<Vec<(&str, &str)>> = texts
+        .iter()
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(m, ids)| (aliases.canonical(m.trim()), ids))
+                .collect()
+        })
+        .collect();
     let mut out = Vec::new();
-    for d in data {
-        let Ok(text) = std::fs::read_to_string(d.join("applications/mimeinfo.cache")) else { continue };
-        for line in text.lines() {
-            if let Some((m, ids)) = line.split_once('=')
-                && aliases.canonical(m.trim()) == mime
-            {
-                out.extend(ids.split(';').map(str::trim).filter(|i| !i.is_empty()).map(String::from));
+    for t in types {
+        for folder in &folders {
+            for (m, ids) in folder {
+                if *m == t.as_str() {
+                    out.extend(ids.split(';').map(str::trim).filter(|i| !i.is_empty()).map(String::from));
+                }
             }
         }
     }
@@ -839,53 +894,67 @@ pub(crate) fn parse_entry(id: &str, path: &Path, text: &str, lang: &str) -> Opti
 }
 
 /// The keys a program's name is looked for in, best first: "ru_RU.UTF-8" → Name[ru_RU], then Name[ru], then Name.
+/// A variant after `@` is kept, in the desktop entry specification's order: "sr_RS.UTF-8@latin" → Name[sr_RS@latin],
+/// Name[sr_RS], Name[sr@latin], Name[sr], Name. Without it a desktop in Serbian Latin letters got the Cyrillic names.
 pub(crate) fn name_keys(lang: &str) -> Vec<String> {
-    let code = lang.split(['.', '@']).next().unwrap_or("");
+    let (locale, variant) = lang.split_once('@').unwrap_or((lang, ""));
+    let variant = variant.split('.').next().unwrap_or("");
+    let code = locale.split('.').next().unwrap_or("");
     let short = code.split('_').next().unwrap_or("");
-    let mut keys: Vec<String> = [code, short].iter().filter(|c| !c.is_empty()).map(|c| format!("Name[{c}]")).collect();
+    let mut codes = Vec::new();
+    if !variant.is_empty() && !code.is_empty() {
+        codes.push(format!("{code}@{variant}"));
+    }
+    codes.push(code.to_string());
+    if !variant.is_empty() && !short.is_empty() && short != code {
+        codes.push(format!("{short}@{variant}"));
+    }
+    codes.push(short.to_string());
+    let mut keys: Vec<String> = codes.iter().filter(|c| !c.is_empty()).map(|c| format!("Name[{c}]")).collect();
     keys.push("Name".to_string());
     keys
 }
 
 /// The command lines that open `items` with `entry`: one when its `Exec` takes a list (`%F`, `%U`), else one per item.
 /// A command with no field code for files gets them at its end.
-pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<String>> {
+/// (The files' names are bytes, not always text: one that is not UTF-8 goes over as it is.)
+pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<OsString>> {
     let words = split_exec(&entry.exec);
     let takes_list = words.iter().any(|w| w == "%F" || w == "%U");
     let takes_one = words.iter().any(|w| w.contains("%f") || w.contains("%u"));
-    let build = |files: &[PathBuf]| -> Vec<String> {
+    let build = |files: &[PathBuf]| -> Vec<OsString> {
         let mut out = Vec::new();
         let mut placed = false;
         for w in &words {
             match w.as_str() {
                 "%F" | "%U" => {
-                    out.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
+                    out.extend(files.iter().map(|f| f.clone().into_os_string()));
                     placed = true;
                 }
                 "%i" => {
                     if !entry.icon.is_empty() {
                         out.push("--icon".into());
-                        out.push(entry.icon.clone());
+                        out.push(entry.icon.clone().into());
                     }
                 }
                 _ => {
-                    let mut s = String::new();
+                    let mut s = OsString::new();
                     let mut chars = w.chars().peekable();
                     while let Some(c) = chars.next() {
                         if c != '%' {
-                            s.push(c);
+                            s.push(c.encode_utf8(&mut [0; 4]));
                             continue;
                         }
                         match chars.next() {
-                            Some('%') => s.push('%'),
+                            Some('%') => s.push("%"),
                             Some('f') | Some('u') => {
                                 if let Some(f) = files.first() {
-                                    s.push_str(&f.to_string_lossy());
+                                    s.push(f);
                                 }
                                 placed = true;
                             }
-                            Some('c') => s.push_str(&entry.name),
-                            Some('k') => s.push_str(&entry.path.to_string_lossy()),
+                            Some('c') => s.push(&entry.name),
+                            Some('k') => s.push(&entry.path),
                             // deprecated (%d %D %n %N %v %m) and unknown codes are dropped
                             _ => {}
                         }
@@ -897,7 +966,7 @@ pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<String>
             }
         }
         if !placed {
-            out.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
+            out.extend(files.iter().map(|f| f.clone().into_os_string()));
         }
         out
     };
@@ -906,6 +975,11 @@ pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<String>
     } else {
         items.iter().map(|i| build(std::slice::from_ref(i))).collect()
     }
+}
+
+/// `argv` as a command line that runs it in the user's terminal, whose own part comes first.
+fn in_terminal(argv: Vec<OsString>) -> anyhow::Result<Vec<OsString>> {
+    Ok(crate::shell::in_terminal(Vec::new())?.into_iter().map(OsString::from).chain(argv).collect())
 }
 
 /// An `Exec` value split into words, read as GLib does: first the escapes every value of a desktop file can have (`\\` is a
@@ -1050,6 +1124,19 @@ mod tests {
         assert_eq!(lines, [vec!["tool", "/a.txt"], vec!["tool", "/b.txt"]]);
     }
 
+    /// An old disk or archive can hold names that are not UTF-8. The program was given another name, one with \u{FFFD} in it, and said
+    /// that there is no such file.
+    #[test]
+    fn a_name_that_is_not_text_reaches_the_program_as_it_is() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let file = PathBuf::from(std::ffi::OsStr::from_bytes(b"/old/caf\xe9.txt"));
+        for exec in ["tool --file %f", "tool --file=%u", "tool --new %F", "tool --new %U", "tool --new"] {
+            let line = command_lines(&entry(exec), std::slice::from_ref(&file)).remove(0);
+            let last = line.last().unwrap().as_bytes();
+            assert!(last.ends_with(b"/old/caf\xe9.txt"), "{exec}: {line:?}");
+        }
+    }
+
     #[test]
     fn the_other_codes_are_filled_or_dropped() {
         let lines = command_lines(&entry("tool %i --title=%c %k %d %% %f"), &files(&["/a.txt"]));
@@ -1157,6 +1244,24 @@ mod tests {
     }
 
     #[test]
+    fn a_language_with_a_script_or_variant_shows_the_name_written_for_it() {
+        let p = Path::new("/x.desktop");
+        let text = "[Desktop Entry]\nType=Application\nName=Files\nName[sr]=Датотеке\nName[sr@latin]=Datoteke\nName[ca]=Fitxers\nName[ca@valencia]=Fitxers (valencià)\nExec=files %U\n";
+        let name = |lang: &str| parse_entry("x.desktop", p, text, lang).unwrap().name;
+        assert_eq!(name("sr_RS.UTF-8@latin"), "Datoteke", "Serbian in Latin letters is not shown in Cyrillic");
+        assert_eq!(name("sr_RS@latin"), "Datoteke");
+        assert_eq!(name("sr@latin"), "Datoteke");
+        assert_eq!(name("ca_ES.UTF-8@valencia"), "Fitxers (valencià)");
+        assert_eq!(name("sr_RS.UTF-8"), "Датотеке", "without the variant the plain language's name stays");
+        assert_eq!(name("ca_ES.UTF-8@euro"), "Fitxers", "a variant the file has no name for falls back to the language");
+        assert_eq!(name("en_US.UTF-8@latin"), "Files");
+        assert_eq!(name_keys("sr_RS.UTF-8@latin"), ["Name[sr_RS@latin]", "Name[sr_RS]", "Name[sr@latin]", "Name[sr]", "Name"]);
+        assert_eq!(name_keys("tr_TR.UTF-8"), ["Name[tr_TR]", "Name[tr]", "Name"]);
+        assert_eq!(name_keys(""), ["Name"]);
+        assert_eq!(name_keys("@latin"), ["Name"], "a variant without a language names nothing");
+    }
+
+    #[test]
     fn a_chosen_program_becomes_the_first_one_offered() {
         let root = scratch("set-default");
         let (cfg, data) = (root.join("config"), root.join("data"));
@@ -1187,6 +1292,17 @@ mod tests {
         std::fs::write(root.join("mime/globs2"), "#comment\n40:text/x-generic:*.c\n50:text/x-csrc:*.c\n50:text/x-c++src:*.C:cs\n").unwrap();
         assert_eq!(mime_of("c", std::slice::from_ref(&root)).as_deref(), Some("text/x-csrc"));
         assert_eq!(mime_of("C", std::slice::from_ref(&root)).as_deref(), Some("text/x-c++src"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_changed_globs2_is_read_again() {
+        let root = scratch("glob-change");
+        std::fs::create_dir_all(root.join("mime")).unwrap();
+        std::fs::write(root.join("mime/globs2"), "50:text/plain:*.txt\n").unwrap();
+        assert_eq!(mime_of("txt", std::slice::from_ref(&root)).as_deref(), Some("text/plain"));
+        std::fs::write(root.join("mime/globs2"), "50:text/x-changed-longer:*.txt\n").unwrap();
+        assert_eq!(mime_of("txt", std::slice::from_ref(&root)).as_deref(), Some("text/x-changed-longer"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -528,7 +528,7 @@ pub(crate) const WORDS: &[(&str, &str)] = &[
     ("Hızlıyken gerçek imleci gizle", "pointer disappears cursor gone trail mouse blur imleç kayboluyor"),
     ("Windows'un kendi uygulamaları klasörü değil, yalnızca dosyayı açsın", "trusted source unblock photos warning photos previous next güvenilir kaynak"),
     ("Klasörde yazınca", "type to search live filter find as you type quick find yazarak arama"),
-    ("Ayarlar ve Geri Dönüşüm Kutusu yeni sekmede açılsın", "settings in new tab keep my folder tab ayarlar yeni sekmede"),
+    ("Ayarlar, Geri Dönüşüm Kutusu ve hyperdownload yeni sekmede açılsın", "settings in new tab keep my folder tab ayarlar yeni sekmede"),
     ("Çizim", "high cpu gpu slow lag performance yüksek cpu yavaş"),
     ("Total Commander tuşları", "total commander f5 copy f6 move orthodox"),
     // (design 3.4, M24: the Alt+Tab page's rows lost "Alt+Tab" from their titles; the page's words are theirs too)

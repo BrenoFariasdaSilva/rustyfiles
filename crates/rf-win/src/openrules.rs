@@ -74,6 +74,36 @@ pub fn open(path: &Path) -> anyhow::Result<Opened> {
     open_in_order(path, rf_core::sort::SortKey::Name, true)
 }
 
+/// [`open`], for a file opened outside a folder's list (quick search, the Start panel, DirectLook): it goes to the recent items, as
+/// it does from the list. Without Explorer as the shell Windows does not write it there by itself (issue 6596). Quick search and
+/// Start open programs and shortcuts this way too: File Explorer keeps those out of its recent files, so they are left out here.
+pub fn open_and_note(path: &Path) -> anyhow::Result<Opened> {
+    let opened = open(path)?;
+    if !is_program(path) {
+        note_opened(path);
+    }
+    Ok(opened)
+}
+
+/// Whether opening `path` runs it (a program, a script, a shortcut) instead of showing a document. Pure.
+fn is_program(path: &Path) -> bool {
+    openrules::ext_of(path).is_some_and(|ext| openrules::runs_by_itself(&ext))
+}
+
+/// Puts the user's own file, opened a moment ago, in the recent items. Copies taken out of an archive or fetched from a server are
+/// opened from the temporary folder: those are left out. A folder or an address is left out too.
+pub fn note_opened(path: &Path) {
+    if path.is_file() && !is_temporary(path, &std::env::temp_dir()) {
+        crate::shell::note_recent(path);
+    }
+}
+
+/// Whether `path` is inside the temporary folder `temp`, in any letter case. Pure.
+fn is_temporary(path: &Path, temp: &Path) -> bool {
+    let lower = |p: &Path| std::path::PathBuf::from(p.to_string_lossy().to_lowercase());
+    lower(path).starts_with(lower(temp))
+}
+
 /// [`open`], for a file shown in a folder sorted this way: a packaged app (Photos, Media Player) is told about the folder's other
 /// files in this order, so its Previous and Next walk the folder as the list does (`neighbours`, issue 70), unless the settings ask
 /// for the file alone.
@@ -228,6 +258,24 @@ mod tests {
             });
             assert_eq!(seen, files.clone().map(|p| (p, key, ascending)));
         }
+    }
+
+    #[test]
+    fn documents_opened_outside_a_list_are_recent_but_programs_are_not() {
+        for doc in [r"C:\work\plan.pdf", r"C:\work\Drawing.DWG", r"C:\work\README", r"C:\work\.gitignore"] {
+            assert!(!is_program(Path::new(doc)), "{doc} is a document");
+        }
+        for program in [r"C:\t\app.exe", r"C:\t\Setup.MSI", r"C:\t\Word.lnk", r"C:\t\run.bat"] {
+            assert!(is_program(Path::new(program)), "{program} is run, not opened");
+        }
+    }
+
+    #[test]
+    fn copies_in_the_temporary_folder_are_not_recent() {
+        let temp = Path::new(r"C:\Users\me\AppData\Local\Temp\");
+        assert!(is_temporary(Path::new(r"c:\users\ME\appdata\local\temp\rustyfiles-arsiv\1\a.pdf"), temp));
+        assert!(!is_temporary(Path::new(r"C:\Users\me\AppData\Local\Temporary\a.pdf"), temp));
+        assert!(!is_temporary(Path::new(r"G:\My Drive\a.pdf"), temp));
     }
 
     /// Issue 1363: several songs opened at once reached the player one or two at a time: each was started on its own, and a player

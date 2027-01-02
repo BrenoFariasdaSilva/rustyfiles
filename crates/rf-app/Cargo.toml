@@ -46,8 +46,8 @@ serde_json.workspace = true
 # font previews and freedesktop SVG icon packs (resvg is already in the tree through rf-win)
 ttf-parser = "0.25"
 resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
-# DirectLook: e-mail (.eml) previews
-mail-parser = "1.0"
+# DirectLook: e-mail (.eml) previews (full_encoding: Chinese, Japanese and Korean mails, with encoding_rs, which rf-core uses too)
+mail-parser = { version = "1.0", features = ["full_encoding"] }
 toml.workspace = true
 dirs.workspace = true
 futures.workspace = true

@@ -616,6 +616,11 @@ impl MenuView {
                 self.finish_chosen(cx);
             }
             Act::Open(file) => {
+                // (the Control Panel is a window of Explorer's: it was held see-through for most of a second, until it was clear that it
+                // shows no folder, issue 2864)
+                if file == "control.exe" {
+                    rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
+                }
                 Self::open_in_shell(PathBuf::from(file));
                 self.finish_chosen(cx);
             }

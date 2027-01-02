@@ -60,7 +60,7 @@ pub(crate) fn command() -> Command {
 /// `WSLENV` with the variables of our Git commands added to what it already names.
 fn shared_with_wsl(current: Option<&str>) -> String {
     let mut names: Vec<&str> = current.unwrap_or_default().split(':').filter(|n| !n.is_empty()).collect();
-    for ours in ["GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH", "GIT_ALLOW_PROTOCOL"] {
+    for ours in ["GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH", "GIT_ALLOW_PROTOCOL", "LC_MESSAGES"] {
         if !names.iter().any(|n| n.split('/').next() == Some(ours)) {
             names.push(ours);
         }
@@ -285,11 +285,11 @@ mod tests {
 
     #[test]
     fn our_variables_are_shared_with_wsl_once() {
-        const OURS: &str = "GIT_TERMINAL_PROMPT:GIT_OPTIONAL_LOCKS:GIT_NO_LAZY_FETCH:GIT_ALLOW_PROTOCOL";
+        const OURS: &str = "GIT_TERMINAL_PROMPT:GIT_OPTIONAL_LOCKS:GIT_NO_LAZY_FETCH:GIT_ALLOW_PROTOCOL:LC_MESSAGES";
         assert_eq!(shared_with_wsl(None), OURS);
         assert_eq!(shared_with_wsl(Some("")), OURS);
         assert_eq!(shared_with_wsl(Some("A/p:B")), format!("A/p:B:{OURS}"));
-        assert_eq!(shared_with_wsl(Some("GIT_OPTIONAL_LOCKS/u:A")), "GIT_OPTIONAL_LOCKS/u:A:GIT_TERMINAL_PROMPT:GIT_NO_LAZY_FETCH:GIT_ALLOW_PROTOCOL");
+        assert_eq!(shared_with_wsl(Some("GIT_OPTIONAL_LOCKS/u:A")), "GIT_OPTIONAL_LOCKS/u:A:GIT_TERMINAL_PROMPT:GIT_NO_LAZY_FETCH:GIT_ALLOW_PROTOCOL:LC_MESSAGES");
     }
 
     /// The commands `git` runs, as it runs them.

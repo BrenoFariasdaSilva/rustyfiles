@@ -442,6 +442,13 @@ impl FolderView {
         if send_to {
             let st_weak = menu_weak.clone();
             let st_drives = drives.clone();
+            // in the Explorer look the drives wear Windows' own icons, as in the sidebar (issue 8822): asked for now, drawn if they are
+            // there when the submenu is filled (a share that is gone must not hold it; the next menu has them)
+            let prefs = cx.global::<crate::settings::Settings>();
+            let st_images = (prefs.windows_file_explorer_theme || prefs.menu_windows_icons).then(|| self.images.clone());
+            if let Some(images) = &st_images {
+                drive_icons(drives.clone(), Some(images), cx);
+            }
             let st_items = send_items.clone();
             let st_names = send_names.clone();
             cx.spawn(async move |_, cx| {
@@ -454,7 +461,7 @@ impl FolderView {
                 let targets = rx.await.unwrap_or_default();
                 let _ = cx.update(|cx| {
                     if let Some(m) = st_weak.upgrade() {
-                        let pending = send_to_items(targets, st_drives, st_items);
+                        let pending = send_to_items(targets, drive_icons(st_drives, st_images.as_ref(), cx), st_items);
                         m.update(cx, |m, cx| m.set_pending("sendto", pending, cx));
                     }
                 });
@@ -689,7 +696,11 @@ impl FolderView {
                 .first()
                 .and_then(|path| {
                     let parsing = path.to_string_lossy();
-                    self.images.update(cx, |images, cx| images.shell_icon_ui(&parsing, 16, cx))
+                    self.images.update(cx, |images, cx| {
+                        // (on rustyfiles itself the icon chosen in Settings, as the Dock and the taskbar show it, issue 3416)
+                        let ours = rf_win::app_icon::points_at_us(&parsing).then(|| images.chosen_app_icon_ui(16, cx)).flatten();
+                        ours.or_else(|| images.shell_icon_ui(&parsing, 16, cx))
+                    })
                 })
                 .map(MenuIcon::Image)
                 // while that one is on its way, the icon its row shows, which is most often at hand already (issues 3393, 3571: the
@@ -1589,8 +1600,8 @@ pub enum BarMenu {
     /// The "…" button: undo and redo, the selection commands, the folder's properties, Settings (issue 55: as Explorer's "See more"
     /// menu has them). First the commands the bar had no room for.
     More(Vec<Item>),
-    /// Layout + view toggles; the flags are workspace state shown as check marks.
-    View { dual: bool, shelf: bool },
+    /// Layout + view toggles; the live workspace handle backs the flyout so toggling dual pane keeps it working.
+    View { workspace: WeakEntity<crate::workspace::Workspace>, dual: bool, can_split: bool, shelf: bool },
     /// The optional Compress button: the "Sıkıştır" submenu for the selection (discussion 677).
     Compress,
     /// The optional Extract button: the "Çıkar" submenu for the selected archives (discussion 677).
@@ -1777,13 +1788,13 @@ impl FolderView {
                 }
                 v
             }
-            BarMenu::View { dual, shelf } if !crate::fluent_menu::in_window_menus() => {
+            BarMenu::View { workspace, .. } if !crate::fluent_menu::in_window_menus() => {
                 // Files' layout flyout (tiles, size slider, switches)
-                // opened after this update: its first frame reads this view
-                window.defer(cx, move |window, cx| crate::layout_panel::open(me, dual, shelf, pos, window, cx));
+                // opened after this update: its first frame reads the live workspace
+                window.defer(cx, move |window, cx| crate::layout_panel::open(workspace, pos, window, cx));
                 return;
             }
-            BarMenu::View { dual, shelf } => {
+            BarMenu::View { dual, can_split, shelf, .. } => {
                 let mut v = layout_items(&me, self.view_mode, self.grid_style, cx);
                 v.push(Item::Separator);
                 // (an item pinned to the command bar is left out here, so it is not offered twice: discussion 2971)
@@ -1802,6 +1813,7 @@ impl FolderView {
                     v.push(
                         Item::action(t!("Çift panel"), icon(L::Columns2), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleDualPane), cx))
                             .checked(dual)
+                            .enabled(can_split)
                             .hint("Ctrl+Shift+D"),
                     );
                 }
@@ -1882,6 +1894,8 @@ fn select_items(me: &Me, has_selection: bool, compared: bool, cx: &App) -> Vec<I
         Item::action(t!("Seçimi tersine çevir"), icon(L::ArrowLeftRight), act(me, |v, _, cx| v.invert_selected_items(cx))),
         // (discussion 906)
         Item::action(t!("Aynı türdekileri seç"), icon(L::Files), act(me, |v, _, cx| v.select_same_type(cx))).hint(crate::keymap_editor::given_keys("SelectSameType", cx)).enabled(has_selection),
+        // (issue 2034)
+        Item::action(t!("Aynı karakterle başlayanları seç"), icon(L::CaseSensitive), act(me, |v, _, cx| v.select_same_start(cx))).hint(crate::keymap_editor::given_keys("SelectSameStart", cx)).enabled(has_selection),
     ];
     if compared {
         v.push(Item::action(t!("Farklı olanları seç"), icon(L::ListChecks), act(me, |v, _, cx| v.select_compare_differences(cx))));
@@ -2529,7 +2543,7 @@ fn extract_menu(items: &[PathBuf]) -> Vec<Item> {
         t!("Her birini kendi klasörüne çıkar").to_string()
     } else {
         // the folder's own separator after its name: "archive/" on Linux and macOS, it said "archive\" there
-        format!("{} {}{}", t!("Klasöre çıkar:"), items.first().map(|i| crate::ops::archive_stem(i)).unwrap_or_default(), std::path::MAIN_SEPARATOR)
+        format!("{} {}{}", t!("Klasöre çıkar:"), items.first().map(|i| rf_archive::own_dir_name(i)).unwrap_or_default(), std::path::MAIN_SEPARATOR)
     };
     let pick = list.clone();
     vec![
@@ -2735,14 +2749,25 @@ fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
             made.extend(more);
             failed = failed.or(e);
         }
+        // (a folder of the Store's apps takes none from an administrator either: the desktop is offered, as Explorer does)
+        let left: Vec<PathBuf> = if failed.is_some() { refused.into_iter().filter(|(l, _)| !made.contains(l)).map(|(_, t)| t).collect() } else { Vec::new() };
         // (Ctrl+Z takes them away, and does not undo the operation before them: see `paste_shortcuts`)
         if !made.is_empty() {
             crate::undo::push(crate::undo::UndoOp::CreatedAll { paths: made });
         }
-        let _ = tx.send(failed);
+        let _ = tx.send((failed, left));
     });
     cx.spawn(async move |cx| {
-        if let Ok(Some(e)) = rx.await {
+        let Ok((Some(e), left)) = rx.await else { return };
+        let desktop = if left.is_empty() { None } else { rf_win::known::known_folders().into_iter().find(|(k, _)| *k == rf_win::known::KnownFolder::Desktop).map(|(_, p)| p) };
+        let Some(desktop) = desktop else { return crate::ops::tell_new_item_failed(e, cx) };
+        log::warn!("shortcut refused, the desktop is offered: {e:#}");
+        let text = t!("Bu klasörde kısayol oluşturulamıyor. Masaüstünde oluşturulsun mu?").to_string();
+        let answer = cx.update(|cx| cx.active_window().and_then(|w| w.update(cx, |_, window, cx| crate::prompt::ask(t!("Kısayol oluştur"), text, window, cx)).ok()));
+        let Some(answer) = answer else { return };
+        if answer.await == Ok(true)
+            && let Err(e) = cx.background_spawn(async move { crate::ops::make_shortcuts(&left, &desktop) }).await
+        {
             crate::ops::tell_new_item_failed(e, cx);
         }
     })
@@ -3477,9 +3502,20 @@ fn send_to_fits(items: &[PathBuf], cx: &App) -> bool {
         && items.iter().all(|p| p.parent() == Some(parent) && !(crate::archive_view::split(p).is_some() && !p.exists()))
 }
 
+/// The drives of "Send to" with the icon each row draws: Windows' own from `images` (the Explorer look) when it is there, else ours.
+fn drive_icons(drives: Vec<(PathBuf, String, L)>, images: Option<&Entity<crate::image_cache::ImageCache>>, cx: &mut App) -> Vec<(PathBuf, String, MenuIcon)> {
+    drives
+        .into_iter()
+        .map(|(root, name, l)| {
+            let own = images.and_then(|im| im.update(cx, |c, cx| c.shell_icon_ui(&root.to_string_lossy(), 16, cx)));
+            (root, name, own.map_or_else(|| icon(l), MenuIcon::Image))
+        })
+        .collect()
+}
+
 /// The "Send to" submenu: the SendTo folder's entries, then the removable and network drives, as Explorer's menu has them. A click
 /// drops the items on the entry (a copy or a link, never a move), on the shell's worker thread.
-fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, items: Vec<PathBuf>) -> Pending {
+fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, MenuIcon)>, items: Vec<PathBuf>) -> Pending {
     let send = |target: PathBuf, items: Vec<PathBuf>| {
         move |_: &mut Window, _: &mut App| {
             let (target, items) = (target.clone(), items.clone());
@@ -3501,7 +3537,7 @@ fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, it
         if !out.is_empty() {
             out.push(Item::Separator);
         }
-        out.extend(drives.into_iter().map(|(root, name, l)| Item::action(name, icon(l), send(root, items.clone()))));
+        out.extend(drives.into_iter().map(|(root, name, picture)| Item::action(name, picture, send(root, items.clone()))));
     }
     if out.is_empty() {
         out.push(Item::action(t!("Boş"), icon(L::Send), |_, _| {}).enabled(false));
@@ -3557,8 +3593,9 @@ fn open_with_row(app: &rf_win::openwith::App, ext: String, items: Vec<PathBuf>, 
         // an item inside an archive is extracted first (issue 2995)
         crate::archive_view::with_real_items(cx, items, move |real| {
             rf_win::sta::run(move |_| {
-                if let Err(e) = rf_win::openwith::invoke(&ext, &id, &real) {
-                    log::warn!("open with {id:?}: {e:#}");
+                match rf_win::openwith::invoke(&ext, &id, &real) {
+                    Ok(()) => real.iter().for_each(|f| rf_win::openrules::note_opened(f)),
+                    Err(e) => log::warn!("open with {id:?}: {e:#}"),
                 }
             });
             Ok(())

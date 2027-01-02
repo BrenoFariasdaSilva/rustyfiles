@@ -55,10 +55,16 @@ pub struct Probe {
 /// card) is only known when the decoder opens; [`RdVideo::open`] fails then.
 pub fn probe(path: &Path) -> Option<Probe> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "mkv" | "webm" | "ts" | "m2ts" | "mts" | "avi" | "mxf" | "mpg" | "mpeg" | "vob" | "m2v") {
+    if !matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "lrf" | "mkv" | "webm" | "ts" | "m2ts" | "mts" | "avi" | "mxf" | "mpg" | "mpeg" | "vob" | "m2v") {
         return None;
     }
-    let movie = rustdecoder::container::read(&mut std::fs::File::open(path).ok()?).ok()?;
+    // The start of a Matroska file says all of this; its whole index means walking the whole file, seconds for a film, and the
+    // opening after this does that once anyway (issue 7608). The whole one only when no picture is in the first clusters.
+    let read = || rustdecoder::container::read(&mut std::fs::File::open(path).ok()?).ok();
+    let movie = match rustdecoder::mkv::with_head_only(read) {
+        Some(m) if m.video().is_some() => m,
+        _ => read()?,
+    };
     let t = movie.video()?;
     let codec = match t.codec {
         Codec::H264 { .. } => "H.264",

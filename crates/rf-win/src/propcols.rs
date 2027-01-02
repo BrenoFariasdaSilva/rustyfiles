@@ -445,7 +445,7 @@ fn video_probe_wanted(names: &[Arc<str>], cells: &[PropCell]) -> bool {
 
 /// The containers the header probe reads (the same list the status bar's duration uses).
 fn has_probe_ext(path: &Path) -> bool {
-    const EXTS: &[&str] = &["mp4", "m4v", "mov", "m4a", "3gp", "3g2", "mkv", "webm", "mka"];
+    const EXTS: &[&str] = &["mp4", "m4v", "mov", "m4a", "3gp", "3g2", "lrf", "mkv", "webm", "mka"];
     path.extension().and_then(|e| e.to_str()).is_some_and(|ext| EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 

@@ -23,7 +23,7 @@ pub mod search;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Globalization::{GetLocaleInfoEx, LCIDToLocaleName, LOCALE_SISO639LANGNAME2, LOCALE_SLOCALIZEDDISPLAYNAME};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, HKL, ToUnicodeEx, VK_LMENU, VK_RMENU};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, HKL, ToUnicodeEx, VIRTUAL_KEY, VK_LMENU, VK_RCONTROL, VK_RMENU};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_INPUTLANGCHANGEREQUEST};
 
 /// `WM_IME_CONTROL` and its requests (imm.h).
@@ -689,10 +689,15 @@ pub fn of_foreground() -> Option<(isize, isize)> {
 }
 
 /// Whether the Ctrl+Alt of the key being handled is AltGr: the right Alt alone, on a layout that has AltGr. Windows sends that key as
-/// left Ctrl + right Alt, so a really held left Ctrl with the right Alt looks the same and counts too. For the thread that got the key.
+/// left Ctrl + right Alt, so a really held left Ctrl with the right Alt looks the same and counts too. The right Ctrl is never sent
+/// along: held with the right Alt it is the user's own Ctrl+Alt (Discord, 2027-01-01). For the thread that got the key.
 pub fn altgr_held() -> bool {
-    let down = |vk: u16| unsafe { GetKeyState(vk.into()) } < 0;
-    down(VK_RMENU.0) && !down(VK_LMENU.0) && has_altgr(unsafe { GetKeyboardLayout(0) })
+    let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0.into()) } < 0;
+    altgr_alone(down) && has_altgr(unsafe { GetKeyboardLayout(0) })
+}
+
+fn altgr_alone(down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    down(VK_RMENU) && !down(VK_LMENU) && !down(VK_RCONTROL)
 }
 
 /// Whether the right Alt of a layout is AltGr: some key types a character with Ctrl+Alt. Windows has no call that tells it.
@@ -799,6 +804,15 @@ pub fn current() -> Current {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_ctrl_with_right_alt_is_not_altgr() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_LCONTROL;
+        let held = |keys: &'static [super::VIRTUAL_KEY]| super::altgr_alone(|k| keys.contains(&k));
+        assert!(held(&[VK_LCONTROL, super::VK_RMENU]), "as Windows sends AltGr");
+        assert!(!held(&[super::VK_RCONTROL, super::VK_RMENU]));
+        assert!(!held(&[VK_LCONTROL, super::VK_LMENU]));
+    }
 
     #[test]
     fn the_language_is_the_low_word_of_the_layout() {

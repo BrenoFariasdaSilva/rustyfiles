@@ -119,6 +119,12 @@ pub(crate) fn is_shell_overlay(hwnd: HWND, ex_style: u32) -> bool {
     is_toast_styles(style, ex_style) && is_shell_experience(hwnd)
 }
 
+/// Returns whether to move a banner by `dy`. While a full-screen app covers that monitor, the Dock is hidden there and calling
+/// `SetWindowPos` on a topmost overlay can break exclusive full screen or DirectFlip (issue 3850).
+pub fn should_move_banner(dy: i32, fullscreen: bool) -> bool {
+    dy != 0 && !fullscreen
+}
+
 fn place(hwnd: HWND) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
@@ -145,6 +151,11 @@ fn place(hwnd: HWND) {
     }
     let dy = lift_for(win, info.rcWork.bottom, info.rcMonitor.bottom);
     if dy != 0 {
+        let m = info.rcMonitor;
+        let monitor = super::layout::Rect::new(m.left, m.top, m.right, m.bottom);
+        if !should_move_banner(dy, super::fullscreen::on_monitor(monitor)) {
+            return;
+        }
         // (its own move comes back as a location change, which then finds it in place)
         let _ = unsafe { SetWindowPos(hwnd, None, win.left, win.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
         log::debug!("dock: Windows' notification banner moved {} px {}, to stand above the dock", dy.abs(), if dy > 0 { "down" } else { "up" });
@@ -260,5 +271,15 @@ mod tests {
         assert!(is_core_window_utf16(&core));
         assert!(!is_core_window_utf16(&other));
         assert!(!is_core_window_utf16(&core[..10]));
+    }
+
+    #[test]
+    fn banners_are_not_moved_over_a_fullscreen_app() {
+        assert!(!should_move_banner(56, true), "a banner needing a downward move stays put over a full-screen app");
+        assert!(!should_move_banner(-84, true), "a banner needing an upward move stays put over a full-screen app");
+        assert!(!should_move_banner(0, true), "zero lift never moves a banner");
+        assert!(!should_move_banner(0, false), "zero lift never moves a banner when no full-screen app runs");
+        assert!(should_move_banner(56, false), "a banner still moves down when no full-screen app covers its monitor");
+        assert!(should_move_banner(-84, false), "a banner still moves up when no full-screen app covers its monitor");
     }
 }

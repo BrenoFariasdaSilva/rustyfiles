@@ -156,10 +156,45 @@ impl Picks {
                 && self.since_ms.is_none_or(|since| changed >= since)
                 && (self.sizes.is_empty() || self.sizes.iter().any(|(least, most)| (*least..=*most).contains(&e.size)))
                 && match &self.tagged {
-                    Some(Tagged::Names(names)) => names.contains(&e.name.to_lowercase()) != self.without_tagged,
+                    Some(Tagged::Names(names)) => tagged_name(names, &e.name) != self.without_tagged,
                     Some(Tagged::Paths(_)) | None => true,
                 }
     }
+}
+
+/// Is `name`, lower-cased, one of the tagged `names` (themselves lower case, made with
+/// `to_lowercase` where the strip builds the set)? A name that is plain ASCII with no capital in
+/// it is its own lower case, so it is looked up as it stands; any other name is lower-cased into
+/// a buffer kept per thread, so filtering a folder makes no string per file. The one name that
+/// still makes its own string is one with a capital sigma: `str::to_lowercase` writes a final
+/// `ς` where `char::to_lowercase` writes `σ`, and the set holds what `str::to_lowercase` wrote.
+fn tagged_name(names: &std::collections::HashSet<String>, name: &str) -> bool {
+    if !name.bytes().any(|b| !b.is_ascii() || b.is_ascii_uppercase()) {
+        return names.contains(name);
+    }
+    if name.contains('Σ') {
+        return names.contains(&name.to_lowercase());
+    }
+    thread_local! {
+        static LOWERED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    LOWERED.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        buf.clear();
+        if name.is_ascii() {
+            buf.push_str(name);
+            buf.make_ascii_lowercase();
+        } else {
+            for c in name.chars() {
+                if c.is_ascii() {
+                    buf.push(c.to_ascii_lowercase());
+                } else {
+                    buf.extend(c.to_lowercase());
+                }
+            }
+        }
+        names.contains(buf.as_str())
+    })
 }
 
 /// Visibility filter applied on top of a listing.
@@ -188,16 +223,18 @@ impl Filter {
     /// cache nor compares the query text for every name.
     pub fn prepare(&self) -> PreparedFilter<'_> {
         let query = (!self.query.is_empty()).then(|| Query::new(&self.query));
-        let patterns = folded_patterns(&self.patterns).collect();
-        PreparedFilter { filter: self, query, patterns }
+        let patterns: Vec<_> = folded_patterns(&self.patterns).collect();
+        let patterns_match_all = patterns.iter().any(|p| p == "*" || p == "*.*");
+        PreparedFilter { filter: self, query, patterns, patterns_match_all }
     }
 
     /// The indices of `sorted` whose entries the filter accepts, in the same order as `sorted`.
-    /// For a large list with a query or dialog patterns the pass is spread over the cores.
+    /// For a large list with a query, dialog patterns, hidden names or tagged names to look up,
+    /// the pass is spread over the cores.
     pub fn filter_indices(&self, entries: &[Entry], sorted: &[u32]) -> Vec<u32> {
         const SPREAD_FROM: usize = 20_000;
         let plan = self.prepare();
-        let expensive = !self.query.is_empty() || !self.patterns.is_empty() || !self.hide_names.is_empty();
+        let expensive = !self.query.is_empty() || !self.patterns.is_empty() || !self.hide_names.is_empty() || matches!(self.picks.tagged, Some(Tagged::Names(_)));
         if expensive && sorted.len() >= SPREAD_FROM && rayon::current_num_threads() > 1 {
             use rayon::prelude::*;
             sorted.par_iter().copied().filter(|&i| plan.accepts(&entries[i as usize])).collect()
@@ -211,11 +248,27 @@ impl Filter {
             && (self.query.is_empty() || with_query(&self.query, |q| q.accepts(e)))
     }
 
-    fn keeps(&self, e: &Entry, matches_type: impl FnOnce() -> bool) -> bool {
-        if !self.show_hidden && (e.is_hidden() || (self.dot_hidden && e.name.starts_with('.'))) {
+    /// The hidden and system rules, on a name and its attributes alone.
+    fn shown_by_attrs(&self, name: &str, attrs: u32) -> bool {
+        let hidden = attrs & attrs::HIDDEN != 0;
+        if !self.show_hidden && (hidden || (self.dot_hidden && name.starts_with('.'))) {
             return false;
         }
-        if !self.show_system && e.is_system() && e.is_hidden() {
+        if !self.show_system && attrs & attrs::SYSTEM != 0 && hidden {
+            return false;
+        }
+        true
+    }
+
+    /// The parts of the filter that need only a name, whether it is a folder and its attributes: the hidden and system rules and
+    /// the hide-by-name list. The query, the dialog patterns and the picks are not asked. For a list that is not made of entries
+    /// (the desktop's), so it does not have to build one per file to be filtered.
+    pub(crate) fn accepts_fields(&self, name: &str, is_dir: bool, attrs: u32) -> bool {
+        self.shown_by_attrs(name, attrs) && (is_dir || self.hide_names.is_empty() || !matches_folded(&self.hide_names, name))
+    }
+
+    fn keeps(&self, e: &Entry, matches_type: impl FnOnce() -> bool) -> bool {
+        if !self.shown_by_attrs(&e.name, e.attrs) {
             return false;
         }
         // Keep folders in reach and shortcuts that may lead to them (issue 1298).
@@ -235,11 +288,13 @@ pub struct PreparedFilter<'a> {
     query: Option<Query>,
     /// `filter.patterns`, folded; empty when there is none.
     patterns: Vec<String>,
+    /// One of the patterns matches every name, worked out once here.
+    patterns_match_all: bool,
 }
 
 impl PreparedFilter<'_> {
     pub fn accepts(&self, e: &Entry) -> bool {
-        self.filter.keeps(e, || matches_folded(&self.patterns, &e.name))
+        self.filter.keeps(e, || self.patterns_match_all || matches_folded(&self.patterns, &e.name))
             && self.query.as_ref().is_none_or(|q| q.accepts(e))
     }
 }
@@ -255,7 +310,7 @@ struct Query {
 enum Cond {
     Regex(regex::Regex),
     /// `*` / `?` patterns, folded.
-    Patterns(Vec<String>),
+    Patterns(Vec<String>, bool),
     /// Folded: see [`contains_folded`].
     Text(String),
 }
@@ -269,7 +324,7 @@ impl Query {
         let has_regex = text.split(';').any(|p| p.trim_start().get(..3).is_some_and(|q| q.eq_ignore_ascii_case("re:")));
         let cond = |p: &str| match regex_query(p) {
             Some(re) => Cond::Regex(re),
-            None if p.contains(['*', '?']) => Cond::Patterns(folded_patterns(p).collect()),
+            None if p.contains(['*', '?']) => { let ps: Vec<String> = folded_patterns(p).collect(); let all = ps.iter().any(|x| x == "*" || x == "*.*"); Cond::Patterns(ps, all) }
             // (folded once here, not once per name)
             None => Cond::Text(fold_case(p)),
         };
@@ -292,7 +347,7 @@ impl Query {
     fn finds(&self, name: &str) -> bool {
         self.conds.is_empty() || self.conds.iter().any(|c| match c {
             Cond::Regex(re) => re.is_match(name),
-            Cond::Patterns(p) => matches_folded(p, name),
+            Cond::Patterns(p, all) => *all || matches_folded(p, name),
             Cond::Text(t) => contains_folded(name, t),
         })
     }
@@ -410,7 +465,7 @@ fn with_folded(s: &str, test: impl FnOnce(&str) -> bool) -> bool {
 /// (`ς`) as `σ`: a name in capitals ends in `Σ`, which lowercases to `σ`, while the same word
 /// typed in small letters ends in `ς`, so the two never met.
 pub fn fold_case(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     fold_case_into(s, &mut out);
     out
 }
@@ -450,9 +505,10 @@ fn fold_unicode(s: &str, push: impl FnMut(char)) {
 
 /// [`fold_case`] plus the plain-letter spellings a search box accepts: the Turkish letters count
 /// as their plain ones too (ş = s, ğ = g, ü = u, ö = o, ç = c, and the circumflexed â î û), as do
-/// the accented a/e forms, so "sarki" finds "Şarkı" and "cafe" finds "café" as people type on a
-/// keyboard without them, and the Arabic letters and digits people type for one another ("احمد"
-/// finds "أحمد"). The folder filter keeps the stricter [`fold_case`] ("sek" does not find
+/// the other accented Latin letters, so "sarki" finds "Şarkı" and "cafe" finds "café" as people type on a
+/// keyboard without them, the Arabic letters and digits people type for one another ("احمد"
+/// finds "أحمد"), and fullwidth digits and Latin letters ("2026" finds "２０２６", "abc" finds "ＡＢＣ").
+/// The folder filter keeps the stricter [`fold_case`] ("sek" does not find
 /// "Şeker" there); every search surface folds through here so a name found in one search is found
 /// in the others, Arabic vocalization and NFD names included.
 pub fn fold_search(s: &str) -> String {
@@ -469,12 +525,19 @@ pub fn fold_search(s: &str) -> String {
 /// walks past (measured on 200,000 names, plain ASCII: 205 ns a name before the searches shared one folding, 255 ns through a
 /// text first, 28 ns this way; names with Turkish letters: 335, 590 and 470 ns).
 pub fn fold_search_chars(s: &str) -> Vec<char> {
-    if s.is_ascii() {
-        return s.bytes().map(|b| b.to_ascii_lowercase() as char).collect();
-    }
-    let mut out = Vec::new();
-    fold_unicode(s, |c| if !unseen_mark(c) { out.push(plain_letter(c)); });
+    let mut out = Vec::with_capacity(s.len());
+    fold_search_chars_into(s, &mut out);
     out
+}
+
+/// [`fold_search_chars`] into `out` (its old characters go, the space it has stays), for a caller that folds many names with one buffer.
+pub fn fold_search_chars_into(s: &str, out: &mut Vec<char>) {
+    out.clear();
+    if s.is_ascii() {
+        out.extend(s.bytes().map(|b| b.to_ascii_lowercase() as char));
+    } else {
+        fold_unicode(s, |c| if !unseen_mark(c) { out.push(plain_letter(c)); });
+    }
 }
 
 /// The marks between letters that show nothing: the half-space (U+200C), which Persian is written with and without ("می‌خواهم",
@@ -492,8 +555,6 @@ fn plain_letter(c: char) -> char {
         'ö' => 'o',
         'ç' => 'c',
         'î' => 'i',
-        'â' | 'á' | 'à' | 'ä' => 'a',
-        'é' | 'è' | 'ê' | 'ë' => 'e',
         // Arabic as people type it: the hamza or madda on a letter is mostly left out, and a final ة / ى is written ه / ي
         'أ' | 'إ' | 'آ' => 'ا',
         'ؤ' => 'و',
@@ -504,7 +565,12 @@ fn plain_letter(c: char) -> char {
         // Arabic and Persian digits: "2026" finds "٢٠٢٦"
         '\u{0660}'..='\u{0669}' => char::from(b'0' + (c as u32 - 0x0660) as u8),
         '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (c as u32 - 0x06F0) as u8),
-        c => c,
+        // Fullwidth digits and Latin letters: "2026" finds "２０２６", "abc" finds "ＡＢＣ"
+        '\u{FF10}'..='\u{FF19}' => char::from(b'0' + (c as u32 - 0xFF10) as u8),
+        '\u{FF41}'..='\u{FF5A}' => char::from(b'a' + (c as u32 - 0xFF41) as u8),
+        c if c.is_ascii() => c,
+        // every other accented Latin letter by the one it is written on, as names sort: "cancion" found no "canción" (#8585)
+        c => crate::sort::latin_base(c).unwrap_or(c),
     }
 }
 
@@ -521,7 +587,17 @@ pub fn typeahead_row(names: &[impl AsRef<str>], typed: &str, from: usize) -> Opt
         return None;
     }
     let start = from % n;
-    (0..n).map(|k| (start + k) % n).find(|&i| with_folded(names[i].as_ref(), |s| s.starts_with(&needle)))
+    (0..n).map(|k| (start + k) % n).find(|&i| {
+        let name = names[i].as_ref();
+        // An ASCII name folds to itself lowercased, so its start can be tested as it stands
+        // instead of folding the whole name to look at its first letters. A name that is not
+        // ASCII keeps the full folding, with its Turkish, sigma and normalization rules.
+        if name.is_ascii() {
+            needle.is_ascii() && name.len() >= needle.len() && name[..needle.len()].eq_ignore_ascii_case(&needle)
+        } else {
+            with_folded(name, |s| s.starts_with(&needle))
+        }
+    })
 }
 
 /// The regular expression of a filter text written as `re:<pattern>` (the prefix in any case),
@@ -592,6 +668,42 @@ mod fold_tests {
     }
 
     #[test]
+    fn folding_into_a_kept_buffer_gives_the_same_characters_every_time() {
+        // one buffer, reused for a long name, a short one, then a long one again: no old characters
+        // are left behind and the space it grew to is kept
+        let mut out = vec!['x'; 64];
+        let space = out.capacity();
+        for name in ["Şarkı listesi.mp3", "IŞIK.txt", "ٱلْكِتَاب.pdf", "Report.DOCX", "cafe\u{0301}.pdf", ""] {
+            fold_search_chars_into(name, &mut out);
+            assert_eq!(out, fold_search_chars(name), "{name:?}");
+            assert!(out.capacity() >= space, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn search_finds_every_accented_latin_letter_by_its_plain_one() {
+        // #8585: only a, e and the Turkish letters had a plain form
+        for (typed, name) in [
+            ("jalapeno", "Jalapeño.jpg"),
+            ("cancion", "Canción.mp3"),
+            ("sao paulo", "São Paulo.pdf"),
+            ("hotel", "Hôtel.docx"),
+            ("lodz", "Łódź.txt"),
+            ("dvorak", "Dvořák.flac"),
+            ("tromso", "Tromsø.gpx"),
+            ("angstrom", "Ångström.txt"),
+            ("tieng viet", "Tiếng Việt.docx"),
+            // a name copied from a Mac has the mark as a character of its own
+            ("jalapeno", "Jalapen\u{0303}o.jpg"),
+        ] {
+            assert!(fold_search(name).contains(&fold_search(typed)), "{typed} -> {name}");
+            assert_eq!(fold_search_chars(name).into_iter().collect::<String>(), fold_search(name), "{name:?}");
+        }
+        // the folder filter stays strict
+        assert!(!contains_ignore_case("Jalapeño.jpg", "jalapeno"));
+    }
+
+    #[test]
     fn search_does_not_need_the_marks_nobody_sees() {
         for (typed, name) in [
             // Persian with and without its half-space
@@ -639,6 +751,35 @@ mod fold_tests {
     }
 
     #[test]
+    fn search_finds_fullwidth_digits_and_latin_letters_either_way() {
+        for (typed, name) in [
+            ("第1章", "第１章.pdf"),
+            ("2026", "报告２０２６.docx"),
+            ("abc", "ＡＢＣ报告.txt"),
+            ("ABC", "ａｂｃ.txt"),
+            ("２０２６", "report 2026.pdf"),
+            ("ＡＢＣ", "abc.txt"),
+            ("ａｂｃ", "ABC.txt"),
+            ("第１章", "第１章.pdf"),
+            ("ａｂｃ", "ＡＢＣ报告.txt"),
+            ("２０２６第1章", "2026第１章.pdf"),
+        ] {
+            assert!(fold_search(name).contains(&fold_search(typed)), "{typed} should match {name}");
+            assert_eq!(fold_search_chars(name).into_iter().collect::<String>(), fold_search(name), "{name:?}");
+            let mut buf = Vec::new();
+            fold_search_chars_into(name, &mut buf);
+            assert_eq!(buf, fold_search_chars(name), "{name:?}");
+        }
+        assert_eq!(fold_search("０１２３４５６７８９"), "0123456789");
+        assert_eq!(fold_search("ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ"), "abcdefghijklmnopqrstuvwxyz");
+        assert_eq!(fold_search("ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ"), "abcdefghijklmnopqrstuvwxyz");
+        // fullwidth punctuation stays distinct, and the folder filter stays strict
+        assert_eq!(fold_search("第一章：引言？"), "第一章：引言？");
+        assert!(!contains_ignore_case("第１章.pdf", "第1章"));
+        assert!(!contains_ignore_case("ＡＢＣ.txt", "abc"));
+    }
+
+    #[test]
     fn typeahead_finds_the_next_match() {
         // the reporter's folder (issue 2347): "o" from the top lands on OrbStack, not on the
         // lowercase dotfolder, whose leading dot is part of its name
@@ -683,6 +824,29 @@ mod tests {
         assert_eq!(&e.name[..e.stem_len()], "x");
         let k = Entry::new("a.\u{212A}", EntryKind::File, 0, 0, 0, 0);
         assert_eq!(&k.name[..k.stem_len()], "a");
+    }
+
+    #[test]
+    fn every_extension_comes_back_lower_case_whatever_the_cache_holds() {
+        // the slot cache folds ASCII case in its hash: a digit folds onto a letter there,
+        // so these two must still come back as themselves, in either order
+        for name in ["a.e1", "a.eq", "a.E1", "a.EQ", "a.e1"] {
+            assert_eq!(&*Entry::new(name, EntryKind::File, 0, 0, 0, 0).ext, name[2..].to_lowercase());
+        }
+        // more distinct extensions than the slot cache holds, twice over, mixed case
+        for round in 0..2 {
+            for i in 0..1000 {
+                let name = if round == 0 { format!("f.e{i}") } else { format!("f.E{i}") };
+                assert_eq!(&*Entry::new(&name, EntryKind::File, 0, 0, 0, 0).ext, format!("e{i}"));
+            }
+        }
+        // long extensions that share a suffix, and ones that lower-case to a different length
+        assert_eq!(&*Entry::new("a.abcdefghij", EntryKind::File, 0, 0, 0, 0).ext, "abcdefghij");
+        assert_eq!(&*Entry::new("a.xbcdefghij", EntryKind::File, 0, 0, 0, 0).ext, "xbcdefghij");
+        assert_eq!(&*Entry::new("a.İ", EntryKind::File, 0, 0, 0, 0).ext, "i̇");
+        assert_eq!(&*Entry::new("a.\u{212A}", EntryKind::File, 0, 0, 0, 0).ext, "k");
+        assert_eq!(&*Entry::new("a.K", EntryKind::File, 0, 0, 0, 0).ext, "k");
+        assert_eq!(&*Entry::new("folder", EntryKind::Dir, 0, 0, 0, 0).ext, "");
     }
 
     /// Issue 1298: an Open/Save dialog's type filter keeps shortcuts, which may lead to a folder (Windows' own dialog shows them);
@@ -829,6 +993,22 @@ mod tests {
         assert_eq!(kept(Picks { tagged, without_tagged: true, ..Default::default() }), [0, 1, 3]);
     }
 
+    /// The tagged names are the set the strip made with `to_lowercase`, so a name is found
+    /// however its capitals are written: plain lower case as it stands, capitals lowered in the
+    /// kept buffer, and a final capital sigma as the `ς` `to_lowercase` writes, not `σ`.
+    #[test]
+    fn a_tagged_name_is_found_however_its_capitals_are_written() {
+        let names = ["notes-1.txt", "img_000123.jpg", "çalışma.docx", "i̇şlem.txt", "οδος"];
+        let tagged = Some(Tagged::Names(std::sync::Arc::new(names.iter().map(|n| n.to_string()).collect())));
+        let f = Filter { picks: Picks { tagged, ..Default::default() }, ..Default::default() };
+        for name in ["notes-1.txt", "Notes-1.TXT", "IMG_000123.JPG", "Çalışma.DOCX", "İŞLEM.TXT", "ΟΔΟΣ"] {
+            assert!(f.accepts(&Entry::new(name, EntryKind::File, 0, 0, 0, 0)), "{name}");
+        }
+        for name in ["notes-2.txt", "IMG_000124.JPG", "ΟΔΟΣ.txt"] {
+            assert!(!f.accepts(&Entry::new(name, EntryKind::File, 0, 0, 0, 0)), "{name}");
+        }
+    }
+
     /// Filtering a big list in parallel keeps the listing order and never differs from the
     /// one-by-one filter, including non-ASCII queries and names.
     #[test]
@@ -966,31 +1146,122 @@ mod regex_filter_tests {
     }
 }
 
+/// A cheap hasher for the extension map below (FxHash-style rotate and multiply). The keys are
+/// a local folder's extensions and the map is capped, so SipHash's hash-flooding resistance
+/// buys nothing here; it was most of the per-entry lookup cost.
+#[derive(Default)]
+struct ExtHasher(u64);
+
+impl ExtHasher {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for ExtHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add(u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add(u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes")) as u64);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.add(b as u64);
+        }
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.add(n as u64);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
+
 /// One `Arc` per extension and listing thread instead of one per entry: a folder of 100,000
 /// photos holds a handful of different extensions, each then counted, not copied.
+///
+/// A 128-slot direct-mapped cache sits in front of the capped map: the handful of extensions a
+/// folder actually holds hit one slot compare (ASCII case folded in the hash and the compare,
+/// so `.JPG` allocates nothing), and the map still holds the long tail (hashes, numbered
+/// parts), so a folder with more distinct extensions than slots does not allocate per entry.
+/// A slot is only filled while empty, never replaced: replacing on collision made
+/// distinct-heavy folders thrash the slots (measured slower than the map alone), while
+/// first-come slots keep the common extensions and let the rest fall through to the map.
+/// The map returns the same `Arc` as before, so identity is unchanged while it holds the key.
 fn shared_ext(raw: &str) -> Arc<str> {
     use std::cell::RefCell;
     use std::collections::HashMap;
-    thread_local! {
-        static EXTS: RefCell<HashMap<Box<str>, Arc<str>>> = RefCell::new(HashMap::new());
+    type ExtMap = HashMap<Box<str>, Arc<str>, std::hash::BuildHasherDefault<ExtHasher>>;
+    // folders and extensionless files are the commonest case of all: one shared empty `Arc`,
+    // no lookup (the map's empty-key lookup was by far its slowest)
+    if raw.is_empty() {
+        static EMPTY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+        return EMPTY.get_or_init(|| "".into()).clone();
     }
-    // most extensions are lower-case already: no allocation to look them up
+    thread_local! {
+        static EXTS: RefCell<([Option<Arc<str>>; 128], ExtMap)> =
+            RefCell::new((std::array::from_fn(|_| None), ExtMap::default()));
+    }
+    // pack the bytes (ASCII case folded) into one word for the slot; the fold is hash-only,
+    // the compare below is exact, so a digit folding onto a letter can only cost a collision
+    let mut ascii = true;
+    let mut word = raw.len() as u64;
+    for &b in raw.as_bytes() {
+        ascii &= b < 128;
+        word = (word << 8) | (b | 0x20) as u64;
+    }
     let lower;
-    let key: &str = if raw.bytes().any(|b| b.is_ascii_uppercase()) || !raw.is_ascii() {
-        lower = raw.to_lowercase();
-        &lower
+    let key: Option<&str> = if ascii {
+        None
     } else {
-        raw
+        lower = raw.to_lowercase();
+        word = lower.len() as u64;
+        for &b in lower.as_bytes() {
+            word = (word << 8) | b as u64;
+        }
+        Some(&lower)
     };
+    let slot = ((word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 57) & 127) as usize;
     EXTS.with(|m| {
         let mut m = m.borrow_mut();
-        if let Some(a) = m.get(key) {
-            return a.clone();
+        if let Some(a) = &m.0[slot] {
+            let hit = match key {
+                Some(k) => a.len() == k.len() && &**a == k,
+                None => a.len() == raw.len() && a.eq_ignore_ascii_case(raw),
+            };
+            if hit {
+                return a.clone();
+            }
+        }
+        let owned;
+        let key: &str = match key {
+            Some(k) => k,
+            None if raw.bytes().any(|b| b.is_ascii_uppercase()) => {
+                owned = raw.to_ascii_lowercase();
+                &owned
+            }
+            None => raw,
+        };
+        if let Some(a) = m.1.get(key) {
+            let a = a.clone();
+            if m.0[slot].is_none() {
+                m.0[slot] = Some(a.clone());
+            }
+            return a;
         }
         let a: Arc<str> = key.into();
-        // long-tail extensions (hashes, numbered parts) must not grow it without bound
-        if m.len() < 4096 {
-            m.insert(key.into(), a.clone());
+        // long-tail extensions must not grow the map without bound
+        if m.1.len() < 4096 {
+            m.1.insert(key.into(), a.clone());
+        }
+        if m.0[slot].is_none() {
+            m.0[slot] = Some(a.clone());
         }
         a
     })

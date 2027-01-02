@@ -29,9 +29,16 @@ fn ext_of(path: &Path) -> Option<String> {
     path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase())
 }
 
+/// Whether `path` can be opened without waiting: a named pipe called `a.png` waits for a program that writes into it, and two to four of
+/// them held every thumbnail worker until a restart (issue 9022).
+pub fn no_pipe(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() || m.is_dir())
+}
+
 /// The picture, turned the way its EXIF says, as RGBA.
 pub fn open_oriented(path: &Path) -> anyhow::Result<image::RgbaImage> {
     use image::ImageDecoder;
+    anyhow::ensure!(no_pipe(path), "not a file");
     let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     // (`from_decoder` sets the whole picture's memory aside from the header's numbers and asks no limit: a tiny file could ask for
@@ -40,6 +47,19 @@ pub fn open_oriented(path: &Path) -> anyhow::Result<image::RgbaImage> {
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
     Ok(img.into_rgba8())
+}
+
+/// The size of the picture as [`open_oriented`] gives it, from its header alone.
+pub fn oriented_size(path: &Path) -> Option<(u32, u32)> {
+    use image::ImageDecoder;
+    use image::metadata::Orientation::*;
+    if !decodable(path) || !no_pipe(path) {
+        return None;
+    }
+    let mut decoder = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let turned = matches!(decoder.orientation(), Ok(Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH));
+    Some(if turned { (h, w) } else { (w, h) })
 }
 
 /// Fits within `max_side` (never made larger); a fast filter for big steps, a good one for the last.
@@ -99,13 +119,20 @@ fn cache_file(root: &Path, path: &Path, size: u32) -> Option<(PathBuf, String)> 
     Some((root.join(dir).join(format!("{}.png", md5_hex(&uri))), uri))
 }
 
+/// The cache file's name for `path`, the same in every size folder.
+fn cache_name(path: &Path) -> Option<String> {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
+    Some(format!("{}.png", md5_hex(&uri_of(&abs))))
+}
+
 /// A cached thumbnail that is still the file's (its Thumb::MTime is the file's modification time).
 fn read_cached(root: &Path, path: &Path, size: u32) -> Option<image::RgbaImage> {
     let want = mtime_secs(path)?;
     // a bigger bucket serves a smaller size too (scaled down)
     let (_, px) = bucket(size);
-    for s in [px, 256, 512, 1024].into_iter().filter(|s| *s >= px) {
-        let (file, _) = cache_file(root, path, s)?;
+    let name = cache_name(path)?;
+    for s in [128, 256, 512, 1024].into_iter().filter(|s| *s >= px) {
+        let file = root.join(bucket(s).0).join(&name);
         let Ok(f) = std::fs::File::open(&file) else { continue };
         let decoder = png::Decoder::new(std::io::BufReader::new(f));
         let Ok(mut reader) = decoder.read_info() else { continue };
@@ -287,6 +314,17 @@ fn fill_codes(word: &str, path: &str, uri: &str, out: &str, px: &str) -> String 
     filled + rest
 }
 
+/// Ends a program that was started as its own process group, and every program it started: a thumbnailer that is a script left its
+/// converter running (issue 9031).
+pub(crate) fn stop_group(child: &mut std::process::Child) {
+    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: only sends a signal. The child is not waited for yet, so its number is still its own.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_thumbnailer(path: &Path, px: u32) -> Option<image::RgbaImage> {
     let t = thumbnailer_for(thumbnail_mime(path)?)?;
     let out = private_dir()?.join(format!("{}-{:x}.png", std::process::id(), {
@@ -301,7 +339,9 @@ fn run_thumbnailer(path: &Path, px: u32) -> Option<image::RgbaImage> {
         .map(|a| fill_codes(&a, &path.to_string_lossy(), &uri, &out.to_string_lossy(), &px.to_string()))
         .collect();
     let (prog, rest) = args.split_first()?;
-    let mut child = Command::new(prog).args(rest).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
+    // (a group of its own, so that what it starts ends with it)
+    use std::os::unix::process::CommandExt;
+    let mut child = Command::new(prog).args(rest).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().ok()?;
     // a thumbnailer that hangs (a broken file) is given up on: the worker is not held for longer
     let start = std::time::Instant::now();
     loop {
@@ -309,8 +349,7 @@ fn run_thumbnailer(path: &Path, px: u32) -> Option<image::RgbaImage> {
             Ok(Some(_)) => break,
             Ok(None) if start.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(15)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_group(&mut child);
                 let _ = std::fs::remove_file(&out);
                 return None;
             }
@@ -379,6 +418,9 @@ pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
 }
 
 fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {
+    if !no_pipe(path) {
+        return None;
+    }
     let size = size.max(16);
     if let Some(img) = read_cached(root, path, size) {
         return Some(to_bgra(&fit(img, size)));
@@ -421,6 +463,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_size_is_known_without_reading_the_picture() {
+        let d = scratch("size");
+        image::RgbaImage::new(30, 20).save(d.join("a.png")).unwrap();
+        std::fs::write(d.join("b.txt"), "text").unwrap();
+        assert_eq!(oriented_size(&d.join("a.png")), Some((30, 20)));
+        assert_eq!(oriented_size(&d.join("b.txt")), None);
+        assert_eq!(oriented_size(&d.join("gone.png")), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn what_a_thumbnailer_started_ends_with_it() {
+        use std::io::{BufRead, Read};
+        use std::os::unix::process::CommandExt;
+        let mut child = Command::new("sh").args(["-c", "sleep 60 & echo ready; wait"]).stdout(Stdio::piped()).process_group(0).spawn().unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        out.read_line(&mut String::new()).unwrap();
+        stop_group(&mut child);
+        // (`sleep` has the pipe too: it ends only when both are gone)
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(out.read_to_end(&mut Vec::new()).is_ok()));
+        assert!(rx.recv_timeout(Duration::from_secs(20)).expect("sleep is still there"));
+    }
+
+    #[test]
+    fn a_pipe_with_a_picture_s_name_is_not_waited_for() {
+        let d = scratch("pipe");
+        assert!(Command::new("mkfifo").arg(d.join("a.png")).arg(d.join("a.cr2")).arg(d.join("a.cdr")).status().is_ok_and(|s| s.success()), "mkfifo is needed for this test");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = d.clone();
+        std::thread::spawn(move || {
+            let none = ["a.png", "a.cr2", "a.cdr"].iter().all(|n| thumbnail_in(&dir, &dir.join(n), 128).is_none());
+            tx.send(none && open_oriented(&dir.join("a.png")).is_err())
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(20)).expect("it waited for the pipe"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

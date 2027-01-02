@@ -162,8 +162,43 @@ pub fn mode_from(effective: &GUID, actual: &GUID) -> Option<PowerMode> {
     }
 }
 
-/// The power mode now; `None` where Windows has none to tell (see the module docs).
+/// The power mode now; `None` where Windows has none to tell (see the module docs). Where no mode is set, the active plan tells:
+/// the classic "High performance" and "Power saver" plans have no modes, and the button said "balanced" over them (a Discord
+/// report from Windows 10, 2027-01-01).
 pub fn power_mode() -> Option<PowerMode> {
+    let mode = overlay_mode()?;
+    Some(if mode == PowerMode::Balanced { mode_of_plan(plan_kind(&active_plan())) } else { mode })
+}
+
+/// What a plan is when no mode is set over it, from its kind: 0 is a power saver, 1 a high performance plan (Ultimate Performance
+/// too), 2 a balanced one. Pure.
+fn mode_of_plan(kind: Option<u32>) -> PowerMode {
+    match kind {
+        Some(0) => PowerMode::Efficiency,
+        Some(1) => PowerMode::Performance,
+        _ => PowerMode::Balanced,
+    }
+}
+
+/// The kind a plan names itself (its "personality"). A copy of a plan has an id of its own and keeps the kind.
+fn plan_kind(plan: &str) -> Option<u32> {
+    type ReadAc = unsafe extern "system" fn(*const core::ffi::c_void, *const GUID, *const GUID, *const GUID, *mut u32) -> u32;
+    const NO_SUBGROUP: GUID = GUID::from_u128(0xfea3413e_7e05_4911_9a71_700331f1c294);
+    const PERSONALITY: GUID = GUID::from_u128(0x245d8541_3943_4422_b025_13a784f679b7);
+    let plan = GUID::from_u128(u128::from_str_radix(&plan.trim_matches(['{', '}']).replace('-', ""), 16).ok()?);
+    let mut kind = 0u32;
+    let code = unsafe {
+        let lib: HMODULE = crate::load_system_dll(w!("powrprof.dll")).ok()?;
+        let f = GetProcAddress(lib, s!("PowerReadACValueIndex"))?;
+        // SAFETY: the documented signature: the root key (null), three GUIDs and the value to fill
+        let read = std::mem::transmute::<unsafe extern "system" fn() -> isize, ReadAc>(f);
+        read(std::ptr::null(), &plan, &NO_SUBGROUP, &PERSONALITY, &mut kind)
+    };
+    (code == 0).then_some(kind)
+}
+
+/// The mode Windows keeps over the plan, whatever the plan itself is.
+fn overlay_mode() -> Option<PowerMode> {
     let read = overlay_call(s!("PowerGetEffectiveOverlayScheme"))?;
     let mut overlay = GUID::zeroed();
     if unsafe { read(&mut overlay) } != 0 {
@@ -188,7 +223,7 @@ pub fn set_power_mode(mode: PowerMode) -> bool {
         log::warn!("power mode: Windows did not take {mode:?} ({code})");
         return false;
     }
-    if mode != PowerMode::Balanced && !stayed(&active_plan(), power_mode()) {
+    if mode != PowerMode::Balanced && !stayed(&active_plan(), overlay_mode()) {
         // WHY (issue 8027): a plan with no modes (Ultimate Performance) takes the call and works as before. The mode stayed
         // stored over it, which reads as "no mode to show": the button left the panel for good, restarts included.
         let mut none = GUID::zeroed();
@@ -373,6 +408,23 @@ mod tests {
             seen.push(m);
         }
         assert_eq!(seen, [PowerMode::Performance, PowerMode::Efficiency, PowerMode::Balanced]);
+    }
+
+    /// The High performance plan was shown as "balanced" (a Discord report, 2027-01-01): without a mode the plan's own kind tells.
+    #[test]
+    fn a_plan_without_modes_is_shown_as_what_it_is() {
+        use super::{BALANCED_PLAN, PowerMode, mode_of_plan, plan_kind};
+        assert_eq!(mode_of_plan(Some(1)), PowerMode::Performance);
+        assert_eq!(mode_of_plan(Some(0)), PowerMode::Efficiency);
+        assert_eq!(mode_of_plan(Some(2)), PowerMode::Balanced);
+        assert_eq!(mode_of_plan(None), PowerMode::Balanced);
+        assert_eq!(plan_kind(""), None);
+        // (a PC may have taken a plan away: only an answer is checked)
+        for (plan, kind) in [(BALANCED_PLAN, 2), ("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", 1), ("a1841308-3541-4fab-bc81-f71556f20b4a", 0)] {
+            let read = plan_kind(plan);
+            println!("{plan}: {read:?}");
+            assert!(read.is_none_or(|k| k == kind), "{plan}: {read:?}");
+        }
     }
 
     #[test]

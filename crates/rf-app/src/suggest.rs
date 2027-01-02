@@ -643,15 +643,20 @@ fn turn(item: Item, on: bool, cx: &mut App) {
                 s.desktop_only = false;
             }
         }),
-        Item::Glass => settings::update(cx, |s| {
-            s.backdrop = if on {
-                BackdropPref::Glass
-            } else if settings::materials_available() {
-                BackdropPref::Mica
-            } else {
-                BackdropPref::Solid
+        Item::Glass => {
+            settings::update(cx, |s| {
+                s.backdrop = if on {
+                    BackdropPref::Glass
+                } else if settings::materials_available() {
+                    BackdropPref::Mica
+                } else {
+                    BackdropPref::Solid
+                }
+            });
+            if on {
+                crate::glass::chosen(cx);
             }
-        }),
+        }
         Item::Archives => {
             std::thread::spawn(open_default_apps);
             settings::update(cx, |s| {

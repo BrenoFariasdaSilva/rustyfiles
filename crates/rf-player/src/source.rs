@@ -1,7 +1,7 @@
 //! Dosyayı FilmCraft ile açma, kare ve ses okuma.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, anyhow};
 use filmcraft_media::reader::{FileReader, open_reader_within};
@@ -74,19 +74,37 @@ pub fn open_abortable(path: &Path, abort: Arc<std::sync::atomic::AtomicBool>) ->
     crate::png::register();
     let inner = FileReader::open(path).with_context(|| path.display().to_string())?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let reader = Abortable { inner, abort };
+    let reader = Abortable { inner, abort, near: Mutex::new(Near::default()) };
     let src = open_reader_within(&name, Arc::new(reader), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers(), WHOLE_FILE_MAX)
         .map_err(|e| anyhow!("{name}: {e}"))?;
     Ok(Media { src })
 }
 
 /// A file's reader that fails every read once `abort` is set (see [`open_abortable`]).
-struct Abortable {
-    inner: FileReader,
+struct Abortable<R = FileReader> {
+    inner: R,
     abort: Arc<std::sync::atomic::AtomicBool>,
+    near: Mutex<Near>,
 }
 
-impl filmcraft_media::ByteReader for Abortable {
+/// The stretch of the file around the last small read.
+#[derive(Default)]
+struct Near {
+    at: u64,
+    bytes: Vec<u8>,
+    /// Where the last small read ended.
+    last: u64,
+}
+
+/// A read up to this long is answered from [`Near`]; a longer one (a picture, a block of sound) goes to the file as it is.
+const SMALL_READ: usize = 4 * 1024;
+/// How much a small read takes from the file when it goes on where the last one ended.
+const NEAR: u64 = 32 * 1024;
+/// A jump forward this short still goes on. A longer one (over a film's big pictures) reads what was asked for alone: what lies
+/// between would cost a network drive more than the calls it saves.
+const GAP: u64 = 16 * 1024;
+
+impl<R: filmcraft_media::ByteReader> filmcraft_media::ByteReader for Abortable<R> {
     fn len(&self) -> u64 {
         filmcraft_media::ByteReader::len(&self.inner)
     }
@@ -94,7 +112,31 @@ impl filmcraft_media::ByteReader for Abortable {
         if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "the file is no longer wanted"));
         }
-        self.inner.read_at(offset, buf)
+        // WHY (issue 7608): opening a Matroska file with Opus sound reads the first byte of every sound packet, one call to
+        // Windows for each: 1.2 million of them for a seven hour video, 1.9 s with the whole file in memory already, and a way
+        // to the server and back each on a network drive.
+        let end = offset.saturating_add(buf.len() as u64);
+        let len = filmcraft_media::ByteReader::len(&self.inner);
+        if buf.is_empty() || buf.len() > SMALL_READ || end > len {
+            return self.inner.read_at(offset, buf);
+        }
+        let mut near = self.near.lock().unwrap_or_else(|e| e.into_inner());
+        let goes_on = (near.last.saturating_sub(SMALL_READ as u64)..=near.last + GAP).contains(&offset);
+        near.last = end;
+        if offset < near.at || end > near.at + near.bytes.len() as u64 {
+            if !goes_on {
+                return self.inner.read_at(offset, buf);
+            }
+            let want = NEAR.min(len - offset) as usize;
+            let mut bytes = std::mem::take(&mut near.bytes);
+            bytes.resize(want, 0);
+            // (left empty when the read fails: nothing wrong is kept)
+            self.inner.read_at(offset, &mut bytes)?;
+            *near = Near { at: offset, bytes, last: end };
+        }
+        let from = (offset - near.at) as usize;
+        buf.copy_from_slice(&near.bytes[from..from + buf.len()]);
+        Ok(())
     }
 }
 
@@ -158,12 +200,58 @@ mod abort_tests {
         // (issue 2301) any file will do: the reader is what is tested
         let path = std::env::current_exe().unwrap();
         let abort = Arc::new(AtomicBool::new(false));
-        let r = Abortable { inner: FileReader::open(&path).unwrap(), abort: abort.clone() };
+        let r = Abortable { inner: FileReader::open(&path).unwrap(), abort: abort.clone(), near: Mutex::default() };
         let mut buf = [0u8; 16];
         assert!(r.read_at(0, &mut buf).is_ok(), "read while wanted");
         abort.store(true, Ordering::Relaxed);
         let e = r.read_at(16, &mut buf).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
         assert_eq!(r.len(), std::fs::metadata(&path).unwrap().len(), "its length is still known");
+    }
+
+    /// Bytes in memory that count how often they are read.
+    struct Counted(Vec<u8>, std::sync::atomic::AtomicUsize);
+
+    impl ByteReader for Counted {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            let from = self.0.get(offset as usize..).and_then(|b| b.get(..buf.len())).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+            buf.copy_from_slice(from);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn small_reads_share_one_read_of_the_file_and_give_its_bytes() {
+        // (issue 7608)
+        let bytes: Vec<u8> = (0..100_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let r = Abortable { inner: Counted(bytes.clone(), Default::default()), abort: Arc::default(), near: Mutex::default() };
+        let mut buf = [0u8; 12];
+        for at in (0..bytes.len() - 12).step_by(7) {
+            r.read_at(at as u64, &mut buf).unwrap();
+            assert_eq!(buf[..], bytes[at..at + 12], "at {at}");
+        }
+        assert!(r.inner.1.load(Ordering::Relaxed) <= 5, "{} reads of the file", r.inner.1.load(Ordering::Relaxed));
+        // big jumps read what is asked for alone
+        let before = r.inner.1.load(Ordering::Relaxed);
+        for at in [60_000u64, 10_000, 90_000] {
+            r.read_at(at, &mut buf).unwrap();
+            assert_eq!(buf[..], bytes[at as usize..at as usize + 12]);
+        }
+        assert_eq!(r.inner.1.load(Ordering::Relaxed) - before, 3);
+        // backwards, a long one, the last bytes, and past the end
+        r.read_at(3, &mut buf).unwrap();
+        assert_eq!(buf[..], bytes[3..15]);
+        let mut long = vec![0u8; 50_000];
+        r.read_at(40_000, &mut long).unwrap();
+        assert_eq!(long[..], bytes[40_000..90_000]);
+        r.read_at(99_988, &mut buf).unwrap();
+        assert_eq!(buf[..], bytes[99_988..]);
+        assert_eq!(r.read_at(99_989, &mut buf).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        r.read_at(99_980, &mut buf).unwrap();
+        assert_eq!(buf[..], bytes[99_980..99_992], "a failed read leaves nothing wrong behind");
     }
 }

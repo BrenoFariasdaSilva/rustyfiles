@@ -187,7 +187,6 @@ fn replaced_logo(a: &Bgra, b: &Bgra) -> bool {
 /// Whether two pictures are the same icon: at [`COMPARE_PX`], all but a few pixels are the same drawing. (Measured: one logo from a
 /// program's 32 px frame and from a window's 48 px one differed on 3 % of the pixels; a mini program's logo and its runtime's icon on
 /// 95 %.) Pure.
-#[cfg(test)]
 fn same_picture(a: &Bgra, b: &Bgra) -> bool {
     let (a, b) = (super::resample::square(a, COMPARE_PX), super::resample::square(b, COMPARE_PX));
     let mut differing = 0usize;
@@ -279,6 +278,15 @@ pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
             // The shell first: a shortcut in Start can have an icon of its own, which the program's file does not know. The file is
             // read when the shell fails or does not answer in time.
             match shell(Used::Shell) {
+                // The shell passes over a program's frames between 48 and 256 px (Bambu Studio has one of 154): the program's own frame
+                // is the sharper one, if it is the icon the shell shows.
+                Ok((small, _)) if small.width.max(small.height) < need
+                    && let Some(own) = direct_exe_path(id).and_then(|exe| extract_icon_file(&exe, 0, need))
+                    && own.width > small.width
+                    && same_picture(&small, &own) =>
+                {
+                    Ok((own, Used::ProgramFrame))
+                }
                 Ok(hit) => Ok(hit),
                 Err(e) => {
                     if let Some(exe) = direct_exe_path(id)
@@ -527,6 +535,11 @@ fn with_module<T>(p: &Path, f: impl FnOnce(HMODULE) -> Option<T>) -> Option<T> {
     r
 }
 
+/// The manifest built into a program (`RT_MANIFEST` number 1), as its bytes; `None` when it has none.
+pub(crate) fn manifest_bytes(p: &Path) -> Option<Vec<u8>> {
+    with_module(p, |module| resource_bytes(module, &ResName::Id(1), windows::Win32::UI::WindowsAndMessaging::RT_MANIFEST))
+}
+
 /// The frame of a program's icon that fits `need`, decoded at its own size.
 fn program_frame(p: &Path, index: i32, need: u32) -> Option<Bgra> {
     with_module(p, |module| {
@@ -657,6 +670,14 @@ pub fn elevates(aumid: &str) -> bool {
     let answer = xml.and_then(|xml| iconpick::manifest_elevates(&xml, app_id));
     note_elevates(aumid, answer);
     answer.unwrap_or(true)
+}
+
+/// Whether the packaged app `aumid` can be given files ([`iconpick::manifest_opens_files`]). Reads the package's manifest. `true` for
+/// anything that is not packaged or cannot be read.
+pub fn opens_files(aumid: &str) -> bool {
+    let Some((family, app_id)) = aumid.split_once('!') else { return true };
+    let xml = package_dir(family).and_then(|dir| std::fs::read_to_string(dir.join("AppxManifest.xml")).ok());
+    xml.and_then(|xml| iconpick::manifest_opens_files(&xml, app_id)).unwrap_or(true)
 }
 
 /// The logo files of the application `aumid` names (`Family!AppId`) for the theme Windows' taskbar has now ([`iconpick::logo_files`]):

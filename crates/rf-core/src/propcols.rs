@@ -293,7 +293,7 @@ pub fn sort_order(entries: &[Entry], values: &[PropValue], spec: &SortSpec) -> V
     let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
     // (a property is never the name: see `set_folders_first_by_name_only`)
     let mixed = crate::sort::folders_first_by_name_only();
-    idx.sort_unstable_by(|&x, &y| {
+    let cmp = |&x: &u32, &y: &u32| {
         let (a, b) = (&entries[x as usize], &entries[y as usize]);
         if spec.dirs_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Less } else { Ordering::Greater };
@@ -302,11 +302,23 @@ pub fn sort_order(entries: &[Entry], values: &[PropValue], spec: &SortSpec) -> V
             return if a.is_dir() { Ordering::Greater } else { Ordering::Less };
         }
         let (va, vb) = (values.get(x as usize).unwrap_or(&empty), values.get(y as usize).unwrap_or(&empty));
-        compare_values(va, vb, spec.dir).then_with(|| {
-            let o = natural_cmp(a.shown(), b.shown());
-            if spec.dir == SortDir::Desc { o.reverse() } else { o }
-        })
-    });
+        compare_values(va, vb, spec.dir)
+            .then_with(|| {
+                let o = natural_cmp(a.shown(), b.shown());
+                if spec.dir == SortDir::Desc { o.reverse() } else { o }
+            })
+            // entries the values and names cannot tell apart stay in listing order, on one
+            // core and on several alike, as the main sort already keeps them
+            .then_with(|| x.cmp(&y))
+    };
+    // A big folder's property sort is spread over the cores like sorting by name is
+    // (the same 10,000-entry threshold sort.rs measured); below it the path is unchanged.
+    if idx.len() >= 10_000 && rayon::current_num_threads() > 1 {
+        use rayon::slice::ParallelSliceMut as _;
+        idx.par_sort_unstable_by(cmp);
+    } else {
+        idx.sort_unstable_by(cmp);
+    }
     idx
 }
 
@@ -323,14 +335,27 @@ pub fn group_keys(cells: &[PropCell], kind: PropKind, month_name: &dyn Fn(u32) -
     let none = (u32::MAX, UNSPECIFIED.to_string());
     if kind == PropKind::DateTime {
         use chrono::{Datelike, TimeZone};
+        // Thousands of files share a month, and its label was formatted again for each of
+        // them: the labels are kept by year and month, the last one first, since files
+        // often arrive sorted by date.
+        let mut labels: std::collections::HashMap<(u32, u32), (u32, String)> = std::collections::HashMap::new();
+        let mut last: Option<((u32, u32), (u32, String))> = None;
         return cells
             .iter()
             .map(|c| match &c.value {
                 // Only 0 is "no time": a negative one is a real date before 1970 (issue 2615).
                 PropValue::Int(ms) if *ms != 0 => match chrono::Local.timestamp_millis_opt(*ms).single() {
                     Some(t) => {
-                        let (y, m) = (t.year().clamp(0, 9999) as u32, t.month());
-                        ((10_000 - y) * 12 + (12 - m), format!("{} {y}", month_name(m)))
+                        let key = (t.year().clamp(0, 9999) as u32, t.month());
+                        if let Some((k, v)) = &last {
+                            if *k == key {
+                                return v.clone();
+                            }
+                        }
+                        let (y, m) = key;
+                        let label = labels.entry(key).or_insert_with(|| ((10_000 - y) * 12 + (12 - m), format!("{} {y}", month_name(m)))).clone();
+                        last = Some((key, label.clone()));
+                        label
                     }
                     None => none.clone(),
                 },
@@ -338,13 +363,14 @@ pub fn group_keys(cells: &[PropCell], kind: PropKind, month_name: &dyn Fn(u32) -
             })
             .collect();
     }
-    // distinct present values in order, each with the rank it takes
+    // The distinct present values in order, each with the rank it takes. Values that show the same text are one: a length is kept in
+    // 100 ns steps and shown in seconds, and two songs of 3:25 made two groups of the same name (issue #8547).
     let mut present: Vec<usize> = (0..cells.len()).filter(|&i| !cells[i].value.is_empty()).collect();
     present.sort_by(|&a, &b| cells[a].value.cmp_present(&cells[b].value));
     let mut out: Vec<_> = cells.iter().map(|c| if c.value.is_empty() { none.clone() } else { (0, String::new()) }).collect();
     let mut rank = 0;
     for (k, &i) in present.iter().enumerate() {
-        if k > 0 && cells[present[k - 1]].value.cmp_present(&cells[i].value) != Ordering::Equal {
+        if k > 0 && cells[present[k - 1]].text != cells[i].text && cells[present[k - 1]].value.cmp_present(&cells[i].value) != Ordering::Equal {
             rank += 1;
         }
         out[i].0 = rank;
@@ -561,7 +587,7 @@ pub fn category_of_ext(ext: &str) -> Option<Category> {
         Some(Category::Pictures)
     } else if is(&["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape", "alac"]) {
         Some(Category::Music)
-    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "flv", "mxf", "m2v", "vob"]) {
+    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "lrf", "flv", "mxf", "m2v", "vob"]) {
         Some(Category::Video)
     } else if is(&["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf"]) {
         Some(Category::Documents)
@@ -808,6 +834,27 @@ mod tests {
         labels.sort();
         labels.dedup();
         assert_eq!(labels, vec!["A".to_string(), "B".to_string()]);
+    }
+
+    #[test]
+    fn files_that_show_the_same_length_are_in_one_group() {
+        // a length is kept in 100 ns steps and shown in seconds: two songs of 3:25 stood in two groups called "00:03:25" (#8547)
+        let song = |ms: i64| {
+            let s = ms / 1000;
+            cell(&format!("00:{:02}:{:02}", s / 60, s % 60), PropValue::Int(ms * 10_000))
+        };
+        let album = [song(205_120), song(187_000), song(205_760), PropCell::empty()];
+        let g = group_keys(&album, PropKind::Number, &|_| unreachable!());
+        assert_eq!(g[0], g[2]);
+        assert_eq!(g[0].1, "00:03:25");
+        assert!(g[1].0 < g[0].0, "the shorter song's group comes first");
+        assert_eq!(g[3].0, u32::MAX);
+        // cut into ranges, no two groups share a length either
+        let many: Vec<PropCell> = (0..200).map(|i| song(180_000 + i * 300)).collect();
+        let g = group_keys(&many, PropKind::Number, &|_| unreachable!());
+        for (a, b) in many.iter().zip(&g).zip(many.iter().zip(&g).skip(1)) {
+            assert!(a.0.text != b.0.text || a.1 == b.1, "{} is in {:?} and in {:?}", a.0.text, a.1, b.1);
+        }
     }
 
     #[test]

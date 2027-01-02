@@ -268,7 +268,7 @@ pub fn main() {
 
     // (the tray icon is DirectLook's own: resource 2 of rustyfiles.exe, see rustyfiles.rc)
     rf_win::tray::set_icon_resource(2);
-    let raw: Vec<String> = std::env::args().skip(1).skip_while(|a| a == DISPATCH_ARG).collect();
+    let raw: Vec<String> = crate::args().skip(1).skip_while(|a| a == DISPATCH_ARG).collect();
     let first = parse_args(&raw.iter().map(String::as_str).collect::<Vec<_>>());
     let _instance = match rf_win::single_instance::acquire_app(&app_name(), &first.encode()) {
         rf_win::single_instance::Role::Forwarded => return,
@@ -330,6 +330,9 @@ pub fn main() {
                     let told = rf_win::single_instance::send_to(&rf_win::single_instance::instance_name(), &ToApp::LookClosed.encode());
                     // rustyfiles is gone and nothing else needs DirectLook (issue 440): it leaves too
                     if !told && !stays && let Some(tx) = AGAIN.get() {
+                        // (Enter opens the file on the shell thread and closes this window at once: leaving before that is done kept
+                        // the file out of the recent items)
+                        let _ = rf_win::sta::call(std::time::Duration::from_secs(5), || ());
                         let _ = tx.unbounded_send(Msg::Quit);
                     }
                 });

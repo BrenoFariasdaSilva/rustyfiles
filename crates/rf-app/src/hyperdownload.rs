@@ -46,6 +46,19 @@ fn host_file(settings: &crate::settings::Settings, data: &Path, me: Option<&Path
     json!({ "data": data, "downloads": downloads, "rustyfiles": me })
 }
 
+/// Waits for `child` up to `limit`; past it the child is killed and waited for, so it cannot act late.
+fn wait_or_kill(mut child: std::process::Child, limit: Duration) {
+    let until = Instant::now() + limit;
+    while Instant::now() < until {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// [`register_host`] with the settings as they are NOW.
 ///
 /// WHY (HyperDownload issue 1: "Files get downloaded in the default download folder even after changing the download folder
@@ -76,12 +89,10 @@ pub fn register_host_with(settings: &crate::settings::Settings) {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        if let Ok(mut child) = cmd.spawn() {
-            // (a few registry writes and one small file: done long before this; a stuck one must not hold us for ever)
-            let until = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
-                std::thread::sleep(Duration::from_millis(30));
-            }
+        if let Ok(child) = cmd.spawn() {
+            // (a few registry writes and one small file: done long before this; a stuck one is stopped, so
+            // it cannot finish late and write its own manifest over ours)
+            wait_or_kill(child, Duration::from_secs(3));
         }
     }
     if std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap_or_default()).is_err() || test_copy {
@@ -129,12 +140,10 @@ pub fn unregister_host() {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        if let Ok(mut child) = cmd.spawn() {
-            // (a few registry writes: it is done long before this, and a stuck one must not hold the removal)
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while std::time::Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
+        if let Ok(child) = cmd.spawn() {
+            // (a few registry writes: it is done long before this, and a stuck one is stopped, so it
+            // cannot finish late and put its entries back after they are removed)
+            wait_or_kill(child, std::time::Duration::from_secs(3));
         }
     }
     #[cfg(windows)]
@@ -520,8 +529,12 @@ pub fn label_of(url: &str) -> String {
 
 /// Whether a text is a link HyperDownload takes (http, https, magnet).
 pub fn is_link(text: &str) -> bool {
-    let t = text.trim().to_ascii_lowercase();
-    (t.starts_with("http://") || t.starts_with("https://") || t.starts_with("magnet:?")) && !t.contains(char::is_whitespace)
+    // Check the first bytes first: pasting a large block of text into a folder must not copy and scan all of it
+    // just to learn it does not start with a link scheme.
+    let t = text.trim();
+    let b = t.as_bytes();
+    let prefix = |p: &str| b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p.as_bytes());
+    (prefix("http://") || prefix("https://") || prefix("magnet:?")) && !t.contains(char::is_whitespace)
 }
 
 /// Downloads `url` into `dir` as a card of the Status Center. When the add-on is missing, says so and offers its page.
@@ -874,6 +887,26 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_stuck_registration_is_stopped_not_left_to_finish_late() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        let child = cmd.stdout(std::process::Stdio::null()).spawn().expect("a sleeping child");
+        let started = Instant::now();
+        wait_or_kill(child, Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(5), "the stuck child was stopped, not waited out");
+    }
+
     /// A download taken from the browser keeps its address, not its GID; a link or a torrent file keeps what it was started with.
     #[test]
     fn a_browsers_old_entry_does_not_hide_the_one_that_is_there() {
@@ -990,6 +1023,10 @@ mod tests {
         assert!(is_link(" magnet:?xt=urn:btih:abc&dn=Big+Buck+Bunny "));
         assert!(!is_link("C:\\folder"));
         assert!(!is_link("https://a b"));
+        assert!(is_link("HTTPS://example.com/a.zip"));
+        assert!(is_link("Magnet:?xt=urn:btih:abc"));
+        assert!(!is_link("https://example.com/a b.zip"));
+        assert!(!is_link(&"word ".repeat(20_000)));
         assert_eq!(label_of("https://example.com/files/a.zip?x=1"), "a.zip");
         assert_eq!(label_of("magnet:?xt=urn:btih:abc&dn=Big+Buck+Bunny"), "Big Buck Bunny");
     }
@@ -1024,7 +1061,7 @@ mod e2e {
         // the add-on, installed as the Add-ons page does it
         use sha2::Digest;
         let sha: String = sha2::Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = crate::addons::AddonInfo { id: ID.into(), name: "hyperdownload".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, locales: Default::default(), screenshots: Vec::new(), uninstall: None };
+        let mut info = crate::addons::AddonInfo { id: ID.into(), name: "hyperdownload".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, locales: Default::default(), screenshots: Vec::new(), uninstall: None, uninstall_from: None };
         info.files.insert(crate::addons::arch().into(), crate::addons::FileRef { url: zip.display().to_string(), sha256: sha, size: 0 });
         crate::addons::install(&info, &|_, _| {}, &|| false).unwrap();
         // a server: 3 MB with ranges

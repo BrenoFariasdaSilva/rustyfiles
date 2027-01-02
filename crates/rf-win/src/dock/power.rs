@@ -253,6 +253,11 @@ pub fn windows_shutdown_box() -> windows::core::Result<()> {
         // (the box is Explorer's, and the key press was ours)
         let _ = unsafe { AllowSetForegroundWindow(explorer) };
     }
+    // (a thread of its own: the call below may stay until the box is answered)
+    if explorer != 0 {
+        let before = before.clone();
+        let _ = std::thread::Builder::new().name("rf-shutdown-front".into()).spawn(move || bring_box_forward(explorer, &before));
+    }
     let asked = std::time::Instant::now();
     let answer = unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -273,6 +278,28 @@ pub fn windows_shutdown_box() -> windows::core::Result<()> {
     }
     log::warn!("alt+f4: Windows' shut down box did not come up ({answer:?}), asking Explorer's desktop for it");
     unsafe { PostMessageW(Some(desktop), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+}
+
+/// Puts the shut down box in front once it is up: asked for from our own desktop, it can open under the other windows (issue 8270).
+/// Only a dialog of Explorer's that was not there before is touched, and only once. Two seconds without one: nothing is done.
+fn bring_box_forward(explorer: u32, before: &[isize]) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, HWND_TOP, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos};
+    for _ in 0..40 {
+        for w in visible_windows_of(explorer).into_iter().filter(|w| !before.contains(w)) {
+            let h = HWND(w as *mut _);
+            let mut class = [0u16; 16];
+            let n = unsafe { GetClassNameW(h, &mut class) }.max(0) as usize;
+            if String::from_utf16_lossy(&class[..n]) != "#32770" {
+                continue;
+            }
+            if !unsafe { SetForegroundWindow(h) }.as_bool() {
+                let _ = unsafe { SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) };
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// Whether the call to the shell took so long that the box was up and has been answered: it must not be opened a second time then.

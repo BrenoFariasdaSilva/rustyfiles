@@ -110,6 +110,16 @@ pub fn link(el: Stateful<Div>, label: impl Into<SharedString>) -> Stateful<Div> 
     el.role(Role::Link).aria_label(label)
 }
 
+/// A question or a form in front of the window. `about` is the text that says what it is about: plain text is not in the tree, so
+/// without it "Delete permanently?" does not say which file (issue 2346).
+pub fn dialog(el: Stateful<Div>, title: impl Into<SharedString>, about: Option<SharedString>) -> Stateful<Div> {
+    let el = el.role(Role::Dialog).aria_label(title);
+    match about {
+        Some(about) => el.aria_description(about),
+        None => el,
+    }
+}
+
 /// A slider; value is where it sits between min and max.
 pub fn slider(el: Stateful<Div>, label: impl Into<SharedString>, value: f64, min: f64, max: f64) -> Stateful<Div> {
     el.role(Role::Slider)

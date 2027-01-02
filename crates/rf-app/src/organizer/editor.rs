@@ -904,6 +904,8 @@ impl Render for EditorView {
             .items_center()
             .justify_center()
             .bg(hsla(0., 0., 0., 0.35))
+            // (not only the left button: the wheel, a right or middle click and Back reached the folder behind, issue 6794)
+            .occlude()
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {

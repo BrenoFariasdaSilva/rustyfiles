@@ -56,7 +56,9 @@ fn walk(path: &Path, rel: &str, items: &mut Vec<Item>, sources: &mut Vec<Option<
         items.push(Item { path: rel, link: Some(target), mtime, ..Default::default() });
         sources.push(None);
     } else if meta.is_dir() {
-        let mut children: Vec<_> = std::fs::read_dir(path)?.flatten().collect();
+        // (the Mac keeps a folder's own icon in a file named "Icon" and a carriage return, which the other side refuses with everything
+        // else in the offer. The picture is in the file's resource fork, which is not sent, so nothing is lost: issue #8544)
+        let mut children: Vec<_> = std::fs::read_dir(path)?.flatten().filter(|e| e.file_name() != "Icon\r").collect();
         children.sort_by_key(|e| e.file_name());
         if children.is_empty() {
             items.push(Item { path: rel.clone(), dir: true, mtime, ..Default::default() });
@@ -152,10 +154,10 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
     for (index, (item, source)) in items.iter().zip(&sources).enumerate() {
         let Some(source) = source.clone() else { continue };
         let offset = answer.resume.get(index).copied().unwrap_or(0).min(item.size);
-        let (conn, sem, done) = (conn.clone(), sem.clone(), done.clone());
+        let (conn, sem, done, size) = (conn.clone(), sem.clone(), done.clone(), item.size);
         tasks.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await?;
-            send_file(&conn, index as u32, &source, offset, &done).await
+            send_file(&conn, index as u32, &source, offset, size, &done).await
         }));
     }
     let mut hashes = vec![String::new(); items.len()];
@@ -183,7 +185,8 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
 /// Sends one file from `offset` on a stream of its own; returns its BLAKE3 (of the whole file).
 /// Sends one file from `offset` on a stream of its own; returns its BLAKE3 (of the whole file). The file is read and hashed on a thread
 /// of its own in big blocks, a few ahead of the network: reading it through the runtime a megabyte at a time cost a fifth of the speed.
-async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u64, done: &AtomicU64) -> anyhow::Result<String> {
+/// Only the first `size` bytes are sent, what the offer said: a log that grew since then ended the whole transfer.
+async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u64, size: u64, done: &AtomicU64) -> anyhow::Result<String> {
     let mut stream = conn.open_uni().await?;
     proto::write_frame(&mut stream, &FileHeader { index, offset }).await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
@@ -204,6 +207,7 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
                 hasher.update(&buf[..n]);
             }
         }
+        let mut file = file.take(size - offset);
         loop {
             let mut buf = vec![0u8; BLOCK];
             let n = read_full(&mut file, &mut buf)?;
@@ -229,8 +233,7 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
 }
 
 /// Reads until `buf` is full or the file ends.
-fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
-    use std::io::Read as _;
+fn read_full(file: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
         match file.read(&mut buf[n..])? {
@@ -392,19 +395,28 @@ async fn receive(
         return Err(Declined.into());
     };
     tokio::fs::create_dir_all(&dest).await.with_context(|| format!("cannot make {}", dest.display()))?;
-    let targets = targets(&dest, &items);
-    // everything is written at its staging path and takes its real name only once the whole transfer checks out
-    let stages: Vec<PathBuf> = targets.iter().map(|t| staging(&dest, t)).collect();
-    // (what an earlier attempt left there is a file or a folder of ours; a link in its place would be written through)
-    for t in &targets {
-        let top = staging(&dest, &top_of(&dest, t));
-        anyhow::ensure!(!std::fs::symlink_metadata(&top).is_ok_and(|m| m.is_symlink()), "{} is a link", top.display());
-    }
-    let resume: Vec<u64> = items
-        .iter()
-        .zip(&stages)
-        .map(|(i, s)| if !i.is_file() { 0 } else { std::fs::metadata(s).map(|m| m.len()).ok().filter(|&l| l <= i.size).unwrap_or(0) })
-        .collect();
+    // planning asks the disk about every item (taken names, staging links, resume sizes): on a
+    // blocking thread, so a large offer does not stall the runtime's two workers and the other
+    // transfers and discovery on them
+    let planning_dest = dest.clone();
+    let (items, targets, stages, resume) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let dest = &planning_dest;
+        let targets = targets(dest, &items);
+        // everything is written at its staging path and takes its real name only once the whole transfer checks out
+        let stages: Vec<PathBuf> = targets.iter().map(|t| staging(dest, t)).collect();
+        // (what an earlier attempt left there is a file or a folder of ours; a link in its place would be written through)
+        for t in &targets {
+            let top = staging(dest, &top_of(dest, t));
+            anyhow::ensure!(!std::fs::symlink_metadata(&top).is_ok_and(|m| m.is_symlink()), "{} is a link", top.display());
+        }
+        let resume: Vec<u64> = items
+            .iter()
+            .zip(&stages)
+            .map(|(i, s)| if !i.is_file() { 0 } else { std::fs::metadata(s).map(|m| m.len()).ok().filter(|&l| l <= i.size).unwrap_or(0) })
+            .collect();
+        Ok((items, targets, stages, resume))
+    })
+    .await??;
     proto::write_frame(ctl_send, &Answer { accept: true, reason: None, resume: resume.clone() }).await?;
     let started = std::time::Instant::now();
 
@@ -416,11 +428,15 @@ async fn receive(
     let resume = Arc::new(resume);
     let is_file: Arc<Vec<bool>> = Arc::new(items.iter().map(|i| i.is_file()).collect());
     let room = Arc::new(tokio::sync::Semaphore::new(RECEIVING));
+    // (the file indexes a stream has claimed: a second stream for one index is refused before it opens the staging
+    // file, instead of both writing it and the transfer failing at the end with the resume state damaged)
+    let claimed = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     let mut tasks = Vec::new();
     for _ in 0..files {
         let place = room.clone().acquire_owned().await?;
         let mut stream = conn.accept_uni().await?;
         let is_file = is_file.clone();
+        let claimed = claimed.clone();
         let (stages, sizes, resume, done) = (stages.clone(), sizes.clone(), resume.clone(), done.clone());
         tasks.push(tokio::spawn(async move {
             let _place = place;
@@ -431,6 +447,7 @@ async fn receive(
             // (a stream may start no later than what this side said it already has: a later start made the file that long
             // without its bytes being sent, and the sender can hash zeros as easily as anything; reported privately)
             anyhow::ensure!(header.offset <= resume[index] && header.offset <= sizes[index], "offset past what was asked for");
+            anyhow::ensure!(claim(&claimed, index), "duplicate file index {index}");
             if let Some(dir) = stage.parent() {
                 tokio::fs::create_dir_all(dir).await?;
             }
@@ -491,6 +508,7 @@ async fn receive(
     anyhow::ensure!(hashes.len() == items.len(), "hash count mismatch");
     // every file is checked; a damaged one is thrown away, so the next attempt sends it again instead of going on from its end
     let mut failure = None;
+    let mut keep: Vec<(PathBuf, Option<i64>, Option<u32>)> = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let stage = &stages[index];
         if item.dir {
@@ -512,11 +530,22 @@ async fn receive(
             failure = Some(format!("{} arrived damaged", item.path));
             continue;
         }
-        keep_attributes(stage, item);
+        keep.push((stage.clone(), item.mtime, item.mode));
     }
+    // setting times and permission bits is disk work per file: off the runtime workers too
+    tokio::task::spawn_blocking(move || {
+        for (stage, mtime, mode) in &keep {
+            keep_attributes(stage, *mtime, *mode);
+        }
+    })
+    .await?;
     // links last: none exists while files are written, so no file can be written through one
     let mut tops: Vec<String> = Vec::new();
     if failure.is_none() {
+        // (what an earlier attempt left under names this offer does not have is no part of it, and half a file at worst: issue #8541)
+        let offered: std::collections::HashSet<String> = stages.iter().map(|s| folded(&s.to_string_lossy())).collect();
+        let folders: std::collections::HashSet<PathBuf> = targets.iter().map(|t| staging(&dest, &top_of(&dest, t))).collect();
+        tokio::task::spawn_blocking(move || folders.iter().for_each(|f| drop_leftovers(f, &offered))).await?;
         let links: std::collections::HashSet<String> = items.iter().filter(|i| i.link.is_some()).map(|i| folded(&i.path)).collect();
         for (index, item) in items.iter().enumerate() {
             if let Some(to) = &item.link {
@@ -644,8 +673,8 @@ fn free_name_if(dest: &Path, name: &str, available: impl Fn(&Path) -> bool) -> S
 }
 
 /// A received file keeps the sender's modification time and, on Unix, its permission bits. Failures are only logged.
-fn keep_attributes(target: &Path, item: &Item) {
-    if let Some(ms) = item.mtime
+fn keep_attributes(target: &Path, mtime: Option<i64>, mode: Option<u32>) {
+    if let Some(ms) = mtime
         && let Ok(f) = std::fs::OpenOptions::new().write(true).open(target)
     {
         // (the sender's number: one past what a time can hold was a panic, which ends the program; reported privately)
@@ -655,7 +684,7 @@ fn keep_attributes(target: &Path, item: &Item) {
         }
     }
     #[cfg(unix)]
-    if let Some(mode) = item.mode {
+    if let Some(mode) = mode {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode & 0o777));
     }
@@ -752,6 +781,11 @@ pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashS
     true
 }
 
+/// Claims file `index` for one stream. False when another stream already has it.
+fn claim(claimed: &std::sync::Mutex<std::collections::HashSet<usize>>, index: usize) -> bool {
+    claimed.lock().is_ok_and(|mut set| set.insert(index))
+}
+
 /// Where an item is written while it arrives: a top-level file as `<name>.ferrying`, and everything of a top-level folder under
 /// `<folder>.ferrying/`. A broken transfer so leaves nothing that looks finished, and sending the same things again finds the parts
 /// at the same place (the real name is still free) and goes on from there.
@@ -771,6 +805,29 @@ fn staging(dest: &Path, target: &Path) -> PathBuf {
     let mut p = dest.join(name);
     p.extend(parts);
     p
+}
+
+/// Deletes what is in the staging folder `dir` and not in `offered` ([`folded`] paths). Blocking.
+fn drop_leftovers(dir: &Path, offered: &std::collections::HashSet<String>) {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir {
+            drop_leftovers(&path, offered);
+        }
+        if offered.contains(&folded(&path.to_string_lossy())) {
+            continue;
+        }
+        // (a folder is offered only when it is empty: one that holds an offered file is not empty and stays)
+        if is_dir {
+            let _ = std::fs::remove_dir(&path);
+        } else if let Err(e) = std::fs::remove_file(&path) {
+            log::warn!("nearby: cannot delete {}, left by an earlier transfer: {e}", path.display());
+        }
+    }
 }
 
 /// The top-level item `target` belongs to (itself, for a top-level file).
@@ -1046,6 +1103,14 @@ mod tests {
     }
 
     #[test]
+    fn a_second_stream_for_one_file_is_refused_before_it_writes() {
+        let claimed = std::sync::Mutex::new(std::collections::HashSet::new());
+        assert!(claim(&claimed, 3), "the first stream for a file goes on");
+        assert!(!claim(&claimed, 3), "a second stream for the same file is refused");
+        assert!(claim(&claimed, 4), "another file is not refused");
+    }
+
+    #[test]
     fn two_folders_stay_separate_when_their_first_name_is_taken() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("docs")).unwrap();
@@ -1093,6 +1158,22 @@ mod tests {
         assert_eq!(items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["project/a.txt"]);
         assert_eq!(sources, [Some(folder.join("a.txt"))]);
         assert!(collect(&[folder.join("s")]).is_err(), "nothing to send");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_an_icon_of_its_own_on_the_mac_can_be_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir_all(folder.join("only an icon")).unwrap();
+        std::fs::write(folder.join("a.txt"), b"x").unwrap();
+        for with_icon in [&folder, &folder.join("only an icon")] {
+            std::fs::write(with_icon.join("Icon\r"), b"").unwrap();
+        }
+        let (items, sources) = collect(&[folder.clone()]).unwrap();
+        assert!(items.iter().all(|i| proto::safe_parts(&i.path).is_some()), "the other side refuses an offer with such a name: {items:?}");
+        assert_eq!(items.iter().map(|i| (i.path.as_str(), i.dir)).collect::<Vec<_>>(), [("project/a.txt", false), ("project/only an icon", true)]);
+        assert_eq!(sources, [Some(folder.join("a.txt")), None]);
     }
 
     #[test]

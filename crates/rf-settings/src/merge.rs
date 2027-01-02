@@ -266,23 +266,42 @@ fn write_table(path: &Path, table: Table, replaced: bool) -> Saved {
             return Saved::Failed;
         }
     };
-    if replaced {
-        log::warn!("settings: the file cannot be understood; it is set aside and this process's settings are written");
-        rf_core::backup_corrupt(path);
-    }
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // write-then-rename so a crash never leaves a half-written file; a name of its own per write
+    // write, flush, then rename, so that neither a crash nor a blue screen leaves a half-written file; a name of its own per write
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("toml.{}.{}.tmp", std::process::id(), n));
-    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
-        if replaced { Saved::ReplacedBroken } else { Saved::Wrote }
-    } else {
+    let backup = replaced.then(|| rf_core::corrupt_backup_path(path));
+    if let Err(e) = replace_settings(path, &tmp, &text, backup.as_deref()) {
+        log::warn!("settings save: {e}");
         let _ = std::fs::remove_file(&tmp);
-        Saved::Failed
+        return Saved::Failed;
     }
+    if replaced {
+        log::warn!("settings: kept a copy of the damaged file and saved this process's settings");
+        Saved::ReplacedBroken
+    } else {
+        Saved::Wrote
+    }
+}
+
+fn replace_settings(path: &Path, tmp: &Path, text: &str, backup: Option<&Path>) -> std::io::Result<()> {
+    use std::fs::File;
+
+    rf_core::write_flushed(tmp, text)?;
+    if let Some(backup) = backup {
+        // Keep the original in place until both writes succeed, even if it needs repairing.
+        let mut original = File::open(path)?;
+        let mut copy = File::create_new(backup)?;
+        if let Err(e) = std::io::copy(&mut original, &mut copy).and_then(|_| copy.sync_all()) {
+            drop(copy);
+            let _ = std::fs::remove_file(backup);
+            return Err(e);
+        }
+    }
+    std::fs::rename(tmp, path)
 }
 
 /// What a process last knew the settings file to hold, kept between its reads and its saves.
@@ -552,6 +571,33 @@ mod tests {
     }
 
     #[test]
+    fn a_late_save_keeps_the_pins_written_when_repairing_settings() {
+        // A separate process gives the save queue and the settings file their own starting state (#4287).
+        let Ok(parent) = std::env::var("RF_TEST_PIN_REPAIR") else {
+            let path = scratch("pin-repair");
+            let dir = path.parent().unwrap();
+            std::fs::write(&path, "broken = [").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "merge::tests::a_late_save_keeps_the_pins_written_when_repairing_settings"])
+                .env("RUSTYFILES_CONFIG_DIR", dir).env("RF_TEST_PIN_REPAIR", std::process::id().to_string()).status().unwrap();
+            assert!(status.success());
+            let saved = table(&std::fs::read_to_string(&path).unwrap());
+            assert_eq!(saved["pinned"], table("pinned = ['New']")["pinned"]);
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rf-merge-pin-repair-{}", parent.parse::<u32>().unwrap()));
+        assert_eq!(crate::app_dir(), Some(dir));
+        let mut newer = crate::Settings::default();
+        newer.pinned = Some(vec!["New".into()]);
+        newer.pin_epoch = crate::next_pin_epoch();
+        newer.save();
+        let mut stale = crate::Settings::default();
+        stale.pinned = Some(vec!["Old".into()]);
+        stale.save();
+    }
+
+    #[test]
     fn importing_cannot_cross_projects_with_identical_pins() {
         let path = scratch("pin-project");
         let before = "project_open = 'Work'\npinned = []";
@@ -698,6 +744,25 @@ mod tests {
         assert_eq!(table(&std::fs::read_to_string(&p).unwrap()), table("a = 2\n"));
         let kept = std::fs::read_dir(p.parent().unwrap()).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().contains(".bozuk-")).count();
         assert_eq!(kept, 1, "the broken file is kept for repair");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_write_or_backup_leaves_the_original_settings_in_place() {
+        let p = scratch("failed-replacement");
+        let tmp = p.with_extension("tmp");
+        let backup = p.with_extension("bak");
+        let broken = b"theme = 'dark'\nshow_hidden = tru\0";
+        std::fs::write(&p, broken).unwrap();
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(replace_settings(&p, &tmp, "a = 2", Some(&backup)).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), broken);
+        assert!(!backup.exists());
+        std::fs::remove_dir(&tmp).unwrap();
+        std::fs::write(&backup, "older backup").unwrap();
+        assert!(replace_settings(&p, &tmp, "a = 2", Some(&backup)).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), broken);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "older backup");
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

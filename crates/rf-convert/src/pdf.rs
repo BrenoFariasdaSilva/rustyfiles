@@ -482,6 +482,10 @@ impl<'a> Gen<'a> {
             }
         }
         self.missing += 1;
+        // Record glyph 0 so a slot used only for missing characters is still embedded, listed in /Resources /Font, and given its /W width.
+        if let Some(sl) = &mut self.slots[slot] {
+            sl.used.entry(0).or_insert('\u{FFFD}');
+        }
         (slot, 0)
     }
 
@@ -1011,7 +1015,19 @@ impl<'a> Gen<'a> {
             // (the extra width goes to the columns by their size)
             maxw.iter().map(|m| m + (w - sum_max) * m / sum_max.max(1.0)).collect()
         } else if sum_min >= w {
-            minw.iter().map(|m| m * w / sum_min).collect()
+            // (the columns with the longest words give the width up, all to the same one. When each gave its share, a word of three
+            // letters was cut in two in every other column as well: issue #8736)
+            let mut narrow_first = minw.clone();
+            narrow_first.sort_by(f32::total_cmp);
+            let (mut left, mut most) = (w, 0.0);
+            for (i, m) in narrow_first.iter().enumerate() {
+                most = left / (cols - i) as f32;
+                if *m > most {
+                    break;
+                }
+                left -= m;
+            }
+            minw.iter().map(|m| m.min(most)).collect()
         } else {
             let extra = w - sum_min;
             let room = (sum_max - sum_min).max(0.001);
@@ -1030,6 +1046,10 @@ impl<'a> Gen<'a> {
                 let fit = (room / lh).floor() as i64;
                 if fit < 1 && self.y > MT + 0.5 {
                     self.new_page();
+                    // new_page() stops moving y once MAX_PAGES is reached, so stop here instead of looping forever.
+                    if self.too_long {
+                        return;
+                    }
                     continue;
                 }
                 let take = (fit.max(1) as usize).min(total_lines - done);
@@ -1516,5 +1536,149 @@ mod tests {
         let mut notes = Vec::new();
         document_pdf(&doc, &f, &mut notes).unwrap();
         assert!(notes.iter().any(|n| n.contains("right-to-left")), "{notes:?}");
+    }
+
+    /// Issue #8736: a long address in one column cut the words of the others in two, `bas` and `e`.
+    #[test]
+    fn a_long_word_in_a_table_leaves_the_words_of_the_other_columns_whole() {
+        let Some(f) = fonts() else { return };
+        let mut g = Gen::new(&f, false).unwrap();
+        let row = ["base", "0.0657", &"address".repeat(15), &"address".repeat(12)];
+        g.table(&[row.iter().map(|t| vec![Span::plain(*t)]).collect()], false, ML, 400.0, &[]);
+        // where each piece of text begins, from the left
+        let xs: Vec<f32> = g.pages[0].ops.lines().filter_map(|l| l.split(" rg 1 0 0 1 ").nth(1)?.split(' ').next()?.parse().ok()).collect();
+        let mut columns: BTreeMap<i32, usize> = BTreeMap::new();
+        xs.iter().for_each(|x| *columns.entry(*x as i32).or_default() += 1);
+        let lines: Vec<usize> = columns.into_values().collect();
+        assert!(matches!(lines[..], [1, 1, a, b] if a > 1 && b > 1), "{lines:?} lines in the columns");
+        // (and the long ones share what is left)
+        assert!((lines[2] as i32 - lines[3] as i32).abs() <= 2, "{lines:?}");
+    }
+
+    #[test]
+    fn a_table_past_the_page_limit_stops_instead_of_hanging() {
+        let Some(f) = fonts() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut g = Gen::new(&f, false).unwrap();
+            // Start on a full last page so the first table row hits MAX_PAGES immediately.
+            g.pages.resize_with(MAX_PAGES, PageBuf::default);
+            g.y = g.bottom();
+            let rows = vec![vec![vec![Span::plain("cell")]]];
+            let w = g.pw - 2.0 * ML;
+            g.table(&rows, false, ML, w, &[]);
+            let _ = tx.send((g.too_long, g.pages.len()));
+        });
+        let (too_long, pages) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("table layout stopped at MAX_PAGES");
+        assert!(too_long, "too_long should be set once a table crosses MAX_PAGES");
+        assert_eq!(pages, MAX_PAGES, "page count must stay capped at MAX_PAGES");
+    }
+
+    fn pdf_objects(pdf: &[u8]) -> BTreeMap<usize, &[u8]> {
+        let text = String::from_utf8_lossy(pdf);
+        let xref_at: usize = text.rsplit("startxref\n").next().unwrap().lines().next().unwrap().parse().unwrap();
+        let table = String::from_utf8_lossy(&pdf[xref_at..]);
+        let mut lines = table.lines().skip(1);
+        let count: usize = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+        lines.next(); // the free entry
+        let mut offsets = Vec::with_capacity(count - 1);
+        for _ in 1..count {
+            offsets.push(lines.next().unwrap()[..10].parse::<usize>().unwrap());
+        }
+        let mut objs = BTreeMap::new();
+        for (i, &off) in offsets.iter().enumerate() {
+            let end = offsets.get(i + 1).copied().unwrap_or(xref_at);
+            let slice = &pdf[off..end];
+            let body_start = slice.iter().position(|&b| b == b'\n').unwrap() + 1;
+            let body_end = slice.windows(7).rposition(|w| w == b"\nendobj").unwrap();
+            objs.insert(i + 1, &slice[body_start..body_end]);
+        }
+        objs
+    }
+
+    fn check_page_fonts(pdf: &[u8]) -> BTreeMap<usize, Vec<String>> {
+        use std::io::Read as _;
+        let objs = pdf_objects(pdf);
+        let mut used_fonts = BTreeMap::new();
+        for (&page_id, &body) in &objs {
+            let text = String::from_utf8_lossy(body);
+            if !text.contains("/Type /Page ") {
+                continue;
+            }
+            let mut defined: BTreeMap<String, usize> = BTreeMap::new();
+            if let Some(after) = text.split("/Font <<").nth(1).and_then(|s| s.split(">>").next()) {
+                let mut parts = after.split_whitespace();
+                while let Some(tok) = parts.next() {
+                    if let Some(num) = tok.strip_prefix("/F") {
+                        let obj_id: usize = parts.next().unwrap().parse().unwrap();
+                        assert_eq!(parts.next(), Some("0"));
+                        assert_eq!(parts.next(), Some("R"));
+                        let font_obj = String::from_utf8_lossy(objs.get(&obj_id).expect("referenced font object exists"));
+                        assert!(font_obj.contains("/Type /Font "), "/F{num} should point to a font object");
+                        defined.insert(format!("/F{num}"), obj_id);
+                    }
+                }
+            }
+            let cid: usize = text.split("/Contents ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+            let cbody = objs.get(&cid).expect("content stream object exists");
+            let s_start = cbody.windows(7).position(|w| w == b"stream\n").unwrap() + 7;
+            let s_end = cbody.windows(10).rposition(|w| w == b"\nendstream").unwrap();
+            let mut content = String::new();
+            flate2::read::ZlibDecoder::new(&cbody[s_start..s_end]).read_to_string(&mut content).unwrap();
+            let mut page_tf = Vec::new();
+            for line in content.lines() {
+                let toks: Vec<&str> = line.split_whitespace().collect();
+                let Some(tf_idx) = toks.windows(3).position(|w| w[2] == "Tf" && w[0].starts_with("/F")) else { continue };
+                let font_key = toks[tf_idx];
+                let Some(&type0_id) = defined.get(font_key) else {
+                    panic!("page {page_id} selects {font_key} but /Resources /Font only defines {:?}", defined.keys().collect::<Vec<_>>());
+                };
+                if !page_tf.contains(&font_key.to_string()) {
+                    page_tf.push(font_key.to_string());
+                }
+                if line.contains("<0000") || line.contains("0000>") {
+                    let type0 = String::from_utf8_lossy(objs[&type0_id]);
+                    let desc_id: usize = type0.split("/DescendantFonts [").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+                    let desc = String::from_utf8_lossy(objs[&desc_id]);
+                    assert!(desc.contains("/W [ 0 ["), "{font_key} draws missing glyph 0, so its /W array should include glyph 0: {desc}");
+                }
+            }
+            used_fonts.insert(page_id, page_tf);
+        }
+        assert!(!used_fonts.is_empty(), "PDF should have at least one page");
+        used_fonts
+    }
+
+    #[test]
+    fn missing_glyphs_still_define_their_font_resource() {
+        let Some(f) = fonts() else { return };
+        let missing = "\u{10FFFD}\u{10FFFD}";
+        let md = format!("Normal **{missing}** *{missing}* ***{missing}*** `{missing}` end");
+        let doc = crate::doc_read::markdown(&md, None);
+        let mut notes = Vec::new();
+        let pdf = document_pdf(&doc, &f, &mut notes).unwrap();
+        check_structure(&pdf);
+        assert!(notes.iter().any(|n| n.contains("no glyph")), "expected missing-glyph note, got {notes:?}");
+        let used = check_page_fonts(&pdf);
+        if f.bold.is_some() {
+            assert!(used.values().any(|v| v.iter().any(|k| k == "/F1")), "expected bold slot /F1 to be used and defined, got {used:?}");
+        }
+        if f.italic.is_some() {
+            assert!(used.values().any(|v| v.iter().any(|k| k == "/F2")), "expected italic slot /F2 to be used and defined, got {used:?}");
+        }
+        if f.bold_italic.is_some() {
+            assert!(used.values().any(|v| v.iter().any(|k| k == "/F3")), "expected bold-italic slot /F3 to be used and defined, got {used:?}");
+        }
+        if f.mono.is_some() {
+            assert!(used.values().any(|v| v.iter().any(|k| k == "/F4")), "expected mono slot /F4 to be used and defined, got {used:?}");
+        }
+
+        let only_doc = Document { blocks: vec![Block::Para(vec![Span::plain(missing)])], ..Document::default() };
+        let mut only_notes = Vec::new();
+        let only_pdf = document_pdf(&only_doc, &f, &mut only_notes).unwrap();
+        check_structure(&only_pdf);
+        assert!(only_notes.iter().any(|n| n.contains("no glyph")), "expected missing-glyph note, got {only_notes:?}");
+        let only_used = check_page_fonts(&only_pdf);
+        assert!(only_used.values().any(|v| v.iter().any(|k| k == "/F0")), "expected /F0 to be used and defined, got {only_used:?}");
     }
 }

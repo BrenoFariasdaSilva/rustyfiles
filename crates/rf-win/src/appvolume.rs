@@ -453,9 +453,32 @@ fn device_by_id(en: &IMMDeviceEnumerator, id: &str) -> Option<IMMDevice> {
     unsafe { en.GetDevice(PCWSTR(w.as_ptr())).ok() }
 }
 
-fn apply_mixer_level(target: &Target, volume: f32) {
+/// What the mixer asks of a target: a level, or its mute alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ask {
+    Level(f32),
+    Mute(bool),
+}
+
+/// The newest of what was asked for one target.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Want {
+    level: Option<f32>,
+    mute: Option<bool>,
+}
+
+impl Want {
+    fn add(&mut self, ask: Ask) {
+        match ask {
+            // (a level above nothing takes the mute off, as turning the wheel up does)
+            Ask::Level(v) => *self = Want { level: Some(v.clamp(0.0, 1.0)), mute: if v > 0.0 { Some(false) } else { self.mute } },
+            Ask::Mute(m) => self.mute = Some(m),
+        }
+    }
+}
+
+fn apply_mixer(target: &Target, want: Want) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let volume = volume.clamp(0.0, 1.0);
     let Some(en) = enumerator() else { return };
     match target {
         Target::App { device, name } => {
@@ -463,10 +486,11 @@ fn apply_mixer_level(target: &Target, volume: f32) {
             for s in device_sessions(&dev, true).iter().filter(|s| session_name(s) == *name) {
                 // SAFETY: plain setters; a session that ended meanwhile refuses, which changes nothing.
                 unsafe {
-                    let _ = s.volume.SetMasterVolume(volume, std::ptr::null());
-                    // (a level above nothing takes the mute off, as turning the wheel up does)
-                    if volume > 0.0 {
-                        let _ = s.volume.SetMute(false, std::ptr::null());
+                    if let Some(volume) = want.level {
+                        let _ = s.volume.SetMasterVolume(volume, std::ptr::null());
+                    }
+                    if let Some(mute) = want.mute {
+                        let _ = s.volume.SetMute(mute, std::ptr::null());
                     }
                 }
             }
@@ -478,28 +502,31 @@ fn apply_mixer_level(target: &Target, volume: f32) {
             // SAFETY: plain setters of an interface activated here.
             unsafe {
                 let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else { return };
-                let _ = ep.SetMasterVolumeLevelScalar(volume, std::ptr::null());
-                if volume > 0.0 {
-                    let _ = ep.SetMute(false, std::ptr::null());
+                if let Some(volume) = want.level {
+                    let _ = ep.SetMasterVolumeLevelScalar(volume, std::ptr::null());
+                }
+                if let Some(mute) = want.mute {
+                    let _ = ep.SetMute(mute, std::ptr::null());
                 }
             }
         }
     }
 }
 
-/// Sends a level to the mixer's thread, which applies the NEWEST level asked for each target (a drag asks for one at every pixel).
-fn queue_level(target: Target, volume: f32) {
-    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<(Target, f32)>> = std::sync::OnceLock::new();
+/// Sends a level or a mute to the mixer's thread, which applies the NEWEST asked for each target (a drag asks for one at every pixel).
+fn queue(target: Target, ask: Ask) {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<(Target, Ask)>> = std::sync::OnceLock::new();
     let tx = QUEUE.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(Target, f32)>();
+        let (tx, rx) = std::sync::mpsc::channel::<(Target, Ask)>();
         let spawned = std::thread::Builder::new().name("rf-mixer".into()).spawn(move || {
-            while let Ok(first) = rx.recv() {
-                let mut latest: HashMap<Target, f32> = HashMap::from([first]);
-                while let Ok((target, v)) = rx.try_recv() {
-                    latest.insert(target, v);
+            while let Ok((target, ask)) = rx.recv() {
+                let mut latest: HashMap<Target, Want> = HashMap::new();
+                latest.entry(target).or_default().add(ask);
+                while let Ok((target, ask)) = rx.try_recv() {
+                    latest.entry(target).or_default().add(ask);
                 }
-                for (target, v) in latest {
-                    apply_mixer_level(&target, v);
+                for (target, want) in latest {
+                    apply_mixer(&target, want);
                 }
             }
         });
@@ -508,18 +535,28 @@ fn queue_level(target: Target, volume: f32) {
         }
         tx
     });
-    let _ = tx.send((target, volume));
+    let _ = tx.send((target, ask));
 }
 
 /// The user dragged a program's slider in the mixer: every session of that program on that device (`MixerDevice::id`) gets the
-/// level; its sessions on another device keep theirs. Returns at once (see `queue_level`).
+/// level; its sessions on another device keep theirs. Returns at once (see `queue`).
 pub fn set_mixer_level(device: &str, name: &str, volume: f32) {
-    queue_level(Target::App { device: device.to_string(), name: name.to_string() }, volume);
+    queue(Target::App { device: device.to_string(), name: name.to_string() }, Ask::Level(volume));
+}
+
+/// The user clicked a program's picture in the mixer: its sessions on that device are muted or heard again. Returns at once.
+pub fn set_mixer_muted(device: &str, name: &str, muted: bool) {
+    queue(Target::App { device: device.to_string(), name: name.to_string() }, Ask::Mute(muted));
+}
+
+/// The same for a device, whether or not it is the default one. Returns at once.
+pub fn set_device_muted(device: &str, muted: bool) {
+    queue(Target::Device(device.to_string()), Ask::Mute(muted));
 }
 
 /// The user dragged a device's own slider in the mixer: its master level, whether or not it is the default device. Returns at once.
 pub fn set_device_level(device: &str, volume: f32) {
-    queue_level(Target::Device(device.to_string()), volume);
+    queue(Target::Device(device.to_string()), Ask::Level(volume));
 }
 
 #[cfg(test)]
@@ -543,6 +580,19 @@ mod tests {
         let rows = mixer_rows(vec![on("hp", "Spotify", 80, false), on("hp", "chrome", 40, false), on("hp", "chrome", 40, false), on("hp", "discord", 100, true)]);
         assert_eq!(shown(&rows), [("hp", "chrome", 40, false), ("hp", "discord", 100, true), ("hp", "Spotify", 80, false)]);
         assert!(mixer_rows(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_mute_and_a_level_asked_together_end_as_the_last_one_says() {
+        let want = |asks: &[Ask]| {
+            let mut w = Want::default();
+            asks.iter().for_each(|a| w.add(*a));
+            (w.level, w.mute)
+        };
+        assert_eq!(want(&[Ask::Mute(true)]), (None, Some(true)), "the level stays as it is");
+        assert_eq!(want(&[Ask::Mute(true), Ask::Level(0.4)]), (Some(0.4), Some(false)));
+        assert_eq!(want(&[Ask::Level(0.4), Ask::Mute(true)]), (Some(0.4), Some(true)));
+        assert_eq!(want(&[Ask::Level(0.0)]), (Some(0.0), None));
     }
 
     /// A session as it is read: the device it plays on, the program and its level.

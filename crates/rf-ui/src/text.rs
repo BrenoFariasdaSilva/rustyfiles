@@ -83,6 +83,8 @@ enum Link {
 }
 
 type OpenLink = fn(&str, &mut Window, &mut App);
+/// The text of a `<sup>` or `<sub>` (the tag's name comes first) as it is shown.
+type Raise = fn(&str, &str) -> String;
 pub const DOCUMENT: &str = "rf-markdown";
 
 /// The file reader builds this once off the window thread. A resize, a theme
@@ -95,11 +97,11 @@ pub struct Markdown {
 }
 
 impl Markdown {
-    pub fn parse(source: &str, open: OpenLink) -> Self {
+    pub fn parse(source: &str, open: OpenLink, raise: Raise) -> Self {
         // A file can trigger markdown-rs #275. Keep the literal source
         // readable when the parser fails, including on unwinding builds.
         let parsed = std::panic::catch_unwind(|| markdown::to_mdast(source, &markdown::ParseOptions::gfm()));
-        let mut parser = Parser::default();
+        let mut parser = Parser { raise: Some(raise), ..Default::default() };
         let blocks = match &parsed {
             Ok(Ok(md::Node::Root(root))) => {
                 parser.definitions(&root.children);
@@ -357,6 +359,7 @@ struct Parser<'a> {
     notes: Vec<Note<'a>>,
     numbers: std::collections::HashMap<&'a str, usize>,
     references: std::collections::HashMap<&'a str, &'a str>,
+    raise: Option<Raise>,
     next: usize,
 }
 
@@ -491,15 +494,20 @@ impl<'a> Parser<'a> {
 
     fn walk(&mut self, nodes: &[md::Node], marks: Marks, rich: &mut Rich, parts: &mut Vec<Piece>) {
         let mut marks = marks;
+        // the `<sup>` or `<sub>` that is open
+        let mut level = None;
         for node in nodes {
             let at = rich.at;
             let mut next = marks;
             match node {
                 md::Node::Text(t) => {
-                    if t.value.contains(['\r', '\n']) {
-                        rich.push(&t.value.replace("\r\n", " ").replace(['\r', '\n'], " "), marks);
+                    // (without it `10<sup>2</sup>` reads 102)
+                    let raised = level.zip(self.raise).map(|(tag, raise)| raise(tag, &t.value));
+                    let text = raised.as_ref().unwrap_or(&t.value);
+                    if text.contains(['\r', '\n']) {
+                        rich.push(&text.replace("\r\n", " ").replace(['\r', '\n'], " "), marks);
                     } else {
-                        rich.push(&t.value, marks);
+                        rich.push(text, marks);
                     }
                 }
                 md::Node::Strong(_) => next.bold = true,
@@ -533,6 +541,16 @@ impl<'a> Parser<'a> {
                     }
                 }
                 md::Node::Html(h) if matches!(h.value.to_ascii_lowercase().as_str(), "<br>" | "<br/>" | "<br />") => rich.push("\n", marks),
+                md::Node::Html(h) => {
+                    let tag = h.value.to_ascii_lowercase();
+                    let name = tag.trim_matches(['<', '>']).split_ascii_whitespace().next();
+                    match name {
+                        Some("sup") => level = Some("sup"),
+                        Some("sub") => level = Some("sub"),
+                        Some("/sup" | "/sub") => level = None,
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
             if let Some(children) = node.children() {
@@ -1546,7 +1564,7 @@ mod tests {
     use std::ops::Range;
 
     fn parse(text: &str) -> Markdown {
-        Markdown::parse(text, |_, _, _| unreachable!())
+        Markdown::parse(text, |_, _, _| unreachable!(), |tag, text| format!("{tag}({text})"))
     }
 
     #[test]
@@ -1574,6 +1592,20 @@ mod tests {
         assert_eq!(r.spans.first().unwrap().0.start, 0);
         assert_eq!(r.spans.last().unwrap().0.end, r.text.len());
         assert!(r.spans.windows(2).all(|w| w[0].0.end == w[1].0.start));
+    }
+
+    #[test]
+    fn raised_and_lowered_text_goes_through_the_programs_own_signs() {
+        let text = |source: &str| {
+            let doc = parse(source);
+            let [Block::Para(Flow::Text(r))] = doc.blocks.as_ref() else { panic!("missing paragraph") };
+            r.text.clone()
+        };
+        assert_eq!(text("10<sup>2</sup> m, H<SUB class=\"x\">2</SUB>O"), "10sup(2) m, Hsub(2)O");
+        // the text after it, a code span and another tag are left alone
+        assert_eq!(text("**Note:**<sup>1</sup> 2 `a<sup>3</sup>` <kbd>4</kbd>"), "Note:sup(1) 2 a<sup>3</sup> 4");
+        // a line break in it is a space, as in any other text
+        assert_eq!(text("see <sub>two\nlines</sub> here"), "see sub(two lines) here");
     }
 
     #[test]

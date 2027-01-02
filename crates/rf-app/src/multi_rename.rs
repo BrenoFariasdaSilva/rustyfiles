@@ -250,7 +250,9 @@ impl FolderView {
         let listed: std::collections::HashSet<String> =
             (0..self.entries.len() as u32).filter(|&i| self.parent_of(i).is_some_and(|d| d == dir)).map(|i| lower(&self.entry(i).name)).collect();
         let ask_disk = !rf_win::localized::is_network(&dir);
-        let taken = |n: &str| !olds.contains(&lower(n)) && (listed.contains(&lower(n)) || (ask_disk && dir.join(n).exists()));
+        // Each candidate is lowercased once and that one string is checked against both sets.
+        let taken_lower = |l: &str, n: &str| !olds.contains(l) && (listed.contains(l) || (ask_disk && dir.join(n).exists()));
+        let taken = |n: &str| taken_lower(&lower(n), n);
         if let Some(numbered) = rename::number_same_names(&news, is_dir, |n| style.text(n), |n| taken(n)) {
             problems.clear();
             for ((old, new), n) in pairs.iter_mut().zip(numbered) {
@@ -265,10 +267,14 @@ impl FolderView {
             if new.is_empty() {
                 continue;
             }
-            if !seen.insert(lower(new)) {
+            let lowered = lower(new);
+            if seen.contains(&lowered) {
                 problems.push(format!("{old} → {new}: {}", crate::i18n::td(&RenameError::Duplicate.to_string())));
-            } else if taken(new) {
-                problems.push(format!("{old} → {new}: {}", crate::i18n::td(&RenameError::Exists.to_string())));
+            } else {
+                if taken_lower(&lowered, new) {
+                    problems.push(format!("{old} → {new}: {}", crate::i18n::td(&RenameError::Exists.to_string())));
+                }
+                seen.insert(lowered);
             }
         }
         pairs.retain(|(o, n)| o != n);

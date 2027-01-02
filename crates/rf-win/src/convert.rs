@@ -53,8 +53,12 @@ pub fn picture(source: &Path, format: PictureFormat, options: &PictureOptions) -
         data
     };
     let bytes = if decoded.frames.len() > 1 && !options.first_frame_only && rf_convert::holds_animation(format) {
-        let frames: Vec<rf_convert::Frame> =
-            decoded.frames.into_iter().map(|(f, delay_ms)| rf_convert::Frame { width: f.width, height: f.height, rgba: rgba_of(f.data), delay_ms }).collect();
+        // (at least 20 ms a frame in every format, whatever shorter time the original gives)
+        let frames: Vec<rf_convert::Frame> = decoded
+            .frames
+            .into_iter()
+            .map(|(f, ms)| rf_convert::Frame { width: f.width, height: f.height, rgba: rgba_of(f.data), delay_ms: ms.max(20) })
+            .collect();
         rf_convert::encode_animation(&frames, format, options)?
     } else {
         let (frame, _) = decoded.frames.into_iter().next().ok_or_else(|| anyhow::anyhow!("the picture has no frame"))?;
@@ -214,6 +218,36 @@ mod tests {
         let jpg = picture(&files[0], PictureFormat::Jpeg, &PictureOptions::default()).unwrap();
         assert!(image::open(&jpg).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The previewer shows a frame of 10 ms or less for 100; what is written keeps the times it always had.
+    #[test]
+    fn the_shortest_frame_times_are_written_as_20_ms() {
+        use image::AnimationDecoder;
+        let (dir, _) = folder("times", &[]);
+        let gif = dir.join("times.gif");
+        let mut enc = image::codecs::gif::GifEncoder::new(std::fs::File::create(&gif).unwrap());
+        for (i, ms) in [0, 10, 20, 40].into_iter().enumerate() {
+            let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([i as u8 * 60, 0, 0, 255]));
+            enc.encode_frame(image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(ms, 1))).unwrap();
+        }
+        drop(enc);
+        let read: Vec<u32> = crate::look::decode::decode_whole(&gif).unwrap().frames.iter().map(|f| f.1).collect();
+        assert_eq!(read, [0, 10, 20, 40], "as the file says it");
+        let ms = |f: image::ImageResult<image::Frame>| {
+            let (n, d) = f.unwrap().delay().numer_denom_ms();
+            n / d
+        };
+        for format in [PictureFormat::Png, PictureFormat::Webp, PictureFormat::Gif] {
+            let made = std::io::Cursor::new(std::fs::read(picture(&gif, format, &PictureOptions::default()).unwrap()).unwrap());
+            let times: Vec<u32> = match format {
+                PictureFormat::Png => image::codecs::png::PngDecoder::new(made).unwrap().apng().unwrap().into_frames().map(ms).collect(),
+                PictureFormat::Webp => image::codecs::webp::WebPDecoder::new(made).unwrap().into_frames().map(ms).collect(),
+                _ => image::codecs::gif::GifDecoder::new(made).unwrap().into_frames().map(ms).collect(),
+            };
+            assert_eq!(times, [20, 20, 20, 40], "{}", format.label());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
