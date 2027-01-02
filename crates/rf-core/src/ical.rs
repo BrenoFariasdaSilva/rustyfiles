@@ -114,7 +114,7 @@ pub struct Rule {
     pub freq: Freq,
     pub interval: u32,
     pub count: Option<u32>,
-    /// The last day an occurrence may fall on (UNTIL, read as a whole day on the PC's own date).
+    /// When the series ends (UNTIL): the last time it may start at, or the last day, on the PC's own date ([`Rule::is_over`]).
     pub until: Option<When>,
     /// BYDAY: the days of the week, each with its place in the month (or in the year, for a yearly rule with no month): 2 is the
     /// second, -1 the last, 0 every one. Empty: the start's own.
@@ -127,6 +127,17 @@ pub struct Rule {
     pub by_set_pos: Vec<i32>,
     /// WKST: the day a week begins on, which decides the weeks an "every other week" leaves out.
     pub week_start: Weekday,
+}
+
+impl Rule {
+    /// Whether the series has ended before an occurrence that starts at `start`; `None` when UNTIL can only be read as a day, as not both
+    /// of them are a time in UTC.
+    fn is_over(&self, start: When, zones: &[Zone]) -> Option<bool> {
+        match (self.until?, start.unzoned(zones)) {
+            (When::Utc(until), When::Utc(start)) => Some(start > until),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,11 +243,19 @@ pub fn parse(text: &str) -> Vec<Event> {
     let alone: Vec<Event> = extra
         .into_iter()
         .filter(|(e, day)| *day != e.start && !e.except.contains(day) && !moved.iter().any(|(uid, m)| *uid == e.uid && m == day))
-        .filter(|(e, day)| {
+        .filter(|(e, added)| {
             // A second meeting on a rule day is a duplicate only at the same time. Compare both as the calendar wrote them.
             let (first, time) = e.start.written();
-            let (day, added_time) = day.written();
-            time != added_time || !e.rule.as_ref().is_some_and(|r| starts(first, r, r.until.map_or(day, |u| u.date().min(day))).contains(&day))
+            let (day, added_time) = added.written();
+            time != added_time
+                || !e.rule.as_ref().is_some_and(|r| {
+                    let last = match r.is_over(*added, &e.zones) {
+                        Some(true) => return false,
+                        Some(false) => day,
+                        None => r.until.map_or(day, |u| u.date().min(day)),
+                    };
+                    starts(first, r, last).contains(&day)
+                })
         })
         .map(|(e, day)| e.moved_to(day))
         .collect();
@@ -421,8 +440,11 @@ pub fn occurrences(events: &[Event], from: NaiveDate, to: NaiveDate, offset_minu
                     if except_there.iter().any(|w| w.date() == day) || until_there.is_some_and(|u| day > u) {
                         continue;
                     }
-                    let on = local_day(e.start.later(since));
-                    if !except.contains(&on) && until.is_none_or(|u| on <= u) {
+                    let start = e.start.later(since);
+                    let on = local_day(start);
+                    // (a series that was cut in two can end just before the second one begins, on the same day)
+                    let over = r.is_over(start, &e.zones).unwrap_or_else(|| until.is_some_and(|u| on > u));
+                    if !except.contains(&on) && !over {
                         push(since);
                     }
                 }
@@ -918,6 +940,44 @@ BEGIN:VEVENT\nUID:w\nSUMMARY:Choir (moved)\nRECURRENCE-ID:20261204T020000Z\nDTST
         // the 2nd left out, the 3rd moved to the 10th, and the 5th the last (UNTIL is 23:59:59 that evening)
         assert_eq!(of("Choir"), [d(2026, 12, 1), d(2026, 12, 4), d(2026, 12, 5)]);
         assert_eq!(of("Choir (moved)"), [d(2026, 12, 10)]);
+    }
+
+    #[test]
+    fn a_series_cut_in_two_is_on_the_day_of_the_cut_once() {
+        // "this and all following" moved from 09:00 to 11:00 on the 19th: the first series ends a second before its own 09:00 there
+        let text = format!(
+            "{NEW_YORK}\
+BEGIN:VEVENT\nUID:a\nSUMMARY:standup\nDTSTART;TZID=America/New_York:20270105T090000\nRRULE:FREQ=WEEKLY;UNTIL=20270119T135959Z\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:b\nSUMMARY:standup\nDTSTART;TZID=America/New_York:20270119T110000\nRRULE:FREQ=WEEKLY;COUNT=2\nEND:VEVENT\n\
+BEGIN:VEVENT\nSUMMARY:call\nDTSTART:20270105T140000Z\nRRULE:FREQ=WEEKLY;UNTIL=20270119T135959Z\nEND:VEVENT\n\
+BEGIN:VEVENT\nSUMMARY:lunch\nDTSTART;TZID=America/New_York:20270105T120000\nRRULE:FREQ=WEEKLY;UNTIL=20270119T170000Z\nEND:VEVENT\n\
+BEGIN:VEVENT\nSUMMARY:review\nDTSTART;TZID=America/New_York:20270105T150000\nRRULE:FREQ=WEEKLY;UNTIL=20270119T045959Z\nEND:VEVENT\n"
+        );
+        let events = parse(&text);
+        // the same in New York and in Tokyo, where the 18th at 23:59:59 is already the afternoon of the 19th
+        for (offset, next_day) in [(-300, 0), (540, 1)] {
+            let jan = occurrences(&events, d(2027, 1, 1), d(2027, 1, 31), |_| offset);
+            let of = |name: &str| jan.iter().filter(|o| o.summary == name).map(|o| (o.day.day(), o.time.unwrap().format("%H:%M").to_string())).collect::<Vec<_>>();
+            let (nine, eleven) = if offset < 0 { ("09:00", "11:00") } else { ("23:00", "01:00") };
+            let at = |day: u32, t: &str| (day, t.to_string());
+            assert_eq!(of("standup"), [at(5, nine), at(12, nine), at(19 + next_day, eleven), at(26 + next_day, eleven)], "{offset}");
+            assert_eq!(of("call"), [at(5, nine), at(12, nine)], "{offset}");
+            assert_eq!(of("lunch").len(), 3, "the last one starts just then, {offset}");
+            assert_eq!(of("review").len(), 2, "{offset}");
+        }
+    }
+
+    #[test]
+    fn a_date_added_around_the_end_of_a_series_is_there_once() {
+        // daily at 09:00 in New York, to the 7th: the 7th is added too, which the series has, and the 8th, which it has not any more
+        for until in ["20270107T140000Z", "20270108T135959Z"] {
+            let text = format!(
+                "{NEW_YORK}BEGIN:VEVENT\nSUMMARY:x\nDTSTART;TZID=America/New_York:20270105T090000\nRRULE:FREQ=DAILY;UNTIL={until}\n\
+RDATE;TZID=America/New_York:20270107T090000,20270108T090000\nEND:VEVENT\n"
+            );
+            let jan = occurrences(&parse(&text), d(2027, 1, 1), d(2027, 1, 31), |_| -300);
+            assert_eq!(days(&jan), [d(2027, 1, 5), d(2027, 1, 6), d(2027, 1, 7), d(2027, 1, 8)], "{until}");
+        }
     }
 
     #[test]
