@@ -109,12 +109,14 @@ pub fn note(list: &mut Vec<Recent>, items: &[DockItem], now_ms: u64) -> Noted {
     let before: Vec<String> = list.iter().map(|r| r.key.clone()).collect();
     // a shell surface entry saved before this rule is dropped rather than kept standing
     list.retain(|r| !recent_is_never_recent(r));
+    one_of_each(list);
     for item in items {
         let DockItem::App(app) = item else { continue };
         if !app.running() || app_is_never_recent(app) {
             continue;
         }
-        match list.iter_mut().find(|r| r.key == app.key) {
+        let known = list.iter().position(|r| r.key == app.key).or_else(|| list.iter().position(|r| starts_same(app, r)));
+        match known.map(|at| &mut list[at]) {
             Some(known) => {
                 if app.active {
                     known.used_ms = now_ms;
@@ -141,13 +143,32 @@ pub fn note(list: &mut Vec<Recent>, items: &[DockItem], now_ms: u64) -> Noted {
     if a == b { Noted::Order } else { Noted::Apps }
 }
 
+/// Whether a click on the two starts the same thing: the same program with the same arguments, the same shortcut or package.
+fn starts_same(a: &DockApp, r: &Recent) -> bool {
+    a.launch.as_ref().is_some_and(|l| *l == r.app.to_pinned().launch)
+}
+
+/// Keeps the newest of the entries that start the same thing (`list` is newest first). WHY (issue 9315): one app can come under two
+/// keys, its program and its AppUserModelID, and stood in the island twice. Not by the program alone: a browser and the sites
+/// installed from it share that and are different apps.
+fn one_of_each(list: &mut Vec<Recent>) {
+    let mut kept: Vec<LaunchRec> = Vec::with_capacity(list.len());
+    list.retain(|r| {
+        let new = !kept.contains(&r.app.launch);
+        if new {
+            kept.push(r.app.launch.clone());
+        }
+        new
+    });
+}
+
 /// Whether the island's app `a` is the remembered app `r`: by the dock's key, by the AppUserModelID or the program a pin is known
 /// by, or by what the two start.
 fn same_app(a: &DockApp, r: &Recent) -> bool {
     a.key == r.key
         || r.app.aumid.as_deref() == Some(a.key.as_str())
         || r.app.exe.as_deref() == Some(a.key.as_str())
-        || a.launch.as_ref().is_some_and(|l| *l == r.app.to_pinned().launch)
+        || starts_same(a, r)
 }
 
 /// The recent apps to show beside `items`: the newest first, at most `limit`, without those the island shows already (pinned or
@@ -200,6 +221,7 @@ pub fn load(path: &Path, exists: impl Fn(&Path) -> bool) -> Vec<Recent> {
         })
         .collect();
     apps.sort_by(|a, b| b.used_ms.cmp(&a.used_ms));
+    one_of_each(&mut apps);
     apps.truncate(KEPT);
     apps
 }
@@ -370,6 +392,30 @@ mod tests {
         assert!(!is_never_recent(r"c:\apps\unity.exe"));
         assert!(!is_never_recent(r"c:\apps\un_real.exe"));
         assert!(!is_never_recent("Un"), "a name alone does not tell");
+    }
+
+    #[test]
+    fn an_app_known_by_two_keys_is_one_recent_app() {
+        let chrome = |key: &str, args: &str| {
+            let mut item = app("chrome", false, &[1], true);
+            if let DockItem::App(a) = &mut item {
+                a.key = key.into();
+                a.launch = Some(Launch::Exe { path: PathBuf::from(r"c:\apps\chrome.exe"), args: args.into() });
+            }
+            item
+        };
+        let mut list = Vec::new();
+        note(&mut list, &[chrome(r"c:\apps\chrome.exe", ""), chrome("chrome", "")], 100);
+        assert_eq!(list.len(), 1);
+        // a site installed from the browser is an app of its own
+        note(&mut list, &[chrome("chrome._crx_abc", "--app-id=abc")], 200);
+        assert_eq!(list.len(), 2);
+        // two entries of one app from before this rule: the newest stays
+        let mut twice = list[1].clone();
+        twice.key = "chrome".into();
+        list.push(twice);
+        assert_eq!(note(&mut list, &[], 300), Noted::Apps);
+        assert_eq!(list.len(), 2);
     }
 
     #[test]
