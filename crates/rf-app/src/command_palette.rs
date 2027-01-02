@@ -154,6 +154,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Yeni sekmede aç", "Shift+Enter", L::SquarePlus, OpenSelectedInNewTab),
         cmd!("Tümünü seç", "Ctrl+A", L::SquareCheck, SelectAll),
         cmd!("Aynı türdekileri seç", "", L::Files, SelectSameType),
+        cmd!("Aynı karakterle başlayanları seç", "", L::CaseSensitive, SelectSameStart),
         cmd!("Seçimi tersine çevir", "", L::ArrowLeftRight, InvertSelection),
         cmd!("Tüm grupları daralt / genişlet", "Ctrl+Shift+G", L::ChevronsDownUp, ToggleAllGroups),
         cmd!("Öğeyi seç/bırak", "Ctrl+Space", L::SquareCheck, ToggleSelection),

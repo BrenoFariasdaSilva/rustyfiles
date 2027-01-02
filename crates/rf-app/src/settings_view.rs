@@ -8162,7 +8162,7 @@ fn shortcut_group(action: &str) -> Option<usize> {
         a if a.starts_with("Sort") => 3,
         "ToggleDualPane" | "SwitchPane" | "ComparePanes" | "CompareContents" | "CompareSubfolders" | "SelectCompareDifferences"
         | "SplitPaneSideBySide" | "SplitPaneStacked" | "CloseActivePane" | "ShowInOtherPane" | "OpenSelectedInOtherPane" | "CopyToOtherPane" | "MoveToOtherPane" => 4,
-        "SelectAll" | "SelectSameType" | "InvertSelection" | "ToggleSelection" => 5,
+        "SelectAll" | "SelectSameType" | "SelectSameStart" | "InvertSelection" | "ToggleSelection" => 5,
         "NewFolder" | "NewTextFile" | "DownloadFromLink" | "CopyItems" | "CutItems" | "PasteItems" | "PasteIntoSelected" | "PasteShortcut"
         | "DeleteItems" | "DeletePermanently" | "RenameItem" | "DuplicateItems" | "Undo" | "CopyPath" | "CopyName" | "CopyNameWithoutExtension"
         | "OpenWith" | "Properties" | "AddToShelf" | "RotateRight" | "RotateLeft" | "Redo" | "CopyPathQuoted" | "OpenInDirectLook" => 6,

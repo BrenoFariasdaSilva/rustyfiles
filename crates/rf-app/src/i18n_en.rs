@@ -3249,6 +3249,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Ortada", "In the middle"),
     ("Yinelenen sekmeleri kapat", "Close duplicate tabs"),
     ("Aynı türdekileri seç", "Select the same type"),
+    ("Aynı karakterle başlayanları seç", "Select the same first character"),
     ("Tüm sütunları sığdır", "Size all columns to fit"),
     ("Kenar çubuğu satırları", "Sidebar rows"),
     ("Shift+sağ tık ya da Shift+F10 ile gelir, ya da \"Sağ tık menüsünde her zaman tüm komutlar\" açıkken", "Comes with Shift+right-click or Shift+F10, or with \"Always show every command in the right-click menu\" on"),

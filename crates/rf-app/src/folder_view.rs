@@ -18506,6 +18506,7 @@ impl Render for FolderView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SelectSameType, _, cx| this.select_same_type(cx)))
+            .on_action(cx.listener(|this, _: &SelectSameStart, _, cx| this.select_same_start(cx)))
             .on_action(cx.listener(|this, _: &ToggleAllGroups, _, cx| this.toggle_all_groups(cx)))
             .on_action(cx.listener(|this, _: &InvertSelection, _, cx| {
                 if matches!(this.location(), Location::RecycleBin) {
@@ -20454,6 +20455,19 @@ impl FolderView {
         cx.notify();
     }
 
+    /// The shown items whose names begin with the same character as a selected item's become the selection, files and folders alike
+    /// (issue 2034: "starting with the same character").
+    pub(crate) fn select_same_start(&mut self, cx: &mut Context<Self>) {
+        let starts: HashSet<char> = self.selected.iter().filter_map(|&i| self.entries.get(i as usize)).filter_map(|e| first_character(&e.name)).collect();
+        if starts.is_empty() {
+            return;
+        }
+        self.selected = self.visible.iter().copied().filter(|&i| self.entries.get(i as usize).and_then(|e| first_character(&e.name)).is_some_and(|c| starts.contains(&c))).collect();
+        self.bump_selection();
+        self.focus_walk = false;
+        cx.notify();
+    }
+
     /// The shown items that were not selected become the selection.
     pub(crate) fn invert_selected_items(&mut self, cx: &mut Context<Self>) {
         let next: HashSet<u32> = self.visible.iter().copied().filter(|i| !self.selected.contains(i)).collect();
@@ -20473,9 +20487,24 @@ fn same_type_key(name: &str, is_dir: bool) -> Option<String> {
     Some(std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default())
 }
 
+/// The character a name begins with, for [`FolderView::select_same_start`]: "a" and "A" are the same one.
+fn first_character(name: &str) -> Option<char> {
+    name.chars().next()?.to_lowercase().next()
+}
+
 #[cfg(test)]
 mod same_type_tests {
-    use super::same_type_key;
+    use super::{first_character, same_type_key};
+
+    #[test]
+    fn names_begin_alike_by_their_first_character_in_any_case() {
+        assert_eq!(first_character("Report.pdf"), first_character("readme.md"));
+        assert_eq!(first_character("Żaba.png"), first_character("żółw.png"));
+        assert_ne!(first_character("Zebra.png"), first_character("Żaba.png"), "another letter, not the same one with a mark");
+        assert_ne!(first_character("1.txt"), first_character("2.txt"));
+        assert_eq!(first_character("_a"), first_character("_b"));
+        assert_eq!(first_character(""), None);
+    }
 
     #[test]
     fn the_same_type_is_the_extension_in_any_case_and_folders_are_one_kind() {
