@@ -374,6 +374,12 @@ fn ask(data: &IDataObject, format: u16, index: i32, tymed: u32) -> windows::core
     unsafe { data.GetData(&f) }.map(Medium)
 }
 
+/// A file the source says has `size` bytes of which not one came is not pasted: it read as a finished, empty file, and took the place
+/// of the one it was to replace. (Only that much: some sources give a size that is only about right, an Outlook mail's for one.)
+fn nothing_came(size: Option<u64>, came: u64) -> Option<String> {
+    size.filter(|&s| s > 0 && came == 0).map(|s| format!("the source gave none of its {s} bytes"))
+}
+
 /// The bytes of a global block, at most `limit` of them (a block is as long as it was allocated, which can be more than was put
 /// into it).
 unsafe fn global_bytes(h: HGLOBAL, limit: Option<u64>) -> Vec<u8> {
@@ -545,6 +551,10 @@ pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &
             done += n;
             progress(Progress { bytes: (done, total), files: (finished, files), current: None });
         }, cancel);
+        let poured = match poured {
+            Ok(true) => nothing_came(p.size, done - before).map_or(Ok(true), |why| Err(anyhow::anyhow!(why))),
+            other => other,
+        };
         match poured {
             Ok(true) => {
                 if let Some(t) = p.modified.and_then(system_time) {
@@ -988,6 +998,12 @@ where
             }
             Some(StreamEvent::EndFile) => {
                 if let Some(a) = active.take() {
+                    if let Some(why) = nothing_came(planned[a.idx].size, done - a.before) {
+                        drop(a.file);
+                        let _ = std::fs::remove_file(&a.path);
+                        fail(&mut out, &planned[a.idx], why);
+                        continue;
+                    }
                     if let Some(t) = a.modified.and_then(system_time) {
                         let _ = a.file.set_modified(t);
                     }
