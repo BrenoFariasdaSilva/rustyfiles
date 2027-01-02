@@ -90,7 +90,7 @@ pub fn read_list(d: &std::path::Path) -> std::io::Result<Vec<String>> {
         // (a store install unpacks into `.<id>.<pid>.install` first: one left by a crash is not a theme)
         .filter(|n| !n.starts_with('.'))
         .collect();
-    v.sort_by_key(|s| s.to_lowercase());
+    v.sort_by_cached_key(|s| s.to_lowercase());
     Ok(v)
 }
 
