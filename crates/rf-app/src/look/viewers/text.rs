@@ -320,10 +320,6 @@ fn offset_at(layout: &TextLayout, at: Point<Pixels>, len: usize) -> usize {
     if i >= len { text_select::END } else { i }
 }
 
-/// The web links of a line, as byte ranges (discussion 1195: links in a text file can be clicked). Only `http://`, `https://` and
-/// `www.` are taken, so a text file cannot make a click start a program or open a local path. A link ends at white space, a quote
-/// or an angle bracket; full stops, commas and the like at its end are left out, and so is a closing bracket it did not open (a
-/// link written in brackets, as in "(see https://x.y/z)").
 /// The next link prefix at or after `at`, found by its anchor (`://` or the dot of `www.`) instead of
 /// lowercasing the whole line: a visible line with no link allocates nothing.
 fn next_link(line: &str, at: usize) -> Option<(usize, usize)> {
@@ -356,6 +352,10 @@ fn next_link(line: &str, at: usize) -> Option<(usize, usize)> {
     best
 }
 
+/// The web links of a line, as byte ranges (discussion 1195: links in a text file can be clicked). Only `http://`, `https://` and
+/// `www.` are taken, so a text file cannot make a click start a program or open a local path. A link ends at white space, a quote
+/// or an angle bracket; full stops, commas and the like at its end are left out, and so is a closing bracket it did not open (a
+/// link written in brackets, as in "(see https://x.y/z)").
 fn links(line: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut at = 0;
