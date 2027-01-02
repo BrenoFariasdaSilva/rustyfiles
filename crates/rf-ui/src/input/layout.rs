@@ -1,4 +1,4 @@
-use super::{InputState, Rows, visual};
+use super::{ImeTarget, InputState, Rows, visual};
 use crate::{Theme, scrollbar::Thumb, tokens::{BORDER, input, scroll}};
 use gpui::{App, AvailableSpace, Bounds, ContentMask, DecorationRun, Element, ElementId, ElementInputHandler, Entity, Font, LineLayout,
     GlobalElementId, Hsla, InspectorElementId, LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Style, TextAlign,
@@ -464,6 +464,23 @@ impl Layout {
     }
 }
 
+/// Records the latest IME target and reports whether the platform needs fresh
+/// candidate coordinates. Returns false when the target is unchanged so caret
+/// blinks and idle repaints never schedule extra frames.
+fn should_sync_ime(last: &mut Option<ImeTarget>, next: Option<ImeTarget>) -> bool {
+    match next {
+        Some(target) if *last != Some(target) => {
+            *last = Some(target);
+            true
+        }
+        Some(_) => false,
+        None => {
+            *last = None;
+            false
+        }
+    }
+}
+
 impl Element for Text {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -546,6 +563,20 @@ impl Element for Text {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             self.0.update(cx, |s, cx| {
                 let Some(l) = &s.layout else { return };
+                let next_ime = (active && bounds.size.width > Pixels::ZERO && bounds.size.height > Pixels::ZERO).then(|| {
+                    let head = s.value.head;
+                    let anchor = s.composition.as_ref().map_or(head, |c| c.marked.start);
+                    ImeTarget {
+                        anchor: l.bounds(anchor..anchor),
+                        caret: l.bounds(head..head),
+                        scale: window.scale_factor().to_bits(),
+                    }
+                });
+                if should_sync_ime(&mut s.ime_target, next_ime) {
+                    // Push the caret's coordinates after paint installs the input handler,
+                    // so the first IME composition does not open at (0, 0) or a previous field.
+                    window.invalidate_character_coordinates();
+                }
                 if active {
                     for (a, b) in s.value.carets() {
                         if a == b {
@@ -836,5 +867,22 @@ mod tests {
         assert_eq!(reveal(px(5.), px(12.), px(50.), px(20.), px(2.)), px(5.));
         assert_eq!(reveal(px(5.), px(50.), px(50.), px(20.), px(2.)), px(32.));
         assert_eq!(reveal(px(32.), px(2.), px(50.), px(20.), px(2.)), px(2.));
+    }
+
+    #[test]
+    fn ime_coordinates_sync_on_focus_and_changes_without_repeating_while_idle() {
+        let b1 = Bounds::new(point(px(100.), px(40.)), size(BORDER, px(20.)));
+        let b2 = Bounds::new(point(px(110.), px(40.)), size(BORDER, px(20.)));
+        let t1 = ImeTarget { anchor: b1, caret: b1, scale: 1.0f32.to_bits() };
+        let t2 = ImeTarget { anchor: b1, caret: b2, scale: 1.0f32.to_bits() };
+        let t3 = ImeTarget { anchor: b1, caret: b2, scale: 1.5f32.to_bits() };
+        let mut last = None;
+
+        assert!(should_sync_ime(&mut last, Some(t1)), "First active paint pushes the field's caret position");
+        assert!(!should_sync_ime(&mut last, Some(t1)), "Idle repaints and caret blinks do not reschedule IME sync");
+        assert!(should_sync_ime(&mut last, Some(t2)), "Caret movement updates IME coordinates");
+        assert!(should_sync_ime(&mut last, Some(t3)), "DPI scale changes update physical IME coordinates");
+        assert!(!should_sync_ime(&mut last, None), "Blur clears cached coordinates without pushing");
+        assert!(should_sync_ime(&mut last, Some(t3)), "Returning focus pushes coordinates again even at the same spot");
     }
 }

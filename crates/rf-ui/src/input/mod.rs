@@ -57,6 +57,13 @@ struct Composition {
     marked: Range<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ImeTarget {
+    anchor: gpui::Bounds<Pixels>,
+    caret: gpui::Bounds<Pixels>,
+    scale: u32,
+}
+
 pub struct InputState {
     focus: FocusHandle,
     _listeners: [Subscription; 3],
@@ -76,6 +83,7 @@ pub struct InputState {
     replaced: Option<SharedString>,
     typing: Option<Instant>,
     layout: Option<layout::Layout>,
+    ime_target: Option<ImeTarget>,
     visual_path: std::cell::OnceCell<Vec<usize>>,
     scroll: gpui::Point<Pixels>,
     reveal: bool,
