@@ -693,6 +693,9 @@ fn keep_attributes(target: &Path, mtime: Option<i64>, mode: Option<u32>) {
 /// A path as the Mac's file system compares it: letter case and the two ways to write an accented letter make no difference. (By the
 /// letters alone, a link written the other way was not recognised and could be gone through; reported privately.)
 fn folded(path: &str) -> String {
+    if path.is_ascii() {
+        return path.to_ascii_lowercase();
+    }
     use unicode_normalization::UnicodeNormalization as _;
     path.nfc().collect::<String>().to_lowercase().nfc().collect()
 }
