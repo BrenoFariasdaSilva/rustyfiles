@@ -10,7 +10,7 @@
 //! folder are one rename when exactly one of each has the same kind, size, modification time and attributes (a rename changes none of
 //! them); with two candidates for one fingerprint nothing is guessed and they stay a removal and an addition.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -339,23 +339,33 @@ pub fn diff(before: &[DesktopItem], after: &[DesktopItem]) -> Vec<ItemChange> {
     let changed: Vec<ItemChange> = a.iter().filter(|(id, i)| b.get(*id).is_some_and(|old| old != *i)).map(|(id, _)| ItemChange::Changed((*id).clone())).collect();
 
     let mut out = Vec::new();
-    // pair renames: same folder, a fingerprint that exactly one removed and exactly one added item have
-    let mut paired_from = Vec::new();
+    // pair renames: same folder, a fingerprint that exactly one removed and exactly one added item have. Counted in one pass over
+    // each side, grouped by folder and fingerprint: counting by scanning both lists for every removed item is quadratic when a
+    // visibility toggle or a full listing swap removes and adds the whole desktop at once.
+    let mut groups: HashMap<(Origin, (bool, u64, i64, u32)), (usize, usize, Option<&DesktopItem>)> = HashMap::new();
+    for r in removed.iter().filter(|r| !r.is_virtual()) {
+        groups.entry((r.origin, r.fingerprint())).or_default().0 += 1;
+    }
+    for x in added.iter().filter(|x| !x.is_virtual()) {
+        let e = groups.entry((x.origin, x.fingerprint())).or_default();
+        e.1 += 1;
+        e.2 = Some(x);
+    }
+    let mut paired_from: HashSet<&ItemId> = HashSet::new();
+    let mut paired_to: HashSet<&ItemId> = HashSet::new();
     for r in &removed {
         if r.is_virtual() {
             continue;
         }
-        let same_r = removed.iter().filter(|x| x.origin == r.origin && x.fingerprint() == r.fingerprint()).count();
-        let cands: Vec<&&DesktopItem> = added.iter().filter(|x| x.origin == r.origin && x.fingerprint() == r.fingerprint()).collect();
-        if same_r == 1 && cands.len() == 1 {
-            let to = cands[0].id.clone();
-            // the added item must not be wanted by another removed one: guaranteed by same_r == 1 and equal fingerprints
-            out.push(ItemChange::Renamed { from: r.id.clone(), to: to.clone() });
-            paired_from.push((r.id.clone(), to));
+        if let Some((1, 1, Some(to))) = groups.get(&(r.origin, r.fingerprint())) {
+            // the added item must not be wanted by another removed one: guaranteed by the counts and equal fingerprints
+            out.push(ItemChange::Renamed { from: r.id.clone(), to: to.id.clone() });
+            paired_from.insert(&r.id);
+            paired_to.insert(&to.id);
         }
     }
-    removed.retain(|r| !paired_from.iter().any(|(f, _)| *f == r.id));
-    added.retain(|x| !paired_from.iter().any(|(_, t)| *t == x.id));
+    removed.retain(|r| !paired_from.contains(&r.id));
+    added.retain(|x| !paired_to.contains(&x.id));
     out.extend(removed.into_iter().map(|i| ItemChange::Removed(i.id.clone())));
     out.extend(added.into_iter().map(|i| ItemChange::Added(i.id.clone())));
     out.extend(changed);
