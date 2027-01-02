@@ -531,6 +531,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_clock_seconds", Some(DockTray), Top),
     p("dock_clock_hide_date", Some(DockTray), Top),
     p("dock_own_notifications", Some(DockTray), Top),
+    p("dock_hide_bell", Some(DockTray), Child),
     p("dock_battery_level", Some(DockTray), Top),
     p("dock_battery_block", Some(DockTray), Child),
     p("dock_network_speed", Some(DockTray), Top),
