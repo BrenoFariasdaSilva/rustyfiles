@@ -583,9 +583,19 @@ pub fn td(s: &str) -> String {
     // "<what>: <why>", each part on its own: an FTP error is "InternetConnect: zaman aşımı", whose first part is a name and whose
     // second is listed (issue 376: the reason stayed Turkish in the English interface)
     if s.contains(": ") {
-        let parts: Vec<&str> = s.split(": ").collect();
-        if parts.iter().any(|p| lookup(p).is_some()) {
-            return parts.iter().map(|p| lookup(p).unwrap_or(p)).collect::<Vec<_>>().join(": ");
+        let mut any = false;
+        let parts: Vec<&str> = s
+            .split(": ")
+            .map(|p| match lookup(p) {
+                Some(t) => {
+                    any = true;
+                    t
+                }
+                None => p,
+            })
+            .collect();
+        if any {
+            return parts.join(": ");
         }
     }
     s.to_string()
