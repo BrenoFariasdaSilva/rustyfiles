@@ -10788,7 +10788,8 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     part_at(v.len(), Sub::Updates);
     v.push(update_card(p, &s));
     // the Store edition is updated by the Store: the switches for our own updates have nothing to switch there
-    let own_updates: Vec<AnyElement> = if rf_win::package::is_packaged() {
+    // (nor on Linux, where nothing looks for a new version yet and the card above points to the releases page: issue 9040)
+    let own_updates: Vec<AnyElement> = if rf_win::package::is_packaged() || cfg!(target_os = "linux") {
         Vec::new()
     } else {
         vec![

@@ -210,6 +210,10 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             if !crate::settings_nav::on_this_system(sub) {
                 return None;
             }
+            // (nothing looks for updates on Linux yet, so there is no channel to pick: issue 9040)
+            if cfg!(target_os = "linux") && t.id == "beta_updates" {
+                return None;
+            }
             let (value, control) = value_and_control(t.id, p, s, cx);
             let mut right: Vec<AnyElement> = control.into_iter().map(|c| div().min_w_0().child(c).into_any_element()).collect();
             right.push(go_button(p, ("ov-go", i), sub, mark));
