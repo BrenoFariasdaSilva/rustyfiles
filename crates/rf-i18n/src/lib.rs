@@ -475,14 +475,17 @@ fn table(i: u16) -> Option<&'static LocaleTable> {
 /// finds things by the names people read in English issues, notes and changelogs (issue 381). `None` for English itself and for a
 /// text no table has. A table per language from shown text to English, made once.
 pub fn english_of(shown: &str) -> Option<&'static str> {
-    static MAPS: LazyLock<parking_lot::Mutex<HashMap<u16, &'static HashMap<&'static str, &'static str>>>> =
-        LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
-    let (lang, i) = match active() {
+    // One cell per language (the last is Turkish), so after the first build a lookup
+    // takes no lock. Settings search asks this for every title and description it indexes.
+    static MAPS: LazyLock<Vec<OnceLock<HashMap<&'static str, &'static str>>>> =
+        LazyLock::new(|| (0..=LOCALE_CODES.len()).map(|_| OnceLock::new()).collect());
+    let (slot, i) = match active() {
         Lang::En => return None,
-        Lang::Tr | Lang::System => (u16::MAX, None),
-        Lang::Other(i) => (i, Some(i)),
+        Lang::Tr | Lang::System => (LOCALE_CODES.len(), None),
+        Lang::Other(i) if (i as usize) < LOCALE_CODES.len() => (i as usize, Some(i)),
+        Lang::Other(_) => return None,
     };
-    let map = *MAPS.lock().entry(lang).or_insert_with(|| {
+    let map = MAPS[slot].get_or_init(|| {
         let mut m: HashMap<&'static str, &'static str> = HashMap::with_capacity(EN.len());
         for (&tr, &en) in EN.iter() {
             let local = match i {
@@ -491,7 +494,7 @@ pub fn english_of(shown: &str) -> Option<&'static str> {
             };
             m.entry(local).or_insert(en);
         }
-        Box::leak(Box::new(m))
+        m
     });
     map.get(shown).copied().filter(|en| *en != shown)
 }
