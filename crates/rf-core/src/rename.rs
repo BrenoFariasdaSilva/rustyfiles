@@ -118,19 +118,29 @@ pub fn split_ext(name: &str, is_dir: bool) -> (&str, &str) {
 /// folder's number comes at its end, and a long name is shortened so that the number fits. `None` when they are all taken.
 pub fn free_name(name: &str, is_dir: bool, taken: impl Fn(&str) -> bool) -> Option<String> {
     let (stem, ext) = split_ext(name, is_dir);
+    // The shortened stem only changes when the room for it does (the number gaining a digit),
+    // so it is kept between candidates instead of being collected again for each one.
+    let mut shortened: Option<(usize, String)> = None;
     (2..10_000u32).find_map(|n| {
         let tail = format!(" ({n}){ext}");
-        if tail.encode_utf16().count() > 255 {
+        let tail_units = tail.encode_utf16().count();
+        if tail_units > 255 {
             return None;
         }
-        let mut room = 255usize.saturating_sub(tail.encode_utf16().count());
-        let fits = |c: &char| {
-            let left = room.checked_sub(c.len_utf16());
-            room = left.unwrap_or(0);
-            left.is_some()
-        };
-        let short: String = stem.chars().take_while(fits).collect();
-        let candidate = format!("{}{tail}", short.trim_end());
+        let room = 255 - tail_units;
+        if shortened.as_ref().map(|(r, _)| *r) != Some(room) {
+            let mut left = room;
+            let short: String = stem
+                .chars()
+                .take_while(|c| {
+                    let fits = left.checked_sub(c.len_utf16());
+                    left = fits.unwrap_or(0);
+                    fits.is_some()
+                })
+                .collect();
+            shortened = Some((room, short.trim_end().to_string()));
+        }
+        let candidate = format!("{}{tail}", shortened.as_ref().unwrap().1);
         (!taken(&candidate)).then_some(candidate)
     })
 }
@@ -236,30 +246,56 @@ pub fn is_device_name(name: &str) -> bool {
 /// made them different already) or there is only one. `taken` says whether a name is used by another item of the folder (compared
 /// without case); such a number is skipped, as Explorer skips it. `number` writes the number as Settings has it (issue 5754).
 pub fn number_same_names(names: &[String], is_dir: impl Fn(usize) -> bool, number: impl Fn(u32) -> String, taken: impl Fn(&str) -> bool) -> Option<Vec<String>> {
-    if names.len() < 2 || names[0].is_empty() || names.iter().any(|n| n.to_lowercase() != names[0].to_lowercase()) {
+    if names.len() < 2 || names[0].is_empty() {
+        return None;
+    }
+    // The first name is lowercased once, not once per name beside it; two ASCII names are
+    // compared without case and without allocating. A name that is not ASCII keeps the old
+    // lowercasing, so a Kelvin sign still counts as the letter it lowercases to.
+    let first_lower = names[0].to_lowercase();
+    let same = |n: &String| {
+        if n.is_ascii() && names[0].is_ascii() {
+            n.eq_ignore_ascii_case(&names[0])
+        } else {
+            n.to_lowercase() == first_lower
+        }
+    };
+    if names.iter().any(|n| !same(n)) {
         return None;
     }
     let mut out = Vec::with_capacity(names.len());
     let mut n = 1u32;
+    // The shortened stem for each kind (a folder's number goes after its whole name), kept
+    // while the room for it stays the same; see free_name.
+    let mut shortened: [Option<(usize, String)>; 2] = [None, None];
     while out.len() < names.len() {
         // A taken number advances the counter, but the same item still needs a name.
-        let (stem, ext) = split_ext(&names[0], is_dir(out.len()));
+        let dir = is_dir(out.len());
+        let (stem, ext) = split_ext(&names[0], dir);
         let tail = format!("{}{ext}", number(n));
         // The number and extension alone can pass the limit, as in free_name; no stem
         // shortening can save that, so there is no numbered name to give.
-        if tail.encode_utf16().count() > 255 {
+        let tail_units = tail.encode_utf16().count();
+        if tail_units > 255 {
             return None;
         }
         // A long name is shortened so that the number fits, as in free_name: a name at the
         // 255-unit limit otherwise gained a number it could not keep and the rename was refused.
-        let mut room = 255usize.saturating_sub(tail.encode_utf16().count());
-        let fits = |c: &char| {
-            let left = room.checked_sub(c.len_utf16());
-            room = left.unwrap_or(0);
-            left.is_some()
-        };
-        let short: String = stem.chars().take_while(fits).collect();
-        let candidate = format!("{}{tail}", short.trim_end());
+        let room = 255 - tail_units;
+        let slot = &mut shortened[dir as usize];
+        if slot.as_ref().map(|(r, _)| *r) != Some(room) {
+            let mut left = room;
+            let short: String = stem
+                .chars()
+                .take_while(|c| {
+                    let fits = left.checked_sub(c.len_utf16());
+                    left = fits.unwrap_or(0);
+                    fits.is_some()
+                })
+                .collect();
+            *slot = Some((room, short.trim_end().to_string()));
+        }
+        let candidate = format!("{}{tail}", slot.as_ref().unwrap().1);
         n += 1;
         if !taken(&candidate) {
             out.push(candidate);
