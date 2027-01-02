@@ -1474,10 +1474,21 @@ fn remove_copies(dir: &Path) -> bool {
     gone
 }
 
+/// How many bytes `dir` was made with, from what was written down beside it, plus our
+/// own marks in it. `None`: nothing readable was written down. For a folder the clean
+/// may delete this is never less than it holds now: a file saved or added since makes
+/// [`keeps`] leave the folder alone and out of the counted total, and a file that is
+/// gone only makes the folder smaller than this.
+fn as_made_bytes(dir: &Path) -> Option<u64> {
+    let made = as_made(dir).ok()??;
+    let marks: u64 = [CUT_WAITS, ON_CLIPBOARD].iter().filter_map(|mark| std::fs::metadata(dir.join(mark)).ok()).map(|m| m.len()).sum();
+    Some(made.values().map(|state| state.0).fold(marks, u64::saturating_add))
+}
+
 fn clean_temp_in(root: &Path, max_bytes: u64) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     let old = std::time::Duration::from_secs(2 * 24 * 3600);
-    let mut folders: Vec<(std::time::SystemTime, PathBuf, u64)> = Vec::new();
+    let mut folders: Vec<(std::time::SystemTime, PathBuf, u64, bool)> = Vec::new();
     for e in rd.flatten() {
         let Ok(m) = e.metadata() else { continue };
         if !m.is_dir() {
@@ -1493,16 +1504,31 @@ fn clean_temp_in(root: &Path, max_bytes: u64) {
                 remove_copies(&e.path());
             }
         } else if !e.path().join(CUT_WAITS).exists() && !on_clipboard(&e.path()) {
-            folders.push((made, e.path(), folder_bytes(&e.path())));
+            // walking every young folder to total it, a minute apart, is the cost of a
+            // clean that usually deletes nothing: what was written down answers first
+            match as_made_bytes(&e.path()) {
+                Some(bytes) => folders.push((made, e.path(), bytes, true)),
+                None => folders.push((made, e.path(), folder_bytes(&e.path()), false)),
+            }
         }
     }
     folders.sort_by_key(|f| f.0);
-    let sum = |folders: &[(std::time::SystemTime, PathBuf, u64)]| folders.iter().map(|f| f.2).fold(0, u64::saturating_add);
+    let sum = |folders: &[(std::time::SystemTime, PathBuf, u64, bool)]| folders.iter().map(|f| f.2).fold(0, u64::saturating_add);
+    if sum(&folders) <= max_bytes {
+        // the folders that may be deleted hold no more than this between them (see
+        // `as_made_bytes`), so the old walk would have deleted nothing either
+        return;
+    }
+    // over the limit on paper: the exact sizes, as before, before anything is deleted
+    for folder in folders.iter_mut().filter(|f| f.3) {
+        folder.2 = folder_bytes(&folder.1);
+        folder.3 = false;
+    }
     if sum(&folders) > max_bytes {
-        folders.retain(|(_, path, _)| !keeps(path));
+        folders.retain(|(_, path, _, _)| !keeps(path));
     }
     let mut total = sum(&folders);
-    for (_, path, bytes) in folders {
+    for (_, path, bytes, _) in folders {
         if total <= max_bytes {
             break;
         }
