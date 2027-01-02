@@ -147,6 +147,9 @@ impl Read for VolumeReader {
         }
         if seek {
             file.seek(SeekFrom::Start(off))?;
+            // (noted before the read: if that fails, the file is here and no longer where the last read left it)
+            self.cur = idx;
+            self.cursor = off;
         }
         let n = file.read(&mut buf[..want])?;
         self.cur = idx;
