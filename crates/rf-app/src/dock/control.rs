@@ -11,6 +11,7 @@
 //!   it again (exit code 77, which the guard does not count as a crash); beside Explorer it starts a new dock itself
 //! * `size <stamp> <permille> <0|1>` - the Dock page's slider moved (1: it was let go): follow it now, without waiting for the file
 //!   (`rf_win::dock::size_live`)
+//! * `--start` - open Start, or close it when it is open (`rustyfiles --start`, [`hand_over_start`], issue 8438)
 //! * `pin-path <path>` - pin this shortcut file in the dock's Start ([`pin_path`], issue 4730)
 //!
 //! The dock KEEPS RUNNING when rustyfiles' window closes or rustyfiles quits: it is the user's taskbar. It stops only when the
@@ -24,6 +25,9 @@ use crate::settings::Settings;
 /// The single-instance group of the dock.
 pub const APP: &str = "rustyfiles-dock";
 
+/// `rustyfiles.exe --start`: the running dock opens its Start, or closes it (issue 8438).
+pub const START_ARG: &str = "--start";
+
 /// What a message on the dock's pipe asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -33,6 +37,8 @@ pub enum Command {
     Reload,
     /// `rustyfiles --snip` was started while this dock runs: the snip is taken here (issue 2810).
     Snip,
+    /// `rustyfiles --start` was started while this dock runs: open Start, or close it (issue 8438).
+    Start,
     /// The size slider moved or was let go.
     Size(rf_win::dock::size_live::Msg),
     /// A test run only (a dock started with `RUSTYFILES_TOASTS_FAKE`, whose notifications are made up): open or close the bell's
@@ -52,11 +58,21 @@ pub fn parse_command(line: &str) -> Command {
         "restart" => Command::Restart,
         "reload" => Command::Reload,
         crate::snip::ARG => Command::Snip,
+        START_ARG => Command::Start,
         "notifications" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleNotifications,
         "calendar" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleCalendar,
         "start" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleStart,
         other => rf_win::dock::size_live::parse_message(other).map_or(Command::Nothing, Command::Size),
     }
+}
+
+/// `--start`: asks the running dock for its Start and says whether one answered. A Windows key sent by another program (remote desktop,
+/// the on-screen keyboard) is left to Windows on purpose, so those need a command of their own to reach our Start (issue 8438).
+pub fn hand_over_start() -> bool {
+    // (this process was started by the user's key, so it may come to the front; the dock may not unless it is given that right, and
+    // Start needs the keyboard)
+    rf_win::look::win::allow_any_foreground();
+    rf_win::single_instance::send_to(APP, START_ARG)
 }
 
 const PIN_PATH: &str = "pin-path ";
@@ -896,6 +912,8 @@ mod tests {
         assert_eq!(parse_command("stop\r"), Command::Stop);
         assert_eq!(parse_command("  reload "), Command::Reload);
         assert_eq!(parse_command("--snip"), Command::Snip);
+        assert_eq!(parse_command("--start\r"), Command::Start);
+        assert_eq!(parse_command("--start-x"), Command::Nothing);
         assert_eq!(parse_command("ping"), Command::Nothing);
         assert_eq!(parse_command("hello"), Command::Nothing);
         assert_eq!(parse_command(""), Command::Nothing);

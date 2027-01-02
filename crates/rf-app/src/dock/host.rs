@@ -4503,6 +4503,11 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     }
                     Command::Reload => cx.update(reload),
                     Command::Snip => cx.update(crate::snip::start),
+                    Command::Start => {
+                        if !cx.update(super::toggle_start) {
+                            log::warn!("start: asked for with {}, but the panel could not be opened", control::START_ARG);
+                        }
+                    }
                     Command::ToggleNotifications => cx.update(|cx| super::panel::toggle_notifications_on(MonId::HOME, cx)),
                     Command::ToggleCalendar => cx.update(|cx| super::panel::toggle_calendar_on(MonId::HOME, cx)),
                     Command::ToggleStart => cx.update(|cx| super::panel::toggle_start_on(MonId::HOME, cx)),
