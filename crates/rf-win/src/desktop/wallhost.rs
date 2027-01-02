@@ -496,6 +496,28 @@ fn scan_other_progmans() -> ProgmanScan {
     out
 }
 
+/// Whether a shell has owned the shell window since this process started.
+static SHELL_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether Explorer is still on its way at sign-in. WHY: the sign-in task starts us before Explorer has its desktop. Nobody owns the
+/// shell window then either, and our `Progman` was there first: wallpaper apps attached to a window that goes away a moment later, and
+/// Explorer met a second `Progman` while it made its own. The tray host and the task manager window wait in the same way.
+fn explorer_on_its_way(has_shell: bool) -> bool {
+    static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let since = *SINCE.get_or_init(std::time::Instant::now);
+    if has_shell {
+        SHELL_SEEN.store(true, Ordering::Release);
+    }
+    still_waits(SHELL_SEEN.load(Ordering::Acquire), since.elapsed(), || {
+        crate::shellhost::shellhook::explorer_expected(crate::shell_switch::current().as_deref())
+    })
+}
+
+/// The decision of [`explorer_on_its_way`]: an Explorer that was seen and left again is not waited for.
+fn still_waits(seen: bool, without_shell: Duration, expected: impl FnOnce() -> bool) -> bool {
+    !seen && crate::shellhost::shellhook::waits_for_explorer(true, without_shell) && expected()
+}
+
 /// Brings the shell-mode wallpaper host in line with `enabled` and the current shell state.
 /// Returns `true` when the host started or stopped during this call.
 pub fn sync(enabled: bool) -> bool {
@@ -506,7 +528,8 @@ pub fn sync(enabled: bool) -> bool {
     let scan = scan_other_progmans();
     let new_floor = scan.shell_app_runtime.unwrap_or(0);
     let prev_floor = FLOOR_HWND.swap(new_floor, Ordering::AcqRel);
-    let want = should_run(enabled, has_shell, scan.blocking.is_some());
+    let waits = explorer_on_its_way(has_shell);
+    let want = should_run(enabled, has_shell, scan.blocking.is_some()) && !waits;
     let was = is_running();
     if want {
         ensure_started();
@@ -1256,6 +1279,11 @@ mod tests {
     #[test]
     fn host_runs_only_when_enabled_without_explorer_or_foreign_progman() {
         assert!(should_run(true, false, false));
+        // at sign-in Explorer is given its time; one that was there and left is not waited for, nor one that is not the shell
+        assert!(still_waits(false, Duration::from_secs(5), || true));
+        assert!(!still_waits(false, crate::shellhost::shellhook::EXPLORER_GRACE, || true));
+        assert!(!still_waits(true, Duration::from_secs(5), || true));
+        assert!(!still_waits(false, Duration::from_secs(5), || false));
         assert!(!should_run(false, false, false), "off by default");
         assert!(!should_run(true, true, false), "Explorer owns GetShellWindow()");
         assert!(!should_run(true, false, true), "another process owns Progman");
@@ -1431,6 +1459,8 @@ mod tests {
             assert!(!is_running());
             return;
         }
+        // (no waiting for an Explorer that is not coming)
+        SHELL_SEEN.store(true, Ordering::Release);
         assert!(sync(true), "should start when no shell or foreign Progman exists");
         assert!(is_running());
         let progman = anchor_hwnd().expect("Progman handle");

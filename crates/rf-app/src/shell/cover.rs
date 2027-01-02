@@ -780,6 +780,16 @@ fn start(cx: &mut App) {
         ensure_live_watch(cx);
     }
     ensure_app_watch(cx);
+    // At sign-in the wallpaper host waits for Explorer (see `wallhost::sync`). When Explorer does not come, nothing else would ask again.
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(rf_win::shellhost::shellhook::EXPLORER_GRACE + Duration::from_secs(1)).await;
+        cx.update(|cx| {
+            if cx.try_global::<CoverHost>().is_some_and(|h| h.generation == generation && h.live_wallpaper) {
+                shell_changed(cx);
+            }
+        });
+    })
+    .detach();
     log::info!("cover: on (generation {generation})");
     drive(rx, generation, cx);
 }

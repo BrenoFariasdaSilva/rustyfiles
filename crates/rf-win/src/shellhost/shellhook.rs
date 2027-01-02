@@ -59,16 +59,16 @@ pub fn take_keys(on: bool) {
 
 /// How long Explorer is given to come (back) before our task manager window takes its place. Long, because a slow sign-in took
 /// Explorer more than 40 s to have its taskbar; the cost is title bars for that time when Explorer was closed for good.
-const EXPLORER_GRACE: Duration = Duration::from_secs(120);
+pub const EXPLORER_GRACE: Duration = Duration::from_secs(120);
 
 /// Whether Windows starts Explorer as this user's shell, from the user's own Winlogon `Shell` value (`None`: there is none, and the
 /// machine's default is Explorer).
-fn explorer_expected(user_shell: Option<&str>) -> bool {
+pub(crate) fn explorer_expected(user_shell: Option<&str>) -> bool {
     user_shell.is_none_or(|v| v.to_ascii_lowercase().contains("explorer.exe"))
 }
 
 /// Whether the task manager window is still left free for an Explorer that is on its way.
-fn waits_for_explorer(expected: bool, without_shell: Duration) -> bool {
+pub(crate) fn waits_for_explorer(expected: bool, without_shell: Duration) -> bool {
     expected && without_shell < EXPLORER_GRACE
 }
 
