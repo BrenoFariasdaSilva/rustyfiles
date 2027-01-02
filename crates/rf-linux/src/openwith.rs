@@ -564,10 +564,8 @@ fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
             push(id, &mut ids);
         }
     }
-    for t in &types {
-        for id in cached_ids(t, &dirs.data, &aliases) {
-            push(&id, &mut ids);
-        }
+    for id in cached_ids(&types, &dirs.data, &aliases) {
+        push(&id, &mut ids);
     }
     let removed = |id: &str| types.iter().any(|t| lists.removed.get(t).is_some_and(|r| r.iter().any(|x| x == id)));
     let mut out: Vec<Entry> = Vec::new();
@@ -768,16 +766,30 @@ impl MimeApps {
     }
 }
 
-/// The desktop ids `mimeinfo.cache` lists for `mime` (or any of its aliases), folder by folder.
-fn cached_ids(mime: &str, data: &[PathBuf], aliases: &Aliases) -> Vec<String> {
+/// The desktop ids `mimeinfo.cache` lists for each of `types` (or any of their aliases), type
+/// by type and folder by folder. Each cache file is read and scanned once for all the types:
+/// a type with parents used to re-read every file once per ancestor.
+fn cached_ids(types: &[String], data: &[PathBuf], aliases: &Aliases) -> Vec<String> {
+    let texts: Vec<String> = data
+        .iter()
+        .map(|d| std::fs::read_to_string(d.join("applications/mimeinfo.cache")).unwrap_or_default())
+        .collect();
+    let folders: Vec<Vec<(&str, &str)>> = texts
+        .iter()
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(m, ids)| (aliases.canonical(m.trim()), ids))
+                .collect()
+        })
+        .collect();
     let mut out = Vec::new();
-    for d in data {
-        let Ok(text) = std::fs::read_to_string(d.join("applications/mimeinfo.cache")) else { continue };
-        for line in text.lines() {
-            if let Some((m, ids)) = line.split_once('=')
-                && aliases.canonical(m.trim()) == mime
-            {
-                out.extend(ids.split(';').map(str::trim).filter(|i| !i.is_empty()).map(String::from));
+    for t in types {
+        for folder in &folders {
+            for (m, ids) in folder {
+                if *m == t.as_str() {
+                    out.extend(ids.split(';').map(str::trim).filter(|i| !i.is_empty()).map(String::from));
+                }
             }
         }
     }
