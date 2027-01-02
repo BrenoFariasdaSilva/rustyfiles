@@ -1,6 +1,6 @@
 use super::*;
-use crate::{Theme, tokens::input};
-use gpui::{Bounds, ClipboardItem, Context, EntityInputHandler, Point, UTF16Selection, Window};
+use crate::{Theme, tokens::{BORDER, input}};
+use gpui::{Bounds, ClipboardItem, Context, EntityInputHandler, Point, UTF16Selection, Window, point, size};
 use std::borrow::Cow;
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -138,16 +138,38 @@ fn apply_preedit(
     }
 }
 
+/// Caret bounds from the element's painted rect when shaped layout has been cleared
+/// and an input method asks for the caret before the next paint.
+fn fallback_bounds(element_bounds: Bounds<Pixels>, line_height: Pixels, multiline: bool, rtl: bool) -> Option<Bounds<Pixels>> {
+    let (w, h) = (f32::from(element_bounds.size.width), f32::from(element_bounds.size.height));
+    if !(w > 0. && h > 0. && w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    let height = if multiline && line_height > Pixels::ZERO {
+        element_bounds.size.height.min(line_height)
+    } else {
+        element_bounds.size.height
+    };
+    let x = if rtl {
+        (element_bounds.right() - BORDER).max(element_bounds.left())
+    } else {
+        element_bounds.left()
+    };
+    Some(Bounds::new(point(x, element_bounds.top()), size(BORDER, height)))
+}
+
 impl InputState {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         let enter = cx.on_focus(&focus, window, |s, _, cx| {
+            s.ime_target = None;
             s.reset_blink(cx);
             cx.emit(InputEvent::Focus);
             cx.notify();
         });
         let leave = cx.on_blur(&focus, window, |s, window, cx| {
             s.unmark_text(window, cx);
+            s.ime_target = None;
             s.dragging = false;
             s.thumb_grab = None;
             s.typing = None;
@@ -157,6 +179,7 @@ impl InputState {
         });
         let activation = cx.observe_window_activation(window, |s, window, cx| {
             if s.focus.is_focused(window) {
+                s.ime_target = None;
                 if window.is_window_active() { s.reset_blink(cx); } else { s.blink = None; }
                 cx.notify();
             }
@@ -164,7 +187,7 @@ impl InputState {
         Self {
             focus, _listeners: [enter, leave, activation], value: Value::default(), placeholder: SharedString::default(),
             rows: None, masked: false, menu_enabled: true, composition: None, settling: None, told: false,
-            undo: Vec::new(), redo: Vec::new(), replaced: None, typing: None, layout: None, visual_path: Default::default(), scroll: Point::default(),
+            undo: Vec::new(), redo: Vec::new(), replaced: None, typing: None, layout: None, ime_target: None, visual_path: Default::default(), scroll: Point::default(),
             reveal: false, goal_x: None, dragging: false, thumb_grab: None, blink: None, caret_visible: true,
         }
     }
@@ -434,9 +457,13 @@ impl EntityInputHandler for InputState {
         }
     }
 
-    fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        let r = bytes(&self.value.text, range);
-        Some(self.layout.as_ref()?.bounds(r))
+    fn bounds_for_range(&mut self, range: Range<usize>, element_bounds: Bounds<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        if let Some(layout) = &self.layout {
+            return Some(layout.bounds(bytes(&self.value.text, range)));
+        }
+        // Clear the cached target so the next paint replaces these approximate bounds with exact layout bounds.
+        self.ime_target = None;
+        fallback_bounds(element_bounds, input::LINE.to_pixels(window.rem_size()), self.rows.is_some(), window.is_layout_rtl())
     }
 
     fn selection_bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Vec<Bounds<Pixels>> {
@@ -588,5 +615,37 @@ mod tests {
         assert!(apply_preedit(&mut v, &mut composition, None, &filtered, None).is_some());
         assert!(composition.is_none());
         assert_eq!(v.text.as_str(), "hello");
+    }
+
+    #[test]
+    fn ime_bounds_fall_back_to_element_bounds_before_layout_is_ready() {
+        use gpui::px;
+        let single = Bounds::new(point(px(120.), px(40.)), size(px(200.), px(20.)));
+        assert_eq!(
+            fallback_bounds(single, px(20.), false, false),
+            Some(Bounds::new(point(px(120.), px(40.)), size(BORDER, px(20.)))),
+            "Single-line LTR fallback starts at the element's left edge",
+        );
+        assert_eq!(
+            fallback_bounds(single, px(20.), false, true),
+            Some(Bounds::new(point(px(319.), px(40.)), size(BORDER, px(20.)))),
+            "Single-line RTL fallback starts inside the element's right edge",
+        );
+        let multi = Bounds::new(point(px(50.), px(80.)), size(px(240.), px(160.)));
+        assert_eq!(
+            fallback_bounds(multi, px(20.), true, false),
+            Some(Bounds::new(point(px(50.), px(80.)), size(BORDER, px(20.)))),
+            "Multiline fallback stays on the first line instead of the box's middle",
+        );
+        assert_eq!(
+            fallback_bounds(Bounds::default(), px(20.), false, false),
+            None,
+            "An empty element box does not report (0, 0) to the input method",
+        );
+        assert_eq!(
+            fallback_bounds(Bounds::new(point(px(10.), px(20.)), size(px(f32::NAN), px(20.))), px(20.), false, false),
+            None,
+            "A non-finite element size does not report bogus coordinates",
+        );
     }
 }
