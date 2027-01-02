@@ -710,7 +710,11 @@ impl Inner {
             // (a device that shows itself to its trusted devices only is listed by those alone)
             .filter(|p| p.trusted || peers.get(&p.id).is_some_and(|s| s.vis != "trusted"))
             .collect();
-        list.sort_by(|a, b| b.trusted.cmp(&a.trusted).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        if list.len() > 32 {
+            list.sort_by_cached_key(|p| (std::cmp::Reverse(p.trusted), p.name.to_lowercase()));
+        } else {
+            list.sort_by(|a, b| b.trusted.cmp(&a.trusted).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        }
         list
     }
 
