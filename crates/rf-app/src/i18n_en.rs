@@ -4694,6 +4694,9 @@ pub const EN: &[(&str, &str)] = &[
     ("Çalıştırma iznini kaldır", "Remove executable"),
     ("Çalıştırma izni değiştirilemedi", "Could not change executable permission"),
     ("Açınca dosyayı sahibi ve onu okuyabilen herkes çalıştırabilir. Kapatınca çalıştırma izinleri kaldırılır.", "Turning it on lets the owner, and everyone who can read the file, run it. Turning it off removes the execute bits."),
+    // Volume indicator above the middle island in Windows shell mode (dock/hyperisland)
+    ("Kabuk modunda ses düzeyini orta adanın üstünde göster", "Show volume level above the middle island in shell mode"),
+    ("rustyfiles Explorer'ın yerine çalışırken ve HyperIsland kapalıyken, ses değişince orta adanın üstünde yalnızca ses düzeyini gösteren bir kapsül açılır.", "When rustyfiles runs as the Windows shell and HyperIsland is off, a capsule rises above the middle island to show only volume changes."),
 ];
 
 
