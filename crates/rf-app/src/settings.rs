@@ -470,11 +470,12 @@ fn flip_in(s: &mut Settings, stale: bool, on: bool, set: fn(&mut Settings, bool)
 /// written once the changes have settled (the pane resize does the same), so a drag is not hundreds of writes.
 pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let old = cx.global::<Settings>().clone();
+    // Only the theme is compared below, so keep that one small value instead of cloning all settings on every step of a drag.
+    let old_theme = cx.global::<Settings>().theme;
     cx.update_global::<Settings, _>(|s, _| f(s));
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cx.global::<Settings>().apply_side_effects();
-    let look_changed = old.theme != cx.global::<Settings>().theme;
+    let look_changed = old_theme != cx.global::<Settings>().theme;
     if look_changed {
         apply_window_theme(cx);
         crate::icon_theme::clear_caches();
