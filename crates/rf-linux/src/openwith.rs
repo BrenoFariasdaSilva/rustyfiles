@@ -8,7 +8,7 @@
 //!   the added and removed ones, and each `applications` folder's `mimeinfo.cache` lists the rest.
 //! - A program starts with its `Exec=` line, the files put in for its field codes (`%f %F %u %U`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -169,7 +169,8 @@ pub fn other_apps(ext: &str) -> Vec<App> {
 /// The programs of `all` that open files and are not in `offered`, by name.
 fn others(offered: &[String], all: Vec<Entry>) -> Vec<Entry> {
     // (`offered` holds desktop ids: two programs can share one display name, issue 3725)
-    let mut out: Vec<Entry> = all.into_iter().filter(|e| !e.no_display && takes_files(&e.exec) && !offered.contains(&e.id)).collect();
+    let offered: HashSet<&str> = offered.iter().map(String::as_str).collect();
+    let mut out: Vec<Entry> = all.into_iter().filter(|e| !e.no_display && takes_files(&e.exec) && !offered.contains(e.id.as_str())).collect();
     out.sort_by_key(|e| e.name.to_lowercase());
     out.dedup_by(|a, b| a.id == b.id);
     out
@@ -188,7 +189,7 @@ pub(crate) fn language(var: impl Fn(&str) -> Option<String>) -> String {
 /// Every application of the data folders, each desktop id once (the first folder's wins; `a/b.desktop` is `a-b.desktop`).
 fn all_apps(dirs: &Dirs) -> Vec<Entry> {
     let lang = language(|k| std::env::var(k).ok());
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for d in &dirs.data {
         let apps = d.join("applications");
@@ -209,7 +210,7 @@ fn all_apps(dirs: &Dirs) -> Vec<Entry> {
                 if seen.contains(&id) {
                     continue;
                 }
-                seen.push(id.clone());
+                seen.insert(id.clone());
                 if let Ok(text) = std::fs::read_to_string(&path)
                     && let Some(entry) = parse_entry(&id, &path, &text, &lang)
                 {
