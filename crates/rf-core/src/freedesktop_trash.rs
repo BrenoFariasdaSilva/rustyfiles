@@ -302,18 +302,24 @@ impl Trash {
     /// overwritten: it gets a numbered name (see [`unique_name`]).
     pub fn trash(&self, paths: &[PathBuf]) -> Vec<(PathBuf, std::io::Result<PathBuf>)> {
         let mut out = Vec::with_capacity(paths.len());
+        // the folders are made once for the batch, and same-name items carry on numbering
+        // where the last one stopped instead of statting every taken name again
+        let ready = paths.is_empty() || self.ensure_dirs().is_ok();
+        let mut next_number: std::collections::HashMap<std::ffi::OsString, u32> = std::collections::HashMap::new();
         for path in paths {
-            out.push((path.clone(), self.trash_one(path)));
+            out.push((path.clone(), self.trash_one(path, ready, &mut next_number)));
         }
         out
     }
 
-    fn trash_one(&self, path: &Path) -> std::io::Result<PathBuf> {
+    fn trash_one(&self, path: &Path, dirs_ready: bool, next_number: &mut std::collections::HashMap<std::ffi::OsString, u32>) -> std::io::Result<PathBuf> {
         let original = absolute(path);
         if original == self.root || original.starts_with(self.files_dir()) || original.starts_with(self.info_dir()) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path is inside the trash already"));
         }
-        self.ensure_dirs()?;
+        if !dirs_ready {
+            self.ensure_dirs()?;
+        }
         let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"))?.to_os_string();
         let files = self.files_dir();
         let info = self.info_dir();
@@ -324,7 +330,7 @@ impl Trash {
         // in `files/` with no info file is skipped the same way, never
         // overwritten.
         let text = format_trashinfo(&original, &deletion_date_now());
-        let mut n = 0u32;
+        let mut n = next_number.get(&name).copied().unwrap_or(0);
         let (unique, info_path) = loop {
             let candidate = trash_name(&name, n);
             n += 1;
@@ -342,6 +348,7 @@ impl Trash {
                         let _ = std::fs::remove_file(&info_path);
                         return Err(e);
                     }
+                    next_number.insert(name.clone(), n);
                     break (candidate, info_path);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -421,10 +428,10 @@ impl Trash {
     }
 
     fn restore_one(&self, item: &TrashItem) -> std::io::Result<PathBuf> {
-        if !item.trashed_path.exists() && std::fs::symlink_metadata(&item.trashed_path).is_err() {
+        if std::fs::symlink_metadata(&item.trashed_path).is_err() {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "trashed file is gone"));
         }
-        if item.original_path.exists() || std::fs::symlink_metadata(&item.original_path).is_ok() {
+        if std::fs::symlink_metadata(&item.original_path).is_ok() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a file is already at the original path"));
         }
         if let Some(parent) = item.original_path.parent() {
@@ -476,7 +483,7 @@ impl Trash {
             }
         };
         // Every payload, listed or orphaned: its record follows only on success.
-        let mut kept: Vec<std::ffi::OsString> = Vec::new();
+        let mut kept: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         for name in &payloads {
             let path = self.files_dir().join(name);
             // `symlink_metadata`, not `is_dir`: a link to a folder is removed
@@ -491,7 +498,7 @@ impl Trash {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    kept.push(name.clone());
+                    kept.insert(name.as_encoded_bytes().to_vec());
                     note(Err(e));
                 }
             }
@@ -502,7 +509,7 @@ impl Trash {
             // compared as bytes, so a name that is not valid UTF-8 still pairs
             let stem = record.as_encoded_bytes().strip_suffix(b".trashinfo");
             if let Some(stem) = stem {
-                if kept.iter().any(|name| name.as_encoded_bytes() == stem) {
+                if kept.contains(stem) {
                     continue;
                 }
             }
