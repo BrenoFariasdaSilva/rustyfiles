@@ -485,7 +485,7 @@ pub(crate) fn page_words(sub: Sub) -> String {
     let info = nav::info(sub);
     let cat = nav::CATS.iter().find(|c| c.0 == info.cat).map_or("", |c| c.2);
     let mut words: Vec<&str> = Vec::new();
-    for text in [info.name, info.shown_name(), info.blurb, cat] {
+    for text in [info.name, info.shown_name(), info.shown_blurb(), cat] {
         words.push(text);
         words.push(crate::i18n::t(text));
         words.extend(crate::i18n::english_of(text));
@@ -2321,7 +2321,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 }
                 let title = shown_title(sub);
                 // the one line of what is on the page, under its title (design 4.2): the card that showed it went with the card lists
-                blurb = Some(page_blurb(p, info.blurb));
+                blurb = Some(page_blurb(p, info.shown_blurb()));
                 let mut body = Vec::new();
                 // the strip of icons lists no pages: the open category's are pills under the title instead (design 4.2)
                 if strip && nav::subs(at.cat).len() > 1 {
@@ -2364,7 +2364,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 let name = nav::CATS.iter().find(|c| c.0 == cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
                 path = Some(path_row(p, cat, name));
             }
-            blurb = Some(page_blurb(p, nav::info(sub).blurb));
+            blurb = Some(page_blurb(p, nav::info(sub).shown_blurb()));
             title_chip = crate::settings_changed::page_chip(p, &s, &crate::look::config::get(cx).clone(), sub, true);
         } else if searchable || filter.is_some() {
             rows.push(crate::settings_changed::chips(p, filter, filter_page));
@@ -10384,7 +10384,11 @@ fn privacy(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let wide = crate::look::config::get(cx).look_system_wide;
     // (the page, the title its row is marked by, if it has one there, the title shown, and the state or what it does)
     let rows: Vec<(Sub, Option<&'static str>, &'static str, String)> = vec![
-        (Sub::Updates, Some("Güncellemeleri kendiliğinden denetle ve indir"), t!("Güncellemeleri kendiliğinden denetle ve indir"), format!("{} · GitHub", on(s.auto_update))),
+        if rf_win::portable::is_scoop() {
+            (Sub::Updates, None, t!("Güncellemeler"), t!("Güncellemeleri Scoop yönetir").to_string())
+        } else {
+            (Sub::Updates, Some("Güncellemeleri kendiliğinden denetle ve indir"), t!("Güncellemeleri kendiliğinden denetle ve indir"), format!("{} · GitHub", on(s.auto_update)))
+        },
         (Sub::Addons, None, t!("Eklenti listesi"), t!("Bir eklenti kuruluyken 6 saatte bir, eklenti mağazası açılınca da okunur").to_string()),
         // (addons_page::load_stats: the stars and downloads of each add-on's repository, asked of api.github.com when kept ones are
         // older than 12 hours)
@@ -10476,6 +10480,16 @@ pub(crate) fn update_channels() -> Vec<(crate::settings::UpdateChannel, String)>
 /// Update status and the button that fits it (Settings → About).
 fn update_card(p: &Palette, s: &Settings) -> AnyElement {
     use crate::installer::State;
+    if rf_win::portable::is_scoop() {
+        const COMMAND: &str = "scoop update rustyfiles";
+        return card(
+            p,
+            L::Download,
+            t!("Güncellemeleri Scoop yönetir"),
+            Some(COMMAND),
+            button("copy-scoop-update", p, t!("Kopyala"), |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(COMMAND.to_string()))),
+        );
+    }
     let state = crate::installer::state();
     let text = match &state {
         State::NotInstalled => t!("Bu kopya kurulum programıyla kurulmadı: güncellemeleri GitHub'dan indirin.").to_string(),
@@ -10797,7 +10811,8 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     v.push(update_card(p, &s));
     // the Store edition is updated by the Store: the switches for our own updates have nothing to switch there
     // (nor on Linux, where nothing looks for a new version yet and the card above points to the releases page: issue 9040)
-    let own_updates: Vec<AnyElement> = if rf_win::package::is_packaged() || cfg!(target_os = "linux") {
+    // (nor for a copy that Scoop installed: Scoop updates it, discussion 7662)
+    let own_updates: Vec<AnyElement> = if rf_win::package::is_packaged() || cfg!(target_os = "linux") || rf_win::portable::is_scoop() {
         Vec::new()
     } else {
         vec![
@@ -10822,7 +10837,9 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         ]
     };
     v.extend(own_updates);
-    v.push(skipped_update_card(p, &s));
+    if !rf_win::portable::is_scoop() {
+        v.push(skipped_update_card(p, &s));
+    }
     // The "What's new" tab after an update: its switch (on by default), and a row that opens the page of this version again when it has one
     v.push(card(
         p,

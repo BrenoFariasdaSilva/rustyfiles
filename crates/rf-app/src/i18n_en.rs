@@ -1280,6 +1280,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Doğrulanıyor…", "Verifying…"),
     ("Bu kopya kurulum programıyla kurulmadı: güncellemeleri GitHub'dan indirin.", "This copy wasn't installed with the setup: get updates from GitHub."),
     ("Güncellemeleri Microsoft Store getirir.", "Microsoft Store updates this copy."),
+    ("Güncellemeleri Scoop yönetir", "Scoop manages updates"),
     ("Microsoft Store'da aç", "Open in Microsoft Store"),
     ("Microsoft Store'da yeni sürüm var.", "A new version is waiting in Microsoft Store."),
     ("Güncellemeler GitHub'dan gelir.", "Updates come from GitHub."),
@@ -4450,6 +4451,7 @@ pub const EN: &[(&str, &str)] = &[
     // System, About and help (M21)
     ("Hakkında ve yardım", "About and help"),
     ("Güncelleme denetimi, güncelleme kanalı, yenilikler", "Update check, update channel, what's new"),
+    ("Scoop ile güncelleme, yenilikler", "Updating with Scoop, what's new"),
     ("Yedekleme ve sıfırlama", "Backup and reset"),
     ("Ayarları dışa ve içe aktarma, ayar dosyası, tümünü sıfırlama", "Export and import settings, the settings file, reset all"),
     ("Çizim yöntemi, küçük resim önbelleği", "Drawing method, thumbnail cache"),
