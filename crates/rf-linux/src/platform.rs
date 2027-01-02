@@ -5833,13 +5833,18 @@ pub mod recycle {
         }
         let Some(t) = trash else { anyhow::bail!("no trash folder") };
         let known = t.list()?;
+        // indexed by key once: comparing every wanted item against every trash item, with a
+        // fresh key string per comparison, is quadratic in a big bin
+        let mut by_key: std::collections::HashMap<String, &TrashItem> = std::collections::HashMap::new();
+        for k in &known {
+            by_key.entry(parsing_key(&k.trashed_path)).or_insert(k);
+        }
         let wanted: Vec<TrashItem> = items
             .iter()
             .map(|i| {
-                known
-                    .iter()
-                    .find(|k| parsing_key(&k.trashed_path) == i.parsing_path)
-                    .cloned()
+                by_key
+                    .get(&i.parsing_path)
+                    .map(|k| (*k).clone())
                     .ok_or_else(|| anyhow::anyhow!("{} is not in the bin", i.parsing_path))
             })
             .collect::<anyhow::Result<_>>()?;
@@ -5858,10 +5863,11 @@ pub mod recycle {
     fn delete_by_keys_in(trash: Option<&Trash>, keys: &[String]) -> anyhow::Result<()> {
         anyhow::ensure!(!keys.is_empty(), "no items to delete");
         let Some(t) = trash else { anyhow::bail!("no trash folder") };
+        let wanted_keys: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
         let wanted: Vec<TrashItem> = t
             .list()?
             .into_iter()
-            .filter(|k| keys.iter().any(|key| parsing_key(&k.trashed_path) == *key))
+            .filter(|k| wanted_keys.contains(parsing_key(&k.trashed_path).as_str()))
             .collect();
         anyhow::ensure!(!wanted.is_empty(), "no item of the bin has that key");
         t.delete(&wanted)?;
@@ -5993,10 +5999,14 @@ pub mod recycle {
     fn drop_in(trash: Option<&Trash>, dir: &Path, bin_paths: &[PathBuf]) -> anyhow::Result<()> {
         let Some(t) = trash else { anyhow::bail!("there is no trash") };
         let listed = t.list()?;
+        let mut by_path: std::collections::HashMap<&Path, &TrashItem> = std::collections::HashMap::new();
+        for i in &listed {
+            by_path.entry(i.trashed_path.as_path()).or_insert(i);
+        }
         let mut failed = None;
         for bin in bin_paths {
             // (asked for each item: the last one restored can have taken the name)
-            let r = listed.iter().find(|i| i.trashed_path == *bin).map(|i| {
+            let r = by_path.get(bin.as_path()).map(|&i| {
                 let name = i.original_path.file_name().unwrap_or(i.trashed_path.file_name().unwrap_or_default());
                 let free = |p: &PathBuf| std::fs::symlink_metadata(p).is_err();
                 let to = Some(dir.join(name)).filter(free).unwrap_or_else(|| {
