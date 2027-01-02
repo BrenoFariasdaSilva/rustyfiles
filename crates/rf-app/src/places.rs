@@ -604,15 +604,27 @@ pub fn note_arrivals(items: &[PathBuf]) {
     }
     let now = ms_of(std::time::SystemTime::now());
     let text = with_arrivals(|list| {
-        list.retain(|(p, _)| !items.contains(p));
-        list.extend(items.iter().map(|p| (p.clone(), now)));
-        list.sort_by(|a, b| b.1.cmp(&a.1));
-        list.truncate(ARRIVALS_KEPT);
+        noted_arrivals(list, items, now);
         serde_json::to_string(list).ok()
     });
     if let (Some(t), Some(p)) = (text, arrivals_file()) {
         let _ = std::fs::write(p, t);
     }
+}
+
+/// [`note_arrivals`] on the list itself. Only the first [`ARRIVALS_KEPT`] incoming items can still be there after the
+/// cut: they all get the same time and the sort is stable, so the ones after them sort behind them. The kept items are
+/// still checked against every incoming item, as one that landed again is noted at its new time even when that copy of
+/// it falls past the cut. Pure.
+fn noted_arrivals(list: &mut Vec<(PathBuf, i64)>, items: &[PathBuf], now: i64) {
+    let incoming: std::collections::HashSet<&PathBuf> = items.iter().collect();
+    list.retain(|(p, _)| !incoming.contains(p));
+    // (a loaded list that is longer than the cut, or out of order, is put right the same way as before)
+    list.sort_by(|a, b| b.1.cmp(&a.1));
+    list.truncate(ARRIVALS_KEPT);
+    list.extend(items.iter().take(ARRIVALS_KEPT).map(|p| (p.clone(), now)));
+    list.sort_by(|a, b| b.1.cmp(&a.1));
+    list.truncate(ARRIVALS_KEPT);
 }
 
 /// The downloads and noted arrivals at or under `sources`, each with the time Home's recent list gives it: what a move of them has to
@@ -678,6 +690,25 @@ mod moved_arrivals_tests {
         let recent = list.clone();
         super::moved_arrivals(&mut list, &recent, &[(p("C:/work/a.pdf"), p("C:/done/a.pdf"))]);
         assert_eq!(list, [(p("C:/done/a.pdf"), 10)]);
+    }
+
+    #[test]
+    fn a_big_copy_notes_only_what_home_can_show() {
+        // same-time kept items first, then the new items in copy order; a kept item that landed
+        // again past the cut is still dropped from its old place
+        let mut list = vec![(p("C:/copy/late.txt"), 30), (p("C:/kept/same.txt"), 30), (p("C:/kept/old.txt"), 10)];
+        let items: Vec<PathBuf> = (0..100).map(|i| p(&format!("C:/copy/{i}.txt"))).chain([p("C:/copy/late.txt")]).collect();
+        super::noted_arrivals(&mut list, &items, 30);
+        assert_eq!(list.len(), super::ARRIVALS_KEPT);
+        assert_eq!(list[0], (p("C:/kept/same.txt"), 30));
+        assert_eq!(list[1], (p("C:/copy/0.txt"), 30));
+        assert!(!list.iter().any(|(path, _)| path == &p("C:/copy/late.txt")));
+        // an over-long loaded list is cut the same way, newest first
+        let mut list: Vec<(PathBuf, i64)> = (0..100).map(|i| (p(&format!("C:/old/{i}.txt")), i)).collect();
+        super::noted_arrivals(&mut list, &[p("C:/copy/new.txt")], 1000);
+        assert_eq!(list.len(), super::ARRIVALS_KEPT);
+        assert_eq!(list[0], (p("C:/copy/new.txt"), 1000));
+        assert_eq!(list[1], (p("C:/old/99.txt"), 99));
     }
 
     #[test]
