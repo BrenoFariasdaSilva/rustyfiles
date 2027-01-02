@@ -535,15 +535,17 @@ fn downloaded_note(p: &Palette) -> AnyElement {
 /// of its own that scrolls sideways under a scrollbar once it is wider than the pane. The Markdown view's table showed neither: a
 /// wide sheet was cut off with no bar ("you can't scroll sideways, and there is no bar for it", where Excel's own preview could),
 /// and it drew grey on grey. `sheet`: a spreadsheet's cells stay on one line, as in Excel; a Word table's cells wrap.
-fn office_text(id: &'static str, text: &str, sheet: bool, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
+fn office_text(id: &'static str, text: &SharedString, sheet: bool, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     if sheet {
         return sheet_view(id, text, p, window, cx);
     }
     let mut col = v_flex().w_full().gap_3();
     // (cut into its pieces once, not at every frame)
-    let blocks = window.use_keyed_state((id, usize::MAX), cx, |_, _| (text.to_string(), std::rc::Rc::new(office_blocks(text))));
-    if blocks.read(cx).0 != text {
-        blocks.update(cx, |b, _| *b = (text.to_string(), std::rc::Rc::new(office_blocks(text))));
+    // The stored clone keeps the text alive, so identity is a safe same-text test: comparing the whole document
+    // every frame read every byte of an unchanged file. A different allocation with the same words reparses once.
+    let blocks = window.use_keyed_state((id, usize::MAX), cx, |_, _| (text.clone(), std::rc::Rc::new(office_blocks(text))));
+    if !std::ptr::eq(blocks.read(cx).0.as_ref(), text.as_ref()) {
+        blocks.update(cx, |b, _| *b = (text.clone(), std::rc::Rc::new(office_blocks(text))));
     }
     let blocks = blocks.read(cx).1.clone();
     for (i, block) in blocks.iter().enumerate() {
@@ -551,7 +553,7 @@ fn office_text(id: &'static str, text: &str, sheet: bool, p: &Palette, window: &
             OfficeBlock::Text(md) => {
                 // (parsed once: this runs at every frame)
                 let doc = window.use_keyed_state((id, i), cx, |_, _| (md.clone(), crate::look::viewers::markdown::parse(md)));
-                if doc.read(cx).0 != *md {
+                if !std::ptr::eq(doc.read(cx).0.as_ref(), md.as_ref()) {
                     doc.update(cx, |d, _| *d = (md.clone(), crate::look::viewers::markdown::parse(md)));
                 }
                 let doc = doc.read(cx).1.clone();
@@ -623,11 +625,11 @@ fn office_sheets(md: &str) -> Vec<OfficeSheet> {
 /// A workbook read by rustyfiles, shown as Excel shows it: its sheets as tabs over one sheet at a time (the user asked for "the
 /// sheets as choices at the top"), the sheet in a box that scrolls both ways, with its two bars always on the box's edges: a bar
 /// under a long table was out of sight until one had scrolled down to its end. The caller gives the height (the box fills it).
-fn sheet_view(id: &'static str, text: &str, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
+fn sheet_view(id: &'static str, text: &SharedString, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     // (read out of the text once, not at every frame)
-    let sheets = window.use_keyed_state((id, usize::MAX), cx, |_, _| (text.to_string(), std::rc::Rc::new(office_sheets(text))));
-    if sheets.read(cx).0 != text {
-        sheets.update(cx, |s, _| *s = (text.to_string(), std::rc::Rc::new(office_sheets(text))));
+    let sheets = window.use_keyed_state((id, usize::MAX), cx, |_, _| (text.clone(), std::rc::Rc::new(office_sheets(text))));
+    if !std::ptr::eq(sheets.read(cx).0.as_ref(), text.as_ref()) {
+        sheets.update(cx, |s, _| *s = (text.clone(), std::rc::Rc::new(office_sheets(text))));
     }
     let sheets = sheets.read(cx).1.clone();
     // which tab is chosen, for which workbook (a cheap print of the text: its length and its start), so another file opens on its
@@ -744,7 +746,7 @@ fn office_grid(rows: &[Vec<String>], sheet: bool, p: &Palette) -> impl IntoEleme
 /// A piece of the Markdown `rf_win::docs` makes of an Office file: prose, or a table's rows (head first) with its cells unescaped.
 #[derive(Debug, PartialEq)]
 enum OfficeBlock {
-    Text(String),
+    Text(std::rc::Rc<str>),
     Table(Vec<Vec<String>>),
 }
 
@@ -764,7 +766,7 @@ fn office_blocks(md: &str) -> Vec<OfficeBlock> {
                 rows.push(table_cells(n));
             }
             if !text.trim().is_empty() {
-                out.push(OfficeBlock::Text(std::mem::take(&mut text)));
+                out.push(OfficeBlock::Text(std::mem::take(&mut text).into()));
             }
             text.clear();
             out.push(OfficeBlock::Table(rows));
@@ -774,7 +776,7 @@ fn office_blocks(md: &str) -> Vec<OfficeBlock> {
         }
     }
     if !text.trim().is_empty() {
-        out.push(OfficeBlock::Text(text));
+        out.push(OfficeBlock::Text(text.into()));
     }
     out
 }
