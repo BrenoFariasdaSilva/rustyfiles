@@ -125,7 +125,7 @@ struct Ui {
     /// Cached result of [`collect`] keyed by `(lang, settings::changes(), addons::CHANGES)` so search/filter renders avoid
     /// rebuilding all settings pages on every hover, scroll, or keystroke.
     /// Kept for [`COLLECTED_FOR`] at most: a few rows come from elsewhere (the terminal's profiles, the key bindings).
-    collected_cache: Option<((Lang, u64, u64), std::time::Instant, Vec<Found>)>,
+    collected_cache: Option<((Lang, u64, u64), std::time::Instant, std::rc::Rc<Vec<Found>>)>,
     /// The title of the row a `--settings=…#id` link named ([`open_link`]), marked at the next draw: the mark needs the window, which
     /// the link, coming from another process or the command line, does not have.
     link: Option<String>,
@@ -145,8 +145,8 @@ impl Global for Ui {}
 /// The settings searched, folded once (`settings_search::Index`), and what they were made from.
 struct Searched {
     lang: Lang,
-    /// Every setting the pages gave, as collected (what says whether the index still holds).
-    collected: Vec<Found>,
+    /// Every setting the pages gave, as collected (the same shared list says whether the index still holds).
+    collected: std::rc::Rc<Vec<Found>>,
     /// The settings searched: each once, and only those of a page this system shows.
     kept: Vec<Found>,
     index: crate::settings_search::Index,
@@ -518,13 +518,14 @@ fn ranked_in(kept: &[Found], index: &crate::settings_search::Index, query: &str)
 /// [`ranked_in`] over the settings the pages gave, folded again only when they or the language changed since the last search
 /// (the window is drawn again on every hover while results are shown; folding every setting and its page's words each time was
 /// work for nothing: review of M11).
-fn ranked_kept(all: &[Found], query: &str, cx: &mut App) -> Vec<(Found, crate::settings_search::Hit)> {
+fn ranked_kept(all: &std::rc::Rc<Vec<Found>>, query: &str, cx: &mut App) -> Vec<(Found, crate::settings_search::Hit)> {
     let lang = crate::i18n::active();
     let u = ui(cx);
-    if !u.searched.as_ref().is_some_and(|s| s.lang == lang && s.collected == all) {
+    // The same shared list, not a deep comparison of every row on every frame.
+    if !u.searched.as_ref().is_some_and(|s| s.lang == lang && std::rc::Rc::ptr_eq(&s.collected, all)) {
         let kept = kept(all);
         let index = index_of(&kept);
-        u.searched = Some(Searched { lang, collected: all.to_vec(), kept, index });
+        u.searched = Some(Searched { lang, collected: all.clone(), kept, index });
     }
     u.searched.as_ref().map(|s| ranked_in(&s.kept, &s.index, query)).unwrap_or_default()
 }
@@ -690,7 +691,7 @@ fn no_results(p: &Palette, s: &Settings, all: &[Found], query: &str) -> Vec<AnyE
 }
 
 /// Cached [`collect`]: rebuilds all settings pages only when the language, settings, or installed add-ons changed.
-fn collect_cached(p: &Palette, s: &Settings, cx: &mut App) -> Vec<Found> {
+fn collect_cached(p: &Palette, s: &Settings, cx: &mut App) -> std::rc::Rc<Vec<Found>> {
     let key = (crate::i18n::active(), crate::settings::changes(), crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed));
     if let Some((cached_key, at, cached)) = &ui(cx).collected_cache
         && *cached_key == key
@@ -698,7 +699,7 @@ fn collect_cached(p: &Palette, s: &Settings, cx: &mut App) -> Vec<Found> {
     {
         return cached.clone();
     }
-    let all = collect(p, s, cx);
+    let all = std::rc::Rc::new(collect(p, s, cx));
     ui(cx).collected_cache = Some((key, std::time::Instant::now(), all.clone()));
     all
 }
