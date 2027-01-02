@@ -1196,7 +1196,11 @@ pub mod drives {
         let hidden = hidden();
         list_drives().into_iter().filter(|d| letter_bit(d.letter).is_none_or(|b| hidden & b == 0)).collect()
     }
-    pub fn letter_present(letter: char) -> bool { list_drives().iter().any(|d| d.letter.eq_ignore_ascii_case(&letter)) }
+    pub fn letter_present(letter: char) -> bool {
+        // from the drive mask, whose fingerprint already caches the scan: asking per letter
+        // used to scan every drive once per letter, up to 26 full scans per sidebar refresh
+        letter_bit(letter).is_some_and(|bit| drive_mask() & bit != 0)
+    }
 
     /// The mounted and mountable volumes (crate::devices: sysfs, udev and mountinfo).
     pub fn list_drives() -> Vec<Drive> { crate::devices::drives().into_iter().map(|(d, _)| d).collect() }
