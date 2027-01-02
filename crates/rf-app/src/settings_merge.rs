@@ -433,6 +433,33 @@ mod tests {
     }
 
     #[test]
+    fn a_late_save_keeps_the_pins_written_when_repairing_settings() {
+        // A separate process gives the save queue and the settings file their own starting state (#3).
+        let Ok(parent) = std::env::var("RF_TEST_PIN_REPAIR") else {
+            let path = scratch("pin-repair");
+            let dir = path.parent().unwrap();
+            std::fs::write(&path, "broken = [").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "settings_merge::tests::a_late_save_keeps_the_pins_written_when_repairing_settings"])
+                .env("RUSTYFILES_CONFIG_DIR", dir).env("RF_TEST_PIN_REPAIR", std::process::id().to_string()).status().unwrap();
+            assert!(status.success());
+            let saved = table(&std::fs::read_to_string(&path).unwrap());
+            assert_eq!(saved["pinned"], table("pinned = ['New']")["pinned"]);
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rf-merge-pin-repair-{}", parent.parse::<u32>().unwrap()));
+        assert_eq!(crate::settings::app_dir(), Some(dir));
+        let mut newer = crate::settings::Settings::default();
+        newer.pinned = Some(vec!["New".into()]);
+        newer.pin_epoch = crate::settings::next_pin_epoch();
+        newer.save();
+        let mut stale = crate::settings::Settings::default();
+        stale.pinned = Some(vec!["Old".into()]);
+        stale.save();
+    }
+
+    #[test]
     fn retry_reads_the_other_writers_order_and_checks_it_again_on_save() {
         let path = scratch("retry-pins");
         let read = || super::pins_for_review(&path, true);
