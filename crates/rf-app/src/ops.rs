@@ -533,6 +533,7 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
     }
     // deepest first: a folder is empty once its children are gone
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    let mut left = None;
     for d in dirs {
         if stopped() {
             return Ok(false);
@@ -540,10 +541,14 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         match std::fs::remove_dir(exact(&d)) {
             Ok(()) => rec.removed.push(d),
             // already gone is the state flatten wanted; anything else, a folder that is
-            // not empty above all, is a failure and not a finished flatten
+            // not empty above all, is a failure and not a finished flatten (told once the other
+            // emptied folders are gone too)
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => left = left.or(Some(e)),
         }
+    }
+    if let Some(e) = left {
+        return Err(e.into());
     }
     (t.on_progress)(total, total, None);
     Ok(true)
