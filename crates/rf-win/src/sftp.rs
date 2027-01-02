@@ -304,12 +304,18 @@ fn expand_ssh_path(raw: &str, home: Option<&Path>) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+/// `HostName %h.example.com`: `%h` is the name that was typed, `%%` a percent sign, as in OpenSSH.
+fn expand_host_name(raw: &str, alias: &str) -> String {
+    raw.split("%%").map(|part| part.replace("%h", alias)).collect::<Vec<_>>().join("%")
+}
+
 /// Reads HostName, User, Port, and IdentityFile for `alias` from an OpenSSH config file (issue 3712).
 /// Follows OpenSSH's first-value-wins rule for HostName, User, and Port.
 fn parse_ssh_config(text: &str, alias: &str, home: Option<&Path>) -> SshConfig {
     let mut cfg = SshConfig::default();
     let mut active = true;
-    for line in text.lines() {
+    // (Notepad's "UTF-8 with BOM" puts a mark before the first `Host`: unread, that block would count for every server)
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -330,7 +336,7 @@ fn parse_ssh_config(text: &str, alias: &str, home: Option<&Path>) -> SshConfig {
             continue;
         }
         if key.eq_ignore_ascii_case("hostname") && cfg.host_name.is_none() {
-            cfg.host_name = Some(val.trim_matches('"').to_string());
+            cfg.host_name = Some(expand_host_name(val.trim_matches('"'), alias));
         } else if key.eq_ignore_ascii_case("user") && cfg.user.is_none() {
             cfg.user = Some(val.trim_matches('"').to_string());
         } else if key.eq_ignore_ascii_case("port") && cfg.port.is_none() {
@@ -979,6 +985,15 @@ async fn put(sftp: &SftpSession, local: &Path, remote: String) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ssh_config_with_a_byte_order_mark_and_a_name_pattern_is_read_as_openssh_reads_it() {
+        let text = "\u{feff}Host work\n  HostName %h.example.com\n  User ada\n";
+        assert_eq!(parse_ssh_config(text, "work", None).host_name.as_deref(), Some("work.example.com"));
+        let other = parse_ssh_config(text, "elsewhere", None);
+        assert!(other.host_name.is_none() && other.user.is_none(), "the first block is not for every server");
+        assert_eq!(expand_host_name("a%%h", "x"), "a%h");
+    }
 
     #[test]
     fn a_time_sftp_cannot_carry_is_not_sent() {
