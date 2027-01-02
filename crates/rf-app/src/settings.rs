@@ -2958,7 +2958,7 @@ impl Settings {
         // (the baseline moves to what we hold once the save went through or needed no write; a save that did not happen keeps it, so the
         // next one carries the same changes again)
         let saved = crate::settings_merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
-        if matches!(saved, crate::settings_merge::Saved::Wrote | crate::settings_merge::Saved::Nothing) {
+        if matches!(saved, crate::settings_merge::Saved::Wrote | crate::settings_merge::Saved::ReplacedBroken | crate::settings_merge::Saved::Nothing) {
             *epoch = (*epoch).max(self.pin_epoch);
         }
     }

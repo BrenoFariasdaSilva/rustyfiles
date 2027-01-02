@@ -157,6 +157,7 @@ private struct PinReview: View {
             }
             let snapshot = Pins.stored
             original = snapshot
+            preserve = AppSettings.preservePinOrder
             working = true
             selection = nil
             error = ""
