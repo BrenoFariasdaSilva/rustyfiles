@@ -1781,6 +1781,8 @@ pub(crate) fn page(p: &Palette, s: &Settings, size_slider: Option<AnyElement>, s
     let mut opacity_slider = opacity_slider;
     // (the file as a table once for the page: every row's Modified bar compares its field with the default)
     let changes = Changes::of(s);
+    // (the defaults once for the page: every row's menu names its default in words)
+    let default = Settings::default();
     // (the HyperTask add-on's row is drawn on its own page, `rows_of`)
     for (sec, rows) in grouped(&entries()).into_iter().filter(|(sec, _)| !matches!(sec, Section::HyperTask | Section::Keys)) {
         crate::settings_view::part_at(out.len(), sec.sub());
@@ -1808,7 +1810,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, size_slider: Option<AnyElement>, s
             } else {
                 None
             };
-            out.push(row(p, s, &e, slider, shell_holds_dock, &changes));
+            out.push(row(p, s, &e, slider, shell_holds_dock, &changes, &default));
             if e.field == "dock_size"
                 && let Some(card) = side_card.take()
             {
@@ -1854,7 +1856,8 @@ pub(crate) fn page(p: &Palette, s: &Settings, size_slider: Option<AnyElement>, s
 pub(crate) fn rows_of(p: &Palette, s: &Settings, sec: Section) -> Vec<AnyElement> {
     let held = shell_holds_dock_on();
     let changes = Changes::of(s);
-    entries().iter().filter(|e| e.section == sec).map(|e| row(p, s, e, None, held, &changes)).collect()
+    let default = Settings::default();
+    entries().iter().filter(|e| e.section == sec).map(|e| row(p, s, e, None, held, &changes, &default)).collect()
 }
 
 /// Whether a running Dock draws HyperGlass with these settings (its islands are glass): what the Glass page asks before it dims the
@@ -1874,7 +1877,7 @@ fn row_state(e: &Entry, s: &Settings, shell_holds_dock: bool) -> RowState {
     if shell_holds_dock && e.field == "dock_enabled" { RowState::Inert } else { e.state(s) }
 }
 
-fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_holds_dock: bool, changes: &Changes) -> AnyElement {
+fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_holds_dock: bool, changes: &Changes, default: &Settings) -> AnyElement {
     let state = row_state(e, s, shell_holds_dock);
     let desc: Option<String> = match e.control {
         Control::City(get, _) => Some(city_line(get(s), s.dock_weather_location)),
@@ -1926,7 +1929,7 @@ fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_h
         dimmed(body, state)
     };
     let held = shell_holds_dock && e.field == "dock_enabled";
-    let menu = row_menu(e, held);
+    let menu = row_menu(e, held, default);
     let changed = changes.any(&menu.fields);
     card_for(p, menu, changed, body)
         // (tokume_, Discord 2026-12-07: switched on to make a 4K screen's dock bigger, which is the size slider's job)
@@ -1995,7 +1998,7 @@ fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_h
 
 /// What the row's … menu and Modified bar know of an entry (design 4.3, step M9): its one field, where it is, its default in words,
 /// and its reset through its own setter. `held`: the Dock switch while rustyfiles is the shell, which nothing here may turn off.
-fn row_menu(e: &Entry, held: bool) -> RowMenu {
+fn row_menu(e: &Entry, held: bool, default: &Settings) -> RowMenu {
     // (every part as the page shows it: the title is translated already, see `RowMenu::path`)
     let mut path = vec![t!("Ayarlar")];
     path.extend(crate::settings_view::path_sources(e.section.sub()).into_iter().map(crate::i18n::t));
@@ -2007,7 +2010,7 @@ fn row_menu(e: &Entry, held: bool) -> RowMenu {
         // merged choices read two each)
         fields: row_fields(e),
         path,
-        default: value_words(e, &Settings::default()),
+        default: value_words(e, default),
         reset: (!held).then(|| std::rc::Rc::new(move |s: &mut Settings| reset_entry(&entry, s)) as std::rc::Rc<dyn Fn(&mut Settings)>),
     }
 }
@@ -2022,7 +2025,7 @@ pub(crate) fn changed_rows(s: &Settings) -> Vec<(&'static str, Option<String>, O
     let mut listed: Vec<&'static str> = Vec::new();
     let mut out = Vec::new();
     for e in &entries() {
-        let fields = row_menu(e, false).fields;
+        let fields = row_menu(e, false, &d).fields;
         if !changes.any(&fields) || fields.iter().all(|f| listed.contains(f)) {
             continue;
         }
@@ -3207,7 +3210,7 @@ mod tests {
     #[test]
     fn a_changed_setting_marks_its_own_row_and_its_reset_puts_back_only_that_row() {
         let all = entries();
-        let fields = |e: &Entry| row_menu(e, false).fields;
+        let fields = |e: &Entry| row_menu(e, false, &Settings::default()).fields;
         let unchanged = Changes::of(&Settings::default());
         assert!(all.iter().all(|e| !unchanged.any(&fields(e))), "no row is marked with the default settings");
         for e in &all {
@@ -3245,7 +3248,7 @@ mod tests {
         let all = entries();
         let mut count: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for e in &all {
-            for f in row_menu(e, false).fields {
+            for f in row_menu(e, false, &Settings::default()).fields {
                 *count.entry(f).or_default() += 1;
             }
         }
@@ -3270,15 +3273,15 @@ mod tests {
         while_turkish(|| {
             let all = entries();
             let find = |f: &str| *all.iter().find(|e| e.field == f).unwrap();
-            let autohide = row_menu(&find("dock_autohide"), false);
+            let autohide = row_menu(&find("dock_autohide"), false, &Settings::default());
             assert_eq!(autohide.fields, ["dock_autohide"]);
-            assert_eq!(row_menu(&find("dock_backdrop_always"), false).fields, ["dock_backdrop_always", "dock_maximized_backdrop", "dock_unified"]);
+            assert_eq!(row_menu(&find("dock_backdrop_always"), false, &Settings::default()).fields, ["dock_backdrop_always", "dock_maximized_backdrop", "dock_unified"]);
             assert_eq!(autohide.default.as_deref(), Some("Kapalı"));
             assert_eq!(reset_label(autohide.default.as_deref()), "Varsayılana döndür (Kapalı)");
             assert_eq!(changed_tip(autohide.default.as_deref()), "Değiştirildi · varsayılan: Kapalı");
             assert!(autohide.reset.is_some());
-            assert!(row_menu(&find("dock_enabled"), true).reset.is_none(), "the shell holds the Dock on: no reset turns it off");
-            assert!(row_menu(&find("dock_enabled"), false).reset.is_some());
+            assert!(row_menu(&find("dock_enabled"), true, &Settings::default()).reset.is_none(), "the shell holds the Dock on: no reset turns it off");
+            assert!(row_menu(&find("dock_enabled"), false, &Settings::default()).reset.is_some());
             assert_eq!(value_words(&find("dock_backdrop_always"), &Settings::default()).as_deref(), Some("Üç ada"));
             assert_eq!(value_words(&find("dock_weather_city"), &Settings::default()), None);
             assert_eq!(autohide.path.first(), Some(&"Ayarlar"));
@@ -3286,7 +3289,7 @@ mod tests {
             assert!(path_words(&autohide.path, false).starts_with("Ayarlar › "));
             let en: HashSet<&str> = crate::i18n_en::EN.iter().map(|(k, _)| *k).collect();
             for e in &all {
-                for part in row_menu(e, false).path {
+                for part in row_menu(e, false, &Settings::default()).path {
                     assert!(en.contains(part), "no English for {part:?} in the path of {}", e.field);
                 }
             }
@@ -3301,7 +3304,7 @@ mod tests {
     #[test]
     fn the_path_in_english_is_the_same_from_every_language() {
         use crate::i18n::Lang;
-        let paths = |english: bool| -> Vec<String> { entries().iter().map(|e| path_words(&row_menu(e, false).path, english)).collect() };
+        let paths = |english: bool| -> Vec<String> { entries().iter().map(|e| path_words(&row_menu(e, false, &Settings::default()).path, english)).collect() };
         // (the language a test sets is its own thread's, so this does not reach the tests that read Turkish)
         crate::i18n::set(Lang::En);
         let english = paths(false);
