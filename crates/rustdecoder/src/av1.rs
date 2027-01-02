@@ -1377,14 +1377,14 @@ impl Parser {
         let Some(seq) = self.seq.as_ref() else { return };
         if h.show_existing_frame {
             if h.frame_type == KEY_FRAME {
-                let s = self.slots[h.frame_to_show as usize].clone();
-                for slot in self.slots.iter_mut() {
-                    *slot = s.clone();
+                let mut s = Some(self.slots[h.frame_to_show as usize].clone());
+                for (i, slot) in self.slots.iter_mut().enumerate() {
+                    *slot = if i == 7 { s.take().unwrap() } else { s.as_ref().unwrap().clone() };
                 }
             }
             return;
         }
-        let st = SlotState {
+        let mut st = Some(SlotState {
             valid: true,
             frame_id: self.current_frame_id,
             upscaled_width: h.upscaled_width,
@@ -1402,10 +1402,12 @@ impl Parser {
             film_grain: h.film_grain.clone(),
             showable: h.showable_frame,
             bit_depth: seq.bit_depth,
-        };
+        });
+        // moved into the last refreshed slot, cloned only for the ones before it
+        let last = (0..8).rev().find(|&i| h.refresh_frame_flags >> i & 1 != 0);
         for i in 0..8 {
             if h.refresh_frame_flags >> i & 1 != 0 {
-                self.slots[i] = st.clone();
+                self.slots[i] = if Some(i) == last { st.take().unwrap() } else { st.as_ref().unwrap().clone() };
             }
         }
     }
