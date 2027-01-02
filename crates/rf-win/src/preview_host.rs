@@ -602,7 +602,8 @@ pub fn mf_decodes(codec: &str) -> bool {
             windows::Win32::System::Com::CoTaskMemFree(Some(list as *const _));
             n > 0
         };
-        if let Ok(mut kept) = KEPT.lock() {
+        // (a "no" is not kept: a codec installed a moment ago has to work at the next open)
+        if answer && let Ok(mut kept) = KEPT.lock() {
             kept[bucket] = Some((std::time::Instant::now(), answer));
         }
         answer

@@ -139,7 +139,8 @@ pub fn owner_of(hwnd: isize) -> Owner {
     }
     let program = path.as_deref().and_then(|p| PathBuf::from(p).file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
     let owner = Owner { class, program, path, pid, own_process: pid != 0 && pid == unsafe { GetCurrentProcessId() } };
-    if pid != 0
+    // (one whose program could not be read is not kept: it is asked again, not taken for somebody else's for good)
+    if owner.path.is_some()
         && let Ok(mut last) = LAST.lock()
     {
         *last = Some((hwnd, pid, owner.clone()));
