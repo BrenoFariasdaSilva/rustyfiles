@@ -79,11 +79,17 @@ impl Lang {
     /// languages are included as opt-in choices now that GPUI draws RTL glyph runs right to left
     /// (issue 2481, discussion 4246); the layout itself is still left to right.
     pub fn all() -> Vec<Lang> {
-        let mut v = vec![Lang::Tr, Lang::En];
-        let mut others: Vec<Lang> = (0..LOCALE_CODES.len() as u16).map(Lang::Other).collect();
-        others.sort_by_key(|l| l.native_name().to_lowercase());
-        v.extend(others);
-        v
+        // The list never changes during a run, but the language page asks for it on every
+        // render, and sorting it lowercases every native name again each time.
+        static ALL: OnceLock<Vec<Lang>> = OnceLock::new();
+        ALL.get_or_init(|| {
+            let mut v = vec![Lang::Tr, Lang::En];
+            let mut others: Vec<Lang> = (0..LOCALE_CODES.len() as u16).map(Lang::Other).collect();
+            others.sort_by_key(|l| l.native_name().to_lowercase());
+            v.extend(others);
+            v
+        })
+        .clone()
     }
 }
 
