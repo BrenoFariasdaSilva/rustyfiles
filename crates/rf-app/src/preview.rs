@@ -377,9 +377,11 @@ fn left_at(position: f64, duration: f64) -> Option<f64> {
     (duration > 0.0 && position >= EDGE && position < duration - EDGE).then_some(position)
 }
 
-/// A closing window (or tab) must not leave audio playing: the app can stay in the tray.
+/// A closing window (or tab) must not leave audio playing: the app can stay in the tray. Nor a folder being measured: a file dialog
+/// closed with C: selected went on reading the whole drive for 25 minutes.
 impl Drop for Preview {
     fn drop(&mut self) {
+        self.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         if self.host.take().is_some() || self.player.as_ref().is_some_and(|p| p.in_host()) {
             rf_win::preview_host::detach_for_hide();
             rf_win::sta::run_preview(|_| rf_win::preview_host::hide());
