@@ -308,43 +308,54 @@ impl CollisionFilter {
     /// `order` is its position in the archive listing (needed for identical-name duplicates);
     /// formats that are not preflighted pass `None` and only use the name-based sets.
     pub(crate) fn admits(&self, rel: &Path, is_dir: bool, order: Option<usize>) -> bool {
-        if !self.skip_dirs.is_empty() {
-            // strict ancestors only; the entry's own key is checked below
-            let parts: Vec<_> = rel.components().collect();
-            let mut anc = String::new();
-            for (i, part) in parts.iter().enumerate() {
-                if i + 1 == parts.len() {
-                    break;
-                }
-                if i > 0 {
-                    anc.push('/');
-                }
-                anc.push_str(&part.as_os_str().to_string_lossy());
-                // `skip_dirs` holds the same keys `plan` made: folded on a case-insensitive
-                // destination, exact spelling on a case-sensitive one (issue 5103).
-                let dropped = if self.case_insensitive {
-                    self.skip_dirs.contains(&anc.to_lowercase())
-                } else {
-                    self.skip_dirs.contains(anc.as_str())
-                };
-                if dropped {
-                    return false;
-                }
-            }
-        }
-        let key = member_key(rel, is_dir);
-        if self.skip.contains(&key) {
-            return false;
+        // The common extraction skips nothing, so no member needs a key built for it.
+        if self.skip.is_empty() && self.skip_dirs.is_empty() && self.skip_orders.is_empty() {
+            return true;
         }
         if order.is_some_and(|o| self.skip_orders.contains(&o)) {
             return false;
         }
-        true
+        if !self.skip_dirs.is_empty() {
+            // strict ancestors only; the entry's own key is checked below
+            let mut parts = rel.components().peekable();
+            let mut anc = String::with_capacity(rel.as_os_str().len());
+            while let Some(part) = parts.next() {
+                if parts.peek().is_none() {
+                    break;
+                }
+                if !anc.is_empty() {
+                    anc.push('/');
+                }
+                let name = part.as_os_str().to_string_lossy();
+                // `skip_dirs` holds the same keys `plan` made: folded on a case-insensitive
+                // destination, exact spelling on a case-sensitive one (issue 5103). Folding
+                // each folder once as it is added gives the same key as folding the whole
+                // ancestor path again at every level.
+                if self.case_insensitive && name.is_ascii() {
+                    anc.extend(name.bytes().map(|b| b.to_ascii_lowercase() as char));
+                } else if self.case_insensitive {
+                    anc.push_str(&name.to_lowercase());
+                } else {
+                    anc.push_str(&name);
+                }
+                if self.skip_dirs.contains(anc.as_str()) {
+                    return false;
+                }
+            }
+        }
+        self.skip.is_empty() || !self.skip.contains(&member_key(rel, is_dir))
     }
 }
 
 fn member_key(rel: &Path, is_dir: bool) -> MemberKey {
-    (rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"), is_dir)
+    let mut key = String::with_capacity(rel.as_os_str().len());
+    for part in rel.components() {
+        if !key.is_empty() {
+            key.push('/');
+        }
+        key.push_str(&part.as_os_str().to_string_lossy());
+    }
+    (key, is_dir)
 }
 
 #[cfg(test)]
@@ -657,5 +668,33 @@ mod tests {
             let filter = CollisionFilter::for_choice(&conflicts, choice, true);
             assert!(!filter.file_yields_name(Path::new("Foo")), "{choice:?}");
         }
+    }
+
+    #[test]
+    fn a_filter_that_skips_nothing_admits_every_member_and_a_skipped_folder_still_skips_its_files() {
+        let empty = CollisionFilter::default();
+        for (order, p, dir) in [(0, "photos/a.jpg", false), (1, "photos/", true), (2, "readme.txt", false)] {
+            assert!(admits_at(&empty, order, p, dir), "{p}");
+        }
+
+        // Identical names skip by archive order alone, with no name or folder sets to consult.
+        let entries = [ent("same.txt", false), ent("same.txt", false)];
+        let conflicts = plan(&entries, true);
+        let first = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepFirst, true);
+        assert!(admits_at(&first, 0, "same.txt", false));
+        assert!(!admits_at(&first, 1, "same.txt", false));
+
+        // Every file under the dropped folder leaves, however it spells the folder; the
+        // folder beside it keeps its files. The Greek folder pins the folded ancestor key:
+        // its last letter folds differently at the end of a name than inside one.
+        let entries = [ent("Archive/Dropped", false), ent("Archive/Dropped/a.txt", false), ent("ΟΣ", false), ent("ΟΣ/b.txt", false)];
+        let conflicts = plan(&entries, true);
+        let keep_files = CollisionFilter::for_choice(&conflicts, CollisionChoice::KeepFirst, true);
+        for i in 0..100 {
+            assert!(!admits(&keep_files, &format!("archive/DROPPED/deep/file{i}.txt"), false), "file{i}");
+            assert!(admits(&keep_files, &format!("archive/kept/file{i}.txt"), false), "file{i}");
+        }
+        assert!(!admits(&keep_files, "ΟΣ/deep/b.txt", false));
+        assert!(admits(&keep_files, "ΟΣΑ/b.txt", false));
     }
 }
