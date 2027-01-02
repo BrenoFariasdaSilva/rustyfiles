@@ -254,16 +254,23 @@ pub struct NavTree {
 pub fn norm(p: &Path) -> String {
     let s = p.to_string_lossy();
     if cfg!(target_os = "linux") && s.starts_with('/') {
-        return s.replace('/', "\\").trim_end_matches('\\').to_string();
+        let mut out: String = s.chars().map(|c| if c == '/' { '\\' } else { c }).collect();
+        let keep = out.trim_end_matches('\\').len();
+        out.truncate(keep);
+        return out;
     }
     let s = s.strip_prefix(r"\\?\").filter(|r| !r.starts_with("UNC\\")).unwrap_or(&s);
-    let t = s.replace('/', "\\").to_lowercase();
-    let t = t.trim_end_matches('\\');
-    if t.len() == 2 && t.ends_with(':') {
-        format!("{t}\\")
+    let mut t = if s.is_ascii() {
+        String::from_utf8(s.bytes().map(|b| if b == b'/' { b'\\' } else { b.to_ascii_lowercase() }).collect()).unwrap_or_default()
     } else {
-        t.to_string()
+        s.replace('/', "\\").to_lowercase()
+    };
+    let keep = t.trim_end_matches('\\').len();
+    t.truncate(keep);
+    if t.len() == 2 && t.ends_with(':') {
+        t.push('\\');
     }
+    t
 }
 
 /// A name in the folder whose key is `parent_key`, as [`norm`] writes it. (Of the keys, only those of a Linux disk are empty,
