@@ -491,6 +491,17 @@ fn windows_folder(windows_icons: bool, replaced: bool) -> bool {
     windows_icons && !replaced
 }
 
+/// The profile folder root when shown in the Folders tree, or `None` when `sidebar_tree_hide_profile` hides it (discussions 518, 7601). Pure.
+fn profile_root(home: Option<&Path>, hide_profile: bool) -> Option<RootSpec> {
+    let home = home.filter(|_| !hide_profile)?;
+    Some(RootSpec { label: rf_core::history::display_name(home), path: home.to_path_buf(), kind: RootKind::Profile })
+}
+
+/// Whether the user profile root was added or removed between two root lists. Pure.
+fn profile_root_changed(old: &[(PathBuf, String, RootKind)], new: &[(PathBuf, String, RootKind)]) -> bool {
+    old.iter().any(|(_, _, k)| *k == RootKind::Profile) != new.iter().any(|(_, _, k)| *k == RootKind::Profile)
+}
+
 /// Freedesktop names for tree roots, so a drive row is a disk or a CD rather than a folder.
 fn root_icon_names(kind: RootKind) -> &'static [&'static str] {
     match kind {
@@ -516,7 +527,10 @@ impl SidebarTree {
         // drives come and go: the roots follow the sidebar's own list of places
         let sub = cx.observe(&places, |t, _, cx| t.refresh_roots(cx));
         let tags_sub = cx.observe_global::<crate::tags::Tags>(|_, cx| cx.notify());
-        let theme_sub = cx.observe_global::<crate::settings::Settings>(|_, cx| cx.notify());
+        let theme_sub = cx.observe_global::<crate::settings::Settings>(|t, cx| {
+            t.refresh_roots(cx);
+            cx.notify();
+        });
         let mut this = Self {
             model: NavTree::new(),
             places,
@@ -562,7 +576,7 @@ impl SidebarTree {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    /// The profile folder first, then the drives, as the sidebar's places have them.
+    /// The profile folder first (unless hidden by `sidebar_tree_hide_profile`), then the drives, as the sidebar's places have them.
     fn refresh_roots(&mut self, cx: &mut Context<Self>) {
         if let Some(pin) = self.pin.clone() {
             if self.model.root_count() == 0 {
@@ -572,13 +586,14 @@ impl SidebarTree {
             }
             return;
         }
+        let hide_profile = cx.global::<crate::settings::Settings>().sidebar_tree_hide_profile;
         let places = self.places.read(cx);
         if !places.loaded {
             return;
         }
         let mut specs = Vec::new();
-        if let Some(home) = self.home.clone() {
-            specs.push(RootSpec { label: rf_core::history::display_name(&home), path: home, kind: RootKind::Profile });
+        if let Some(root) = profile_root(self.home.as_deref(), hide_profile) {
+            specs.push(root);
         }
         for d in &places.drives {
             // (an external hard disk is a fixed disk to Windows; it gets the eject button all the same, discussion 762)
@@ -590,6 +605,11 @@ impl SidebarTree {
             // (the drives' space may be another)
             cx.notify();
             return;
+        }
+        // toggling `sidebar_tree_hide_profile` adds or removes the profile root: clear the cached follow target so the next sync
+        // re-marks the open folder under its remaining root (discussions 518, 7601)
+        if profile_root_changed(&self.last_roots, &key) {
+            self.followed = None;
         }
         self.last_roots = key;
         let reqs = self.model.set_roots(specs, self.now());
@@ -2026,6 +2046,54 @@ mod tests {
         assert!(!follows(&s, r"D:\Missing"));
         s.sidebar_tree_follow = false;
         assert!(!follows(&s, r"Y:\Studio\Atlas\Design"));
+    }
+
+    /// Discussions 518 and 7601: the user profile root is omitted from the Folders tree when `sidebar_tree_hide_profile` is on,
+    /// and toggling it invalidates the cached follow target so an open folder inside the profile re-attaches under its drive.
+    #[test]
+    fn folder_tree_omits_profile_root_when_hidden() {
+        use super::{DirItem, profile_root, profile_root_changed};
+        use std::path::Path;
+        let home = Path::new(r"C:\Users\Alice");
+        let shown = profile_root(Some(home), false).expect("profile root when shown");
+        assert_eq!(shown.kind, RootKind::Profile);
+        assert_eq!(shown.path, home);
+        assert!(profile_root(Some(home), true).is_none(), "profile root must be omitted when hidden");
+        assert!(profile_root(None, false).is_none());
+
+        let with_profile = vec![(home.to_path_buf(), "Alice".into(), RootKind::Profile), (PathBuf::from(r"C:\"), "C:".into(), RootKind::Fixed)];
+        let drives_only = vec![(PathBuf::from(r"C:\"), "C:".into(), RootKind::Fixed)];
+        let two_drives = vec![(PathBuf::from(r"C:\"), "C:".into(), RootKind::Fixed), (PathBuf::from(r"D:\"), "D:".into(), RootKind::Fixed)];
+        assert!(profile_root_changed(&with_profile, &drives_only), "hiding the profile root must re-follow");
+        assert!(profile_root_changed(&drives_only, &with_profile), "showing the profile root again must re-follow");
+        assert!(!profile_root_changed(&drives_only, &two_drives), "adding a drive must not force a re-follow");
+
+        let dir = |name: &str| DirItem { name: name.into(), label: None, hidden: false, system: false, own_icon: false, leaf: false };
+        let mut tree = NavTree::new();
+        tree.set_roots(vec![shown, RootSpec { path: PathBuf::from(r"C:\"), label: "C:".into(), kind: RootKind::Fixed }], 0);
+        let reqs = tree.follow(Some(Path::new(r"C:\Users\Alice\Desktop")), 1, true);
+        for r in reqs {
+            tree.apply_listing(&r, Ok(vec![dir("Desktop")]), 2);
+        }
+        assert!(tree.marked_row().is_some_and(|(_, own)| own), "marked on its own row under the profile root while shown");
+
+        tree.set_roots(vec![RootSpec { path: PathBuf::from(r"C:\"), label: "C:".into(), kind: RootKind::Fixed }], 3);
+        assert_eq!(tree.marked_row(), Some((0, false)), "dropping the profile root leaves only the collapsed drive marked until re-follow");
+        let mut reqs = tree.follow(Some(Path::new(r"C:\Users\Alice\Desktop")), 4, true);
+        while !reqs.is_empty() {
+            let mut next = Vec::new();
+            for r in reqs {
+                let kids = match r.path.to_string_lossy().as_ref() {
+                    r"C:\" => vec![dir("Users")],
+                    r"C:\Users" => vec![dir("Alice")],
+                    r"C:\Users\Alice" => vec![dir("Desktop")],
+                    _ => Vec::new(),
+                };
+                next.extend(tree.apply_listing(&r, Ok(kids), 5));
+            }
+            reqs = next;
+        }
+        assert!(tree.marked_row().is_some_and(|(_, own)| own), "re-following locates the folder under C:\\ once the profile root is hidden");
     }
 
     fn scratch(name: &str) -> PathBuf {

@@ -2372,6 +2372,8 @@ pub struct Settings {
     pub sidebar_tree_close_others: bool,
     /// Following a pinned folder reveals it under Folders instead of selecting the shortcut (issue 7670).
     pub sidebar_tree_follow_pins: bool,
+    /// Hides the user profile folder at the top of the Folders tree, leaving only drives (discussions 518, 7601). Off by default.
+    pub sidebar_tree_hide_profile: bool,
     /// The pinned folders always show, without their heading, and each has an arrow that opens its subfolders in place. Off by default.
     pub sidebar_pins_tree: bool,
     /// Text typed into the address field that names no place that exists is tried as a program (`cmd`, `wt`, `"C:\Tools\x.exe" /s`) and
@@ -3599,6 +3601,7 @@ impl Default for Settings {
             sidebar_tree_follow: true,
             sidebar_tree_close_others: false,
             sidebar_tree_follow_pins: false,
+            sidebar_tree_hide_profile: false,
             sidebar_pins_tree: false,
             address_commands: true,
             address_real_names: false,
@@ -4954,6 +4957,16 @@ fn following_pinned_folders_is_opt_in() {
     s.sidebar_tree_follow_pins = true;
     let saved = toml::to_string_pretty(&s).unwrap();
     assert!(Settings::parse_lenient(&saved).unwrap().sidebar_tree_follow_pins);
+}
+
+#[cfg(test)]
+#[test]
+fn hiding_profile_in_folder_tree_is_opt_in() {
+    let mut s = Settings::parse_lenient("sidebar_tree = true").unwrap();
+    assert!(!s.sidebar_tree_hide_profile);
+    s.sidebar_tree_hide_profile = true;
+    let saved = toml::to_string_pretty(&s).unwrap();
+    assert!(Settings::parse_lenient(&saved).unwrap().sidebar_tree_hide_profile);
 }
 
 #[cfg(test)]
