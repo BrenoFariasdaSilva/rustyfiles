@@ -84,15 +84,17 @@ impl RulesFile {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
-        let mut n = LOCK.lock();
-        *n += 1;
+        // serialising and making the folder happen before the lock, as in the tag store
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), *n));
         // never replace the real file with an empty one if serialization fails
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), n));
+        let _guard = LOCK.lock();
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, path).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);

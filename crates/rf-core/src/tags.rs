@@ -347,15 +347,18 @@ impl TagStore {
                 "tags file could not be read; refusing to overwrite",
             ));
         }
-        static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
-        let mut n = LOCK.lock();
-        *n += 1;
+        // serialising and making the folder happen before the lock: a second save waits
+        // only for the write and rename, not for this store to be turned into JSON
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), *n));
         // never replace the real file with an empty one if serialization fails
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), n));
+        let _guard = LOCK.lock();
         crate::write_flushed(&tmp, bytes)?;
         if current() {
             std::fs::rename(tmp, path)
