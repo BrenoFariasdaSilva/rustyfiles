@@ -256,16 +256,18 @@ fn dequant_value(q: i32, c: usize) -> f32 {
 pub fn analyze(planes: &[Vec<f32>; 3], bw: usize, bh: usize, threads: usize) -> Vec<[[f32; 64]; 3]> {
     let t = tables();
     let stride = bw * 8;
-    let rows = crate::par::par_map(bh, threads, |by| {
-        let mut row = vec![[[0f32; 64]; 3]; bw];
-        for (bx, blk) in row.iter_mut().enumerate() {
-            for c in 0..3 {
-                dct8x8(&t.dct, &planes[c][by * 8 * stride + bx * 8..], stride, &mut blk[c]);
+    let mut out = vec![[[0f32; 64]; 3]; bw * bh];
+    if bw > 0 {
+        let chunks: Vec<&mut [[[f32; 64]; 3]]> = out.chunks_mut(bw).collect();
+        crate::par::par_chunks(chunks, threads, |by, row| {
+            for (bx, blk) in row.iter_mut().enumerate() {
+                for c in 0..3 {
+                    dct8x8(&t.dct, &planes[c][by * 8 * stride + bx * 8..], stride, &mut blk[c]);
+                }
             }
-        }
-        row
-    });
-    rows.into_iter().flatten().collect()
+        });
+    }
+    out
 }
 
 /// Sums over a block's high frequencies of Y*Y, Y*X and Y*B (eight at a time, so the additions do not wait for each
