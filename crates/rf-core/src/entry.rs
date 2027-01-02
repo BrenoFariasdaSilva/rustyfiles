@@ -568,7 +568,17 @@ pub fn typeahead_row(names: &[impl AsRef<str>], typed: &str, from: usize) -> Opt
         return None;
     }
     let start = from % n;
-    (0..n).map(|k| (start + k) % n).find(|&i| with_folded(names[i].as_ref(), |s| s.starts_with(&needle)))
+    (0..n).map(|k| (start + k) % n).find(|&i| {
+        let name = names[i].as_ref();
+        // An ASCII name folds to itself lowercased, so its start can be tested as it stands
+        // instead of folding the whole name to look at its first letters. A name that is not
+        // ASCII keeps the full folding, with its Turkish, sigma and normalization rules.
+        if name.is_ascii() {
+            needle.is_ascii() && name.len() >= needle.len() && name[..needle.len()].eq_ignore_ascii_case(&needle)
+        } else {
+            with_folded(name, |s| s.starts_with(&needle))
+        }
+    })
 }
 
 /// The regular expression of a filter text written as `re:<pattern>` (the prefix in any case),
