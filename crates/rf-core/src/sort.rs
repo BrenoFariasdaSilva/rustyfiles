@@ -326,8 +326,9 @@ struct NameKeys {
     /// quarter of the time).
     weights: Vec<u32>,
     /// By entry index: where its key starts in `weights` and how long it is; [`NO_KEY`] for the
-    /// entries not being sorted.
-    spans: Vec<(u32, u32)>,
+    /// entries not being sorted. A small subset of a big folder keeps only its own spans, sorted
+    /// by entry index, instead of a slot for every entry in the folder.
+    spans: Spans,
     /// The characters themselves at the places of the weights the platform's collation orders
     /// (`OTHER` and above), which it must be asked with as `natural_cmp` asks it. Beside
     /// `weights`, and empty until a name holds such a character (a folder of Latin names never
@@ -340,13 +341,28 @@ struct NameKeys {
 
 const NO_KEY: (u32, u32) = (u32::MAX, 0);
 
+enum Spans {
+    Dense(Vec<(u32, u32)>),
+    Sparse(Vec<(u32, (u32, u32))>),
+}
+
+impl Spans {
+    fn get(&self, i: u32) -> Option<(u32, u32)> {
+        match self {
+            Spans::Dense(v) => v.get(i as usize).copied(),
+            Spans::Sparse(v) => v.binary_search_by_key(&i, |&(k, _)| k).ok().map(|at| v[at].1),
+        }
+    }
+}
+
 impl NameKeys {
     fn new(entries: &[Entry], idx: &[u32], collate: Option<fn(char, char) -> Ordering>) -> Self {
         // About twenty weights a name (its letters, the stem's end, a digit run's extra
         // weights): room for them made once, instead of the block doubling its way there.
+        let sparse = idx.len().saturating_mul(32) < entries.len();
         let mut keys = NameKeys {
             weights: Vec::new(),
-            spans: vec![NO_KEY; entries.len()],
+            spans: if sparse { Spans::Sparse(Vec::with_capacity(idx.len())) } else { Spans::Dense(vec![NO_KEY; entries.len()]) },
             others: Vec::new(),
             collate,
             turkish: turkish(),
@@ -355,8 +371,15 @@ impl NameKeys {
             keys.weights.reserve(idx.len().saturating_mul(20));
             for &i in idx {
                 if let Some(e) = entries.get(i as usize) {
-                    keys.spans[i as usize] = keys.push_key(e.shown());
+                    let span = keys.push_key(e.shown());
+                    match &mut keys.spans {
+                        Spans::Dense(v) => v[i as usize] = span,
+                        Spans::Sparse(v) => v.push((i, span)),
+                    }
                 }
+            }
+            if let Spans::Sparse(v) = &mut keys.spans {
+                v.sort_unstable_by_key(|&(k, _)| k);
             }
             return keys;
         }
@@ -368,7 +391,7 @@ impl NameKeys {
             .map(|chunk| {
                 let mut piece = NameKeys {
                     weights: Vec::with_capacity(chunk.len().saturating_mul(20)),
-                    spans: Vec::new(),
+                    spans: Spans::Sparse(Vec::new()),
                     others: Vec::new(),
                     collate,
                     turkish,
@@ -393,8 +416,14 @@ impl NameKeys {
             }
             keys.weights.extend_from_slice(&piece.weights);
             for (i, start, len) in spans {
-                keys.spans[i as usize] = (base as u32 + start, len);
+                match &mut keys.spans {
+                    Spans::Dense(v) => v[i as usize] = (base as u32 + start, len),
+                    Spans::Sparse(v) => v.push((i, (base as u32 + start, len))),
+                }
             }
+        }
+        if let Spans::Sparse(v) = &mut keys.spans {
+            v.sort_unstable_by_key(|&(k, _)| k);
         }
         keys
     }
@@ -456,7 +485,7 @@ impl NameKeys {
     }
 
     fn key(&self, i: u32) -> Option<(usize, &[u32])> {
-        let &(start, len) = self.spans.get(i as usize)?;
+        let (start, len) = self.spans.get(i)?;
         let start = start as usize;
         Some((start, self.weights.get(start..start + len as usize)?))
     }
