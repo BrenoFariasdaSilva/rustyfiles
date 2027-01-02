@@ -446,11 +446,13 @@ pub struct Step {
 /// Unchanged pairs are skipped; case-only renames go direct.
 pub fn plan(pairs: &[(String, String)], tmp: impl Fn(usize) -> String) -> Vec<Step> {
     let changed: Vec<(usize, &(String, String))> = pairs.iter().enumerate().filter(|(_, (a, b))| a != b).collect();
-    let olds: HashSet<String> = changed.iter().map(|(_, (a, _))| a.to_lowercase()).collect();
+    // Each name is lowercased once and the lowered pair is carried through the checks below:
+    // lowercasing the old and new name again per pair was up to three allocations a pair.
+    let lowered: Vec<(String, String)> = changed.iter().map(|(_, (a, b))| (a.to_lowercase(), b.to_lowercase())).collect();
+    let olds: HashSet<&str> = lowered.iter().map(|(a, _)| a.as_str()).collect();
     let (mut out, mut direct, mut back) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, (old, new)) in changed {
-        let case_only = old.to_lowercase() == new.to_lowercase();
-        if !case_only && olds.contains(&new.to_lowercase()) {
+    for ((i, (old, new)), (old_lower, new_lower)) in changed.into_iter().zip(&lowered) {
+        if old_lower != new_lower && olds.contains(new_lower.as_str()) {
             let t = tmp(i);
             out.push(Step { from: old.clone(), to: t.clone() });
             back.push(Step { from: t, to: new.clone() });
