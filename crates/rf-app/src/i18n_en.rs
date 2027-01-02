@@ -2034,6 +2034,8 @@ pub const EN: &[(&str, &str)] = &[
     ("HyperSearch'te önizleme kısayolu", "Preview shortcut in HyperSearch"),
     ("Shift+Enter'ın yanında, örneğin Shift+Boşluk: seçili dosyanın önizlemesini açar ve kapatır, önizleme oklarla seçilen dosyayı izler, Esc önce önizlemeyi kapatır. Kaydederken Delete kısayolu kaldırır.", "Beside Shift+Enter, for example Shift+Space: it opens and closes the preview of the selected file, the preview follows the arrows, and Esc closes the preview first. Delete while recording takes the shortcut away."),
     ("{keys}: önizle", "{keys}: preview"),
+    ("Sonuç açılınca pencere açık kalsın", "Stay open after opening a result"),
+    ("Açılan dosya aradığınız değilse aynı listeden başka birini açarsınız. Pencere, Esc ya da kısayolu ile kapatılana kadar üstte kalır.", "If it was not the file you were after, open another one from the same list. The window stays on top until you close it with Esc or its shortcut."),
     ("Yanlış ya da eksik yazılan adları da bul", "Find names despite typos and missing letters"),
     ("“projrep” project-report.md dosyasını, “hanbook” handbook.pdf dosyasını bulur. Başlat menüsündeki aramada da geçerlidir. Yazılanı aynen içeren adlar her zaman üstte kalır; benzer adlar yalnızca boş kalan satırlara gelir.", "“projrep” finds project-report.md, “hanbook” finds handbook.pdf. The search in the Start menu does it too. Names that hold exactly what you typed always stay on top; similar ones only fill the rows left empty."),
     ("Önemli güncelleme: rustyfiles {v}", "Important update: rustyfiles {v}"),

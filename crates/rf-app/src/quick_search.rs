@@ -1990,6 +1990,9 @@ pub struct QuickSearch {
     preview_held: Option<Instant>,
     /// They were pressed before the rows for the last letter came: the preview opens with them.
     preview_wanted: bool,
+    /// A result was opened and the window stays for the next one (`quick_search_stay_open`): what was opened takes the foreground,
+    /// and that does not close it.
+    kept: bool,
     _glass_watch: Option<Task<()>>,
     /// The open folder, for the commands.
     here: Option<commands::Here>,
@@ -2016,7 +2019,7 @@ impl QuickSearch {
         })];
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                if this.dragging || rf_win::dnd::our_drag_running() {
+                if this.kept || this.dragging || rf_win::dnd::our_drag_running() {
                     return;
                 }
                 let wid = window.window_handle().window_id();
@@ -2038,7 +2041,7 @@ impl QuickSearch {
                             break;
                         }
                     }
-                    if rf_win::dnd::our_drag_running() || this.read_with(cx, |me, _| me.dragging).unwrap_or(false) {
+                    if rf_win::dnd::our_drag_running() || this.read_with(cx, |me, _| me.dragging || me.kept).unwrap_or(false) {
                         return;
                     }
                     if stays_open(me, front) {
@@ -2088,6 +2091,7 @@ impl QuickSearch {
             previewing: false,
             preview_held: None,
             preview_wanted: false,
+            kept: false,
             _glass_watch: glass_watch,
             here,
             asking: None,
@@ -2375,6 +2379,19 @@ impl QuickSearch {
         if !matches!(how, How::Preview) || matches!(item.target, Target::Calc { .. } | Target::Command { .. }) {
             let query = self.input.read(cx).value().to_string();
             remember_for(&query, &item);
+            if opens_something(&item) {
+                self.close_or_keep(cx);
+            } else {
+                close_later(cx);
+            }
+        }
+    }
+
+    /// A result was opened: the window closes, or stays for another one when the user wants that (issue 7283).
+    fn close_or_keep(&mut self, cx: &mut Context<Self>) {
+        if cx.global::<Settings>().quick_search_stay_open {
+            self.kept = true;
+        } else {
             close_later(cx);
         }
     }
@@ -2542,6 +2559,12 @@ fn open_url(url: String) {
 /// itself). No window in front at all after the wait closes it too: a search without the keyboard is no use.
 fn stays_open(me: isize, front: isize) -> bool {
     front == me && me != 0
+}
+
+/// Whether choosing this row opens a thing one may have to look for again. An answer that is copied and a command for the open
+/// folder are done once chosen, and close the window whatever `quick_search_stay_open` says.
+fn opens_something(item: &Item) -> bool {
+    item.section != Section::Command && !matches!(item.target, Target::Calc { .. } | Target::Command { .. })
 }
 
 fn drag_path(target: &Target) -> Option<PathBuf> {
@@ -3669,6 +3692,16 @@ mod pick_tests {
     }
     fn web(q: &str) -> Item {
         Item { target: Target::Web { query: q.into() }, title: q.into(), detail: String::new(), section: Section::Web, score: 0 }
+    }
+
+    #[test]
+    fn a_result_can_keep_the_window_an_answer_or_a_command_never_does() {
+        use super::{calc_item, opens_something};
+        assert!(opens_something(&file("C:\\t\\report.pdf", 1)));
+        assert!(opens_something(&app("Notepad", 1)));
+        assert!(!opens_something(&calc_item("4".into())));
+        // (".." and "~" are folders, but they are commands for the open tab)
+        assert!(!opens_something(&Item { section: Section::Command, ..file("C:\\t", 1) }));
     }
 
     #[test]

@@ -2491,6 +2491,8 @@ pub struct Settings {
     /// HyperSearch fills the rows its matching leaves empty with names that are nearly what was typed: a typo, letters left out
     /// (`rf_core::loose`, discussions 2974 and 3172). Off by default.
     pub quick_search_typos: bool,
+    /// HyperSearch stays on the screen after a result was opened from it, until Esc or its shortcut (issue 7283). Off by default.
+    pub quick_search_stay_open: bool,
     /// With nothing typed, HyperSearch lists what was opened lately; off: it shows nothing until something is typed (issue 41:
     /// "Add an option to show/hide recent searches").
     pub quick_search_recent: bool,
@@ -3636,6 +3638,7 @@ impl Default for Settings {
             quick_search_bookmarks: true,
             quick_search_file_limit: crate::DEFAULT_FILE_RESULT_LIMIT,
             quick_search_typos: false,
+            quick_search_stay_open: false,
             quick_search_recent: true,
             quick_search_preview_keys: String::new(),
             quick_search_commands: false,

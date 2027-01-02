@@ -2879,6 +2879,13 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         ),
         card(
             p,
+            L::Pin,
+            t!("Sonuç açılınca pencere açık kalsın"),
+            Some(t!("Açılan dosya aradığınız değilse aynı listeden başka birini açarsınız. Pencere, Esc ya da kısayolu ile kapatılana kadar üstte kalır.")),
+            sw("qs-stay-open", p, s.quick_search_stay_open, |s, v| s.quick_search_stay_open = v),
+        ),
+        card(
+            p,
             L::Globe,
             t!("Web araması"),
             None,
