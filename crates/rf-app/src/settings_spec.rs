@@ -512,6 +512,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("shell_tray_host", Some(DockTray), Top),
     p("dock_tray_all_icons", Some(DockTray), Child),
     p("dock_tray_compact", Some(DockTray), Child),
+    p("dock_tray_wide", Some(DockTray), Child),
     p("dock_tray_two_rows", Some(DockTray), Child),
     p("dock_tray_chevron_left", Some(DockTray), Child),
     p("dock_status_order", Some(DockTray), Top),

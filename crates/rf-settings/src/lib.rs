@@ -2835,6 +2835,8 @@ pub struct Settings {
     pub clip_keep_pins: bool,
     /// The tray icons of the right island stand closer together (18 px a cell instead of 24; off). Issue 34.
     pub dock_tray_compact: bool,
+    /// Wider spacing between tray icons in the Dock (off; issue 7357).
+    pub dock_tray_wide: bool,
     /// The tray icons in two rows at their usual size (off). Issue 34: compact was too small on a wide screen.
     pub dock_tray_two_rows: bool,
     /// The tray overflow arrow (`^`) stands to the left of the pinned tray icons instead of to the right (issue 6354). Off.
@@ -3758,6 +3760,7 @@ impl Default for Settings {
             shell_clip_panel: false,
             clip_keep_pins: false,
             dock_tray_compact: false,
+            dock_tray_wide: false,
             dock_tray_two_rows: false,
             dock_tray_chevron_left: false,
             dock_tray_all_icons: false,

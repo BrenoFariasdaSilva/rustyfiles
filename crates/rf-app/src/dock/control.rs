@@ -242,6 +242,7 @@ pub struct Keys {
     pub other_size: u8,
     /// The compact tray: the running dock lays its tray strip out again.
     pub tray_compact: bool,
+    pub tray_wide: bool,
     /// The tray in two rows: the same.
     pub tray_two_rows: bool,
     pub tray_chevron_left: bool,
@@ -460,6 +461,7 @@ impl Keys {
             other_same: s.dock_other_same,
             other_size: s.dock_other_size,
             tray_compact: s.dock_tray_compact,
+            tray_wide: s.dock_tray_wide,
             tray_two_rows: s.dock_tray_two_rows,
             tray_chevron_left: s.dock_tray_chevron_left,
             tray_all_icons: s.dock_tray_all_icons,
@@ -984,6 +986,7 @@ mod tests {
             |s| s.dock_panel_radius = 0,
             |s| s.dock_search_radius = 4,
             |s| s.dock_clock_hide_date = true,
+            |s| s.dock_tray_wide = true,
             |s| s.dock_text_color = "#FFFFFF".into(),
             |s| s.dock_active_accent = true,
             |s| s.font = Some("Inter".into()),
