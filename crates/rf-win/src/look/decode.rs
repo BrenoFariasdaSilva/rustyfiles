@@ -597,6 +597,11 @@ fn tiff(path: &Path, max_side: u32) -> Option<Decoded> {
 
 /// Windows Imaging Component: kurulu codec'ler (HEIC, AVIF, JXL, JPEG XR, kamera RAW…).
 fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+    // (WIC finds one of the three planes of such a file: a red picture, issue 5334)
+    if let Some(b) = super::avif_rgb::decode(path) {
+        let (width, height) = (b.width, b.height);
+        return Ok(Decoded { source: DecodedSource::WindowsCodec, frames: vec![(super::avif_rgb::within(b, max_side), 0)], orientation: 1, exif: Vec::new(), width, height });
+    }
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
