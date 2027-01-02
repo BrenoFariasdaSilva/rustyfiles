@@ -333,6 +333,10 @@ pub struct Converter {
     cbuf: ID3D11Buffer,
     views: HashMap<(usize, u32), (ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
     timers: Vec<TimerSet>,
+    /// Whether conversions are timed with timestamp queries (see `set_gpu_timing`): off unless
+    /// someone asks, since nothing in the app reads the number and every preview frame and
+    /// thumbnail paid the query commands and the polling for it.
+    timing: bool,
     next_timer: usize,
     gpu_ns: f64,
     gpu_samples: u64,
@@ -402,6 +406,7 @@ impl Converter {
                 cbuf: cbuf.ok_or_else(none)?,
                 views: HashMap::new(),
                 timers: Vec::new(),
+                timing: false,
                 next_timer: 0,
                 gpu_ns: 0.0,
                 gpu_samples: 0,
@@ -582,6 +587,9 @@ impl Converter {
     }
 
     fn timer_begin(&mut self) -> Option<usize> {
+        if !self.timing {
+            return None;
+        }
         self.collect_timers();
         unsafe {
             if self.timers.len() < 4 {
@@ -635,8 +643,14 @@ impl Converter {
         }
     }
 
+    /// Times conversions with timestamp queries, for [`Converter::gpu_time`]. Off by default:
+    /// turn it on to measure, and the numbers are the ones conversions always produced.
+    pub fn set_gpu_timing(&mut self, on: bool) {
+        self.timing = on;
+    }
+
     /// Average GPU time of one conversion in milliseconds, and how many were measured (from
-    /// timestamp queries read back a few frames late).
+    /// timestamp queries read back a few frames late; none while timing is off).
     pub fn gpu_time(&mut self) -> (f64, u64) {
         self.collect_timers();
         if self.gpu_samples == 0 { (0.0, 0) } else { (self.gpu_ns / self.gpu_samples as f64 / 1e6, self.gpu_samples) }
