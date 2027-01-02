@@ -41,9 +41,10 @@ fn measure(p: &Path, t: &mut Totals) {
 }
 
 /// Whether `dir` is `folder` or somewhere in it, also when a link on the way hides that. (A link is no folder: it can go anywhere.)
-fn is_inside(dir: &Path, folder: &Path) -> bool {
-    let real = |p: &Path| std::fs::canonicalize(p).ok();
-    dir.starts_with(folder) || (!folder.is_symlink() && real(dir).zip(real(folder)).is_some_and(|(d, f)| d.starts_with(f)))
+fn is_inside(dir: &Path, real_dir: Option<&Path>, folder: &Path) -> bool {
+    dir.starts_with(folder)
+        || (!folder.is_symlink()
+            && real_dir.zip(std::fs::canonicalize(folder).ok()).is_some_and(|(d, f)| d.starts_with(&f)))
 }
 
 struct Run<'a> {
@@ -654,6 +655,8 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     let mut conflict_indices = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
     let mut newer_only: HashSet<PathBuf> = HashSet::new();
+    // resolved once for the whole plan, not once per source
+    let real_dest = std::fs::canonicalize(dest_dir).ok();
     for src in sources {
         let Some(name) = tracker.arriving_name(src) else { continue };
         let dst = dest_dir.join(&name);
@@ -666,7 +669,8 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
             plan.push((src.clone(), keep_both_name(dest_dir, &name.to_string_lossy(), is_dir)));
             continue;
         }
-        if is_inside(dest_dir, src) {
+        // a plain file cannot contain the destination, so only folder sources are checked
+        if src.is_dir() && is_inside(dest_dir, real_dest.as_deref(), src) {
             anyhow::bail!("cannot put a folder inside itself: {}", src.display());
         }
         if exists(&dst) {
