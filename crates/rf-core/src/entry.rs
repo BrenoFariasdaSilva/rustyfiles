@@ -224,7 +224,8 @@ impl Filter {
     pub fn prepare(&self) -> PreparedFilter<'_> {
         let query = (!self.query.is_empty()).then(|| Query::new(&self.query));
         let patterns = folded_patterns(&self.patterns).collect();
-        PreparedFilter { filter: self, query, patterns }
+        let patterns_match_all = patterns.iter().any(|p| p == "*" || p == "*.*");
+        PreparedFilter { filter: self, query, patterns, patterns_match_all }
     }
 
     /// The indices of `sorted` whose entries the filter accepts, in the same order as `sorted`.
@@ -271,11 +272,13 @@ pub struct PreparedFilter<'a> {
     query: Option<Query>,
     /// `filter.patterns`, folded; empty when there is none.
     patterns: Vec<String>,
+    /// One of the patterns matches every name, worked out once here.
+    patterns_match_all: bool,
 }
 
 impl PreparedFilter<'_> {
     pub fn accepts(&self, e: &Entry) -> bool {
-        self.filter.keeps(e, || matches_folded(&self.patterns, &e.name))
+        self.filter.keeps(e, || self.patterns_match_all || matches_folded(&self.patterns, &e.name))
             && self.query.as_ref().is_none_or(|q| q.accepts(e))
     }
 }
@@ -291,7 +294,7 @@ struct Query {
 enum Cond {
     Regex(regex::Regex),
     /// `*` / `?` patterns, folded.
-    Patterns(Vec<String>),
+    Patterns(Vec<String>, bool),
     /// Folded: see [`contains_folded`].
     Text(String),
 }
@@ -305,7 +308,7 @@ impl Query {
         let has_regex = text.split(';').any(|p| p.trim_start().get(..3).is_some_and(|q| q.eq_ignore_ascii_case("re:")));
         let cond = |p: &str| match regex_query(p) {
             Some(re) => Cond::Regex(re),
-            None if p.contains(['*', '?']) => Cond::Patterns(folded_patterns(p).collect()),
+            None if p.contains(['*', '?']) => { let ps: Vec<String> = folded_patterns(p).collect(); let all = ps.iter().any(|x| x == "*" || x == "*.*"); Cond::Patterns(ps, all) }
             // (folded once here, not once per name)
             None => Cond::Text(fold_case(p)),
         };
@@ -328,7 +331,7 @@ impl Query {
     fn finds(&self, name: &str) -> bool {
         self.conds.is_empty() || self.conds.iter().any(|c| match c {
             Cond::Regex(re) => re.is_match(name),
-            Cond::Patterns(p) => matches_folded(p, name),
+            Cond::Patterns(p, all) => *all || matches_folded(p, name),
             Cond::Text(t) => contains_folded(name, t),
         })
     }
