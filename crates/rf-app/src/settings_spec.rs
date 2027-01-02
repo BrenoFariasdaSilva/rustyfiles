@@ -710,6 +710,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("sidebar_in_new_tab", Some(TabsOpening), Top),
     p("bookmarks_in_new_tab", Some(TabsOpening), Top),
     p("pages_in_new_tab", Some(TabsOpening), Top),
+    p("settings_sections", Some(TabsOpening), Top),
     p("sessions_in_this_window", Some(TabsOpening), Top),
     p("startup", Some(TabsOpening), Top),
     p("startup_pages", Some(TabsOpening), Child),
@@ -1421,6 +1422,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("startup", "rustyfiles açılınca", Shown::Name),
     ("startup_pages", "Belirli sayfalar", Shown::Name),
     ("pages_in_new_tab", "Ayarlar, Geri Dönüşüm Kutusu ve hyperdownload yeni sekmede açılsın", Shown::Switch),
+    ("settings_sections", "Ayarlar listesindeki bölümler", Shown::Name),
     ("reuse_existing_tab", "Klasör zaten bir sekmede açıksa yenisini açmak yerine o sekmeye geç", Shown::Switch),
     ("sessions_in_this_window", "Kayıtlı oturumlar bu pencerede açılsın", Shown::Switch),
     ("tab_close_buttons", "Sekmelerde kapatma düğmesi", Shown::Switch),
@@ -1822,7 +1824,7 @@ fn said(field: &str, s: &Settings) -> Option<String> {
     use crate::i18n::pct;
     use crate::settings::{
         AnimPref, BackdropPref, DatePref, FerryVisibility, FolderAnimPref, GridLines, HeatDate, HeatStyle, InactiveTabStyle,
-        LastTabClose, LayoutDirection, NewTabOpens, PlainDrag, SidebarRecyclePlace, SizeUnit, StartupPref, ThemePref, TransferProgress,
+        LastTabClose, LayoutDirection, NewTabOpens, PlainDrag, SettingsSections, SidebarRecyclePlace, SizeUnit, StartupPref, ThemePref, TransferProgress,
     };
     use rf_core::previewpane::PreviewPos;
     use rf_core::thumbcache;
@@ -1990,6 +1992,11 @@ fn said(field: &str, s: &Settings) -> Option<String> {
             NewTabOpens::Home => t!("Ana sayfa").to_string(),
             NewTabOpens::Current => t!("Açık olan klasör").to_string(),
             NewTabOpens::Folder => t!("Seçtiğim klasör").to_string(),
+        },
+        "settings_sections" => match s.settings_sections {
+            SettingsSections::Remember => t!("Bırakıldığı gibi").to_string(),
+            SettingsSections::Collapsed => t!("Hep kapalı").to_string(),
+            SettingsSections::Expanded => t!("Hep açık").to_string(),
         },
         "last_tab_close" => match s.last_tab_close {
             LastTabClose::Window => t!("Pencereyi kapat").to_string(),

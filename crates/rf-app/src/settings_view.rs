@@ -1044,8 +1044,23 @@ pub(crate) fn entered(cx: &mut App) {
     ui(cx).shortcut_box = None;
     // (Back in Settings goes through the pages of this visit, then out of it)
     ui(cx).trail.clear();
+    let how = cx.try_global::<Settings>().map(|s| s.settings_sections).unwrap_or_default();
+    let u = ui(cx);
+    if let Some(open) = sections_on_open(how, u.at.cat) {
+        u.open_cats = open;
+    }
     // (an add-on installed on the last visit stands with the installed ones now)
     crate::addons_page::start_addon_order(cx);
+}
+
+/// The sections of the list that stand open when Settings is opened on a page of `at`; `None`: as they were left (discussion 8375).
+fn sections_on_open(how: crate::settings::SettingsSections, at: Cat) -> Option<HashSet<Cat>> {
+    use crate::settings::SettingsSections::*;
+    match how {
+        Remember => None,
+        Collapsed => Some(HashSet::from([at])),
+        Expanded => Some(nav::CATS.iter().map(|c| c.0).collect()),
+    }
 }
 
 /// The address `--settings=` takes for a sub-page: its page's in the new layout (design 4.13), else its old pair.
@@ -3374,6 +3389,23 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Ayarlar, Geri Dönüşüm Kutusu ve hyperdownload yeni sekmede açılsın"),
         Some(t!("Açık klasör yerinde kalır. Giriş sayfasından ya da bu sayfalardan birinden açılınca aynı sekmede açılırlar.")),
         sw("pages-new-tab", p, s.pages_in_new_tab, |s, v| s.pages_in_new_tab = v),
+    ));
+    v.push(card(
+        p,
+        L::ListTree,
+        t!("Ayarlar listesindeki bölümler"),
+        Some(t!("Ayarlar her açıldığında soldaki listenin bölümleri. Açık sayfanın bölümü her zaman açıktır.")),
+        dropdown(
+            "settings-sections",
+            p,
+            s.settings_sections,
+            vec![
+                (crate::settings::SettingsSections::Remember, t!("Bırakıldığı gibi").to_string()),
+                (crate::settings::SettingsSections::Collapsed, t!("Hep kapalı").to_string()),
+                (crate::settings::SettingsSections::Expanded, t!("Hep açık").to_string()),
+            ],
+            |s, v| s.settings_sections = v,
+        ),
     ));
     v.push(key_card(
         p,
@@ -11792,6 +11824,16 @@ mod search_tests {
             filtered(&mut f, "f", &recorded);
             assert_eq!(filtered(&mut f, "f5", &recorded), ["CopyToOtherPane"]);
         });
+    }
+
+    /// Discussion 8375: the list's sections when Settings is opened; by default nothing is folded or unfolded.
+    #[test]
+    fn the_lists_sections_open_as_chosen() {
+        use crate::settings::SettingsSections;
+        assert_eq!(super::sections_on_open(Settings::default().settings_sections, Cat::Files), None);
+        assert_eq!(super::sections_on_open(SettingsSections::Collapsed, Cat::Files), Some([Cat::Files].into()));
+        let all = super::sections_on_open(SettingsSections::Expanded, Cat::Files).unwrap();
+        assert_eq!(all.len(), crate::settings_nav::CATS.len());
     }
 
     // Linux has no Dock settings entries to search (#5071).
