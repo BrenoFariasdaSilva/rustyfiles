@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use rf_core::media_duration::MediaProbe;
-use rf_core::propcols::{PropCell, PropKind, PropValue};
+use rf_core::propcols::{Category, PropCell, PropKind, PropValue, category_of_ext};
 
 pub const COMMENT: &str = "System.Comment";
 pub const LINK_TARGET: &str = "System.Link.TargetParsingPath";
@@ -184,7 +184,8 @@ impl PropSource for SystemSource {
             return Ok(cells);
         }
 
-        if want_media {
+        let video = || path.extension().and_then(|e| e.to_str()).and_then(category_of_ext) == Some(Category::Video);
+        if want_media || (want_any(&[IMG_DIMENSIONS]) && video()) {
             fill_media_cells(path, names, &mut cells, lmd.is_file().then(|| lmd.len()));
         }
         if want_pic && has_picture_ext(path)
@@ -275,6 +276,13 @@ fn fill_video_cells(names: &[Arc<str>], cells: &mut [PropCell], probe: &MediaPro
     }
     if let Some(h) = probe.height {
         set_cell(names, cells, FRAME_HEIGHT, int_cell(h.to_string(), u64::from(h)));
+    }
+    // Share the Dimensions column with pictures (issue 8808).
+    if names.iter().any(|n| &**n == IMG_DIMENSIONS)
+        && let (Some(w), Some(h)) = (probe.width, probe.height)
+        && w > 0 && h > 0
+    {
+        set_cell(names, cells, IMG_DIMENSIONS, text_cell(&format!("{w} × {h}")));
     }
     if let Some(f) = probe.frame_rate_milli {
         set_cell(names, cells, FRAME_RATE, int_cell(frame_rate_text(f), u64::from(f)));
@@ -640,6 +648,18 @@ mod tests {
         assert_eq!(done.job.path, PathBuf::from("/tmp/a"));
         assert_eq!(done.result.unwrap()[0].text.as_ref(), "ok");
         assert_eq!(src.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn video_dimensions_need_both_sides() {
+        let names = [Arc::from(IMG_DIMENSIONS)];
+        let mut cells = [PropCell::empty()];
+        let mut probe = MediaProbe { width: Some(1920), ..Default::default() };
+        fill_video_cells(&names, &mut cells, &probe, 0);
+        assert!(cells[0].value.is_empty());
+        probe.height = Some(1080);
+        fill_video_cells(&names, &mut cells, &probe, 0);
+        assert_eq!(cells[0], text_cell("1920 × 1080"));
     }
 
     #[test]

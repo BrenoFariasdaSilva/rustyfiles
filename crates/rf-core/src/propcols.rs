@@ -570,7 +570,7 @@ pub const COMMON: &[(Category, &[&str])] = &[
     ),
     (
         Category::Video,
-        &["System.Media.Duration", "System.Video.FrameWidth", "System.Video.FrameHeight", "System.Video.FrameRate", "System.Video.TotalBitrate"],
+        &["System.Media.Duration", "System.Image.Dimensions", "System.Video.FrameWidth", "System.Video.FrameHeight", "System.Video.FrameRate", "System.Video.TotalBitrate"],
     ),
     (Category::Documents, &["System.Author", "System.Title", "System.Document.PageCount", "System.Document.WordCount"]),
 ];
@@ -587,7 +587,7 @@ pub fn category_of_ext(ext: &str) -> Option<Category> {
         Some(Category::Pictures)
     } else if is(&["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape", "alac"]) {
         Some(Category::Music)
-    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "lrf", "flv", "mxf", "m2v", "vob"]) {
+    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "3g2", "lrf", "flv", "mxf", "m2v", "vob"]) {
         Some(Category::Video)
     } else if is(&["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf"]) {
         Some(Category::Documents)
@@ -676,6 +676,8 @@ mod tests {
     fn a_folder_is_of_the_kind_most_of_its_files_are() {
         assert_eq!(category_of_ext("JPG"), Some(Category::Pictures));
         assert_eq!(category_of_ext("ts"), Some(Category::Video));
+        assert_eq!(category_of_ext("3G2"), Some(Category::Video));
+        assert_eq!(category_of_ext("LRF"), Some(Category::Video));
         // the player opens these too, so their folder offers the video properties (issue 2852)
         assert_eq!(category_of_ext("mxf"), Some(Category::Video));
         assert_eq!(category_of_ext("M2V"), Some(Category::Video));
@@ -979,6 +981,17 @@ mod tests {
         assert_eq!(&rows[at + 1..], &[ChooserRow::Item(4)]);
         // the duration shows under music and under video
         assert_eq!(rows.iter().filter(|r| **r == ChooserRow::Item(3)).count(), 2);
+    }
+
+    #[test]
+    fn dimensions_is_offered_for_pictures_and_videos_but_only_once_in_search() {
+        let all = [("System.Image.Dimensions".to_string(), "Dimensions".to_string())];
+        assert_eq!(chooser_rows(&all, ""), [
+            ChooserRow::Heading(Some(Category::Pictures)), ChooserRow::Item(0),
+            ChooserRow::Heading(Some(Category::Video)), ChooserRow::Item(0),
+            ChooserRow::Heading(None),
+        ]);
+        assert_eq!(chooser_rows(&all, "dimensions"), [ChooserRow::Item(0)]);
     }
 
     #[test]
