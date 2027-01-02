@@ -6772,7 +6772,7 @@ fn sort_font_names(names: Vec<String>) -> Vec<String> {
             !trimmed.is_empty() && !trimmed.starts_with('.') && !trimmed.starts_with('@')
         })
         .collect();
-    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    out.sort_by_cached_key(|a| (a.to_lowercase(), a.clone()));
     out.dedup();
     out
 }
