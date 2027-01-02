@@ -7638,6 +7638,75 @@ fn known_kind(p: &std::path::Path) -> Option<KnownKind> {
     })
 }
 
+/// Whether `name`, folded as type-ahead folds it, starts with the already folded `needle`. The letters the needle can touch are
+/// compared where they are when they are plain ASCII and the letter after them is too: folding those is only lowercasing them, and
+/// no combining mark follows to compose with the last one (a decomposed "cafe\u{301}" must not match "cafe"). Every other name
+/// folds whole into `folded`, which the caller keeps for the whole scan, so a keystroke in a big folder makes no string per name
+/// it passes.
+fn typeahead_matches(name: &str, needle: &str, folded: &mut String) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() < needle.len() {
+        if name.is_ascii() {
+            return false; // folding an ASCII name keeps its length, so it cannot reach the needle
+        }
+    } else if bytes[..needle.len()].is_ascii() && bytes.get(needle.len()).is_none_or(|b| b.is_ascii()) {
+        return bytes[..needle.len()].eq_ignore_ascii_case(needle.as_bytes());
+    }
+    rf_core::entry::fold_case_into(name, folded);
+    folded.starts_with(needle)
+}
+
+#[cfg(test)]
+mod typeahead_match_tests {
+    use super::typeahead_matches;
+    use rf_core::entry::fold_case;
+
+    #[test]
+    fn it_matches_exactly_what_folding_the_whole_name_matched() {
+        let mut folded = String::new();
+        for (name, typed) in [
+            ("Report (copy).DOCX", "rep"),
+            ("Report (copy).DOCX", "por"),
+            ("ab.txt", "ab.txtx"), // needle longer than the name
+            ("abc", ""),
+            ("İşlem raporu.txt", "iş"),
+            ("ilik.txt", "ıl"),
+            ("IMG_001.jpg", "ımg"),
+            ("Şeker.txt", "şek"),
+            ("Şeker.txt", "sek"),
+            ("cafe\u{301}.pdf", "café"), // composed needle, decomposed name
+            ("cafe\u{301}.pdf", "cafe"), // and the plain letters are not a match there
+            ("café.pdf", "cafe"),
+            ("ΟΔΟΣ.txt", "οδος"),
+            ("مُشْرُوعـنا.docx", "مشروعنا"),
+            ("Report-Şubat.pdf", "rep"),
+            ("Report-Şubat.pdf", "report-"),
+            ("Report-Şubat.pdf", "report-ş"),
+            ("Report-Şubat.pdf", "report-s"),
+            ("İ.txt", "i"),
+            ("ab\u{301}c.txt", "ab"),
+            ("a\u{301}b.txt", "áb"),
+            ("\u{212A}elvin.txt", "k"),
+            ("ﬀoo.txt", "ff"),
+        ] {
+            let needle = fold_case(typed);
+            assert_eq!(typeahead_matches(name, &needle, &mut folded), fold_case(name).starts_with(&needle), "{name:?} / {typed:?}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_letter_cycles_to_the_next_match_and_wraps() {
+        let names = ["apple.txt", "avocado.txt", "banana.txt", "apricot.txt"];
+        let mut folded = String::new();
+        let next = |from: usize, folded: &mut String| {
+            (0..names.len()).map(|k| (from + k) % names.len()).find(|&i| typeahead_matches(names[i], "a", folded))
+        };
+        assert_eq!(next(1, &mut folded), Some(1));
+        assert_eq!(next(2, &mut folded), Some(3));
+        assert_eq!(next(0, &mut folded), Some(0)); // wrapped past the end
+    }
+}
+
 impl FolderView {
     /// Adaptive layout: a folder of mostly pictures and videos opens as a grid.
     fn apply_adaptive(&mut self) {
@@ -11022,10 +11091,10 @@ impl FolderView {
             Some(c) => c,
             None => 0,
         };
+        let mut folded = String::new();
         for k in 0..n {
             let vi = (start + k) % n;
-            let name = rf_core::entry::fold_case(self.entries[self.visible[vi] as usize].shown());
-            if name.starts_with(&needle) {
+            if typeahead_matches(self.entries[self.visible[vi] as usize].shown(), &needle, &mut folded) {
                 self.select_only(vi);
                 self.reveal_item(vi);
                 cx.notify();
