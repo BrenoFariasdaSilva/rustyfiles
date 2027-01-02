@@ -34,7 +34,7 @@ fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // the shell host alone: the main app the guard starts beside it (`--background`) carries the same variable, and its "main" made
     // the file anew after the host's steps were in it (the first sign-in with this log, 2026-12-11: one line left)
-    *ON.get_or_init(|| std::env::var_os(rf_win::shellhost::ready::VAR).is_some() && std::env::args().any(|a| a == "--shell"))
+    *ON.get_or_init(|| std::env::var_os(rf_win::shellhost::ready::VAR).is_some() && crate::args().any(|a| a == "--shell"))
 }
 
 /// Writes `step` with the process's age, once per process (a step already written is skipped).

@@ -66,7 +66,7 @@ pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool, pending:
 
 /// First thing in `main`: Velopack's install / update / uninstall hooks run here and exit.
 pub fn startup() {
-    let first = std::env::args().nth(1);
+    let first = crate::args().nth(1);
     // one value only: the settings are loaded properly later, with their side effects (a full parse here also delayed every forwarded launch)
     let (dismissed, channel) = crate::settings::Settings::update_choices_only();
     set_update_channel(channel);

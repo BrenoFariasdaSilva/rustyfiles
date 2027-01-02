@@ -1246,11 +1246,24 @@ fn hands_over_early(multi_instance: bool, default_file_manager: bool, is_dir: Op
     !multi_instance && !default_file_manager && is_dir != Some(false)
 }
 
+/// What the program was started with. A name that is not valid Unicode (folders from old disks and archives on Linux) gets a
+/// replacement character: `std::env::args` ends the program at the first such one (issue 9023).
+pub(crate) fn args() -> impl ExactSizeIterator<Item = String> {
+    std::env::args_os().map(|a| a.into_string().unwrap_or_else(|a| a.to_string_lossy().into_owned()))
+}
+
+/// The folder the program was started with when its name is not valid Unicode, and so cannot be had from [`args`].
+#[cfg(unix)]
+fn folder_not_unicode() -> Option<PathBuf> {
+    let given = std::env::args_os().nth(1).filter(|a| a.to_str().is_none())?;
+    std::path::absolute(given).ok().filter(|p| is_dir_bounded(p.clone(), std::time::Duration::from_secs(2)) == Some(true))
+}
+
 /// The early hand-over of a launch that is one plain folder: true when the running instance has it and this process is done. False
 /// leaves everything to the rest of `main`, which asks again in the same way (nobody ran: this process becomes the first instance
 /// there, with its guard).
 fn early_handover() -> bool {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = args().skip(1).collect();
     let Some(message) = plain_folder_launch(&args).map(in_own_names) else { return false };
     let multi = std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some();
     let default_file_manager = !multi && rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES);
@@ -1660,7 +1673,7 @@ pub fn main() {
     rf_win::shell_switch::allow_ctrl_c();
     // Only the Dock's fixed switch takes this value. Remove it before starting any other process.
     #[cfg(windows)]
-    let island_select = if std::env::args().nth(1).as_deref() == Some(dock::hyperisland::open::SELECT_ARG) {
+    let island_select = if args().nth(1).as_deref() == Some(dock::hyperisland::open::SELECT_ARG) {
         let Ok(file) = std::env::var(dock::hyperisland::open::SELECT_ENV) else { return };
         unsafe { std::env::remove_var(dock::hyperisland::open::SELECT_ENV) };
         let path = std::path::Path::new(&file);
@@ -1672,27 +1685,27 @@ pub fn main() {
     };
     // `--directlook ...`: DirectLook, the preview, which runs in this program since it stopped being a copy of it of its own (63 MB
     // of the Setup). Before everything else: it is a program of its own with its own start-up (look::app::main).
-    if std::env::args().nth(1).as_deref() == Some(look::app::DISPATCH_ARG) {
+    if args().nth(1).as_deref() == Some(look::app::DISPATCH_ARG) {
         look::app::main();
         return;
     }
     // `--delete-shared-desktop <path>...`: the elevated copy that deletes items of the Public Desktop after Windows' administrator
     // prompt, and nothing else: before the wait for an older copy and every other start-up step (see rf_win::desktop::shared_delete)
-    if std::env::args().nth(1).as_deref() == Some(rf_win::desktop::shared_delete::ARG) {
-        let rest: Vec<String> = std::env::args().skip(2).collect();
+    if args().nth(1).as_deref() == Some(rf_win::desktop::shared_delete::ARG) {
+        let rest: Vec<String> = args().skip(2).collect();
         std::process::exit(rf_win::desktop::shared_delete::helper_main(&rest));
     }
     // `--dialog-jump <window> <folder>`: takes another program's Open / Save window to a folder and ends (rf_win::dialog_jump::go).
     // Before the wait for an older copy: the window is on the screen and the user looks at it
     #[cfg(windows)]
-    if std::env::args().nth(1).as_deref() == Some(rf_win::dialog_jump::ARG) {
+    if args().nth(1).as_deref() == Some(rf_win::dialog_jump::ARG) {
         let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
         std::process::exit(rf_win::dialog_jump::helper_main(&rest));
     }
     // `--release-taskbar-autohide`: started by the beside-guard after the Dock dies (issue 4697), puts the user's own
     // taskbar auto-hide value back and exits before the single-instance wait or any window is opened.
     #[cfg(windows)]
-    if std::env::args().nth(1).as_deref() == Some(rf_win::taskbar_autohide::RELEASE_ARG) {
+    if args().nth(1).as_deref() == Some(rf_win::taskbar_autohide::RELEASE_ARG) {
         if let Some(dir) = settings::app_dir() {
             rf_win::taskbar_autohide::release(&dir);
         }
@@ -1711,71 +1724,71 @@ pub fn main() {
     }
     // `--open-with-folder <file> <property> <1|0>`: a file opened in a packaged app with its folder, from a process that ends at once
     // (see rf_win::neighbours::launch)
-    if std::env::args().nth(1).as_deref() == Some(rf_win::neighbours::ARG) {
+    if args().nth(1).as_deref() == Some(rf_win::neighbours::ARG) {
         std::process::exit(rf_win::neighbours::helper_main());
     }
     // `--ime-settings <text service> <language> <profile>`: an IME's own settings, asked of the IME in a process that ends with them,
     // from the dock's menu on the input language (see rf_win::inputlang::settings_helper_main)
-    if std::env::args().nth(1).as_deref() == Some(rf_win::inputlang::SETTINGS_ARG) {
-        let rest: Vec<String> = std::env::args().skip(2).collect();
+    if args().nth(1).as_deref() == Some(rf_win::inputlang::SETTINGS_ARG) {
+        let rest: Vec<String> = args().skip(2).collect();
         std::process::exit(rf_win::inputlang::settings_helper_main(&rest));
     }
     // `--thumb-helper`: the process that decodes video thumbnails for the file manager, nothing else (see video_thumb): no window, no
     // settings, no logging; it talks on stdin and stdout and ends with them
-    if video_thumb_helper::is_arg(std::env::args().nth(1).as_deref()) {
+    if video_thumb_helper::is_arg(args().nth(1).as_deref()) {
         std::process::exit(video_thumb_helper::run());
     }
     // `--sound-helper`: the process that reads and plays the sounds of the grid's tiles, nothing else (see sound_helper)
-    if sound_helper::is_arg(std::env::args().nth(1).as_deref()) {
+    if sound_helper::is_arg(args().nth(1).as_deref()) {
         std::process::exit(sound_helper::run());
     }
     // `--audio-helper <file> ...`: one audio file converted in a process of its own, nothing else (see convert_audio)
-    if convert_audio::is_arg(std::env::args().nth(1).as_deref()) {
-        let rest: Vec<String> = std::env::args().skip(2).collect();
+    if convert_audio::is_arg(args().nth(1).as_deref()) {
+        let rest: Vec<String> = args().skip(2).collect();
         std::process::exit(convert_audio::run(&rest));
     }
     // `--convert-video-helper <source> <new file> ...`: the process that converts one video with Windows' Media Foundation, nothing
     // else (see convert_video): no window, no settings, no logging; it answers on stdout and ends with the file
-    if convert_video_helper::is_arg(std::env::args().nth(1).as_deref()) {
-        let rest: Vec<String> = std::env::args().skip(2).collect();
+    if convert_video_helper::is_arg(args().nth(1).as_deref()) {
+        let rest: Vec<String> = args().skip(2).collect();
         std::process::exit(convert_video_helper::run(&rest));
     }
     // `--cursor-blur`: the pointer motion blur's helper, nothing else (see cursor_blur): no settings, no logging, a window of its own
     // that clicks fall through; it reads its settings on stdin and ends with it
-    if cursor_blur::is_arg(std::env::args().nth(1).as_deref()) {
+    if cursor_blur::is_arg(args().nth(1).as_deref()) {
         std::process::exit(cursor_blur::run());
     }
     // `--state`: the running rustyfiles' open folders and selection as JSON, when the user has allowed it (issue 690; see state_api)
-    if std::env::args().nth(1).as_deref() == Some("--state") {
+    if args().nth(1).as_deref() == Some("--state") {
         std::process::exit(state_api::cli_main());
     }
     // `copy <items...> --to <folder>`: our copy engine from a terminal or a script, no window (see copy_cli)
-    if std::env::args().nth(1).as_deref() == Some(copy_cli::ARG) {
-        let rest: Vec<String> = std::env::args().skip(2).collect();
+    if args().nth(1).as_deref() == Some(copy_cli::ARG) {
+        let rest: Vec<String> = args().skip(2).collect();
         std::process::exit(copy_cli::run(&rest));
     }
     // `convert <files...> --to <format>`: the converter from a terminal or a script, no window (see convert_cli)
-    if std::env::args().nth(1).as_deref() == Some(convert_cli::ARG) {
-        let rest: Vec<String> = std::env::args().skip(2).collect();
+    if args().nth(1).as_deref() == Some(convert_cli::ARG) {
+        let rest: Vec<String> = args().skip(2).collect();
         std::process::exit(convert_cli::run(&rest));
     }
-    if std::env::args().nth(1).as_deref() == Some(convert_cli::HEIF_WORKER_ARG) {
+    if args().nth(1).as_deref() == Some(convert_cli::HEIF_WORKER_ARG) {
         let rest: Vec<_> = std::env::args_os().skip(2).collect();
         std::process::exit(convert_cli::run_heif_worker(&rest));
     }
     // `--table-helper <file> <format>`: one table file converted in a process of its own, nothing else (see convert_table)
-    if convert_table::is_arg(std::env::args().nth(1).as_deref()) {
-        let rest: Vec<String> = std::env::args().skip(2).collect();
+    if convert_table::is_arg(args().nth(1).as_deref()) {
+        let rest: Vec<String> = args().skip(2).collect();
         std::process::exit(convert_table::run(&rest));
     }
     // `--shell-probe`: what the shell host finds, windowless and read-only, before anything else is done (see shell::probe)
-    if std::env::args().nth(1).as_deref() == Some(shell::probe::ARG) {
+    if args().nth(1).as_deref() == Some(shell::probe::ARG) {
         std::process::exit(shell::probe::run());
     }
     // Velopack (installer / updater): first, it may run an install hook and exit
     installer::startup();
     // `--snip` while rustyfiles already runs: the running one takes it, without the wait for a start (issue 2810)
-    if snip::is_arg(std::env::args().nth(1).as_deref()) && snip::hand_over() {
+    if snip::is_arg(args().nth(1).as_deref()) && snip::hand_over() {
         return;
     }
     // A folder opened while rustyfiles already runs: handed over before anything else of the start is done (see `early_handover`)
@@ -1807,18 +1820,18 @@ pub fn main() {
     shell::cover::recover_explorer_icons();
     // `rustyfiles --shell-restart [--log=<filter>|--log=off]`: the running shell host (or dock) ends and starts again, the guard does not
     // count it as a crash; with `--log` the new one logs with that filter (kept in log-filter.txt until `--log=off`)
-    if std::env::args().nth(1).as_deref() == Some("--shell-restart") {
-        logfile::exit(shell_restart_cli(std::env::args().skip(2).collect()));
+    if args().nth(1).as_deref() == Some("--shell-restart") {
+        logfile::exit(shell_restart_cli(args().skip(2).collect()));
     }
     // a copy of this exe showing the update window while the installed one is replaced
-    if std::env::args().nth(1).as_deref() == Some(update_splash::ARG) {
+    if args().nth(1).as_deref() == Some(update_splash::ARG) {
         update_splash::run();
         return;
     }
     // The start at sign-in: the dock first, before anything of the app's own is prepared (see `dock::control::start_early`). One
     // line in the log says how long after Explorer this process came, so that a slow sign-in can be read from the log afterwards.
     // Not for a test copy that runs beside the real app.
-    if std::env::args().nth(1).as_deref() == Some(background::START_ARG) && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() {
+    if args().nth(1).as_deref() == Some(background::START_ARG) && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() {
         let age = rf_win::process_age_ms();
         let started = dock::control::start_early(&settings::Settings::load());
         let after_explorer = rf_win::explorer_age_ms().map(|e| e.saturating_sub(rf_win::process_age_ms()));
@@ -1834,7 +1847,7 @@ pub fn main() {
     // rustyfiles is this session's shell but its guard is gone (an update ends it): started again first (see `shell::lost_guard`).
     // Only a start the user means (Velopack starts the app with no argument): never the background start, which a guard (or
     // Explorer) makes, and never a test copy.
-    if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && shell::lost_guard::looks_at_start(std::env::args().nth(1).as_deref()) {
+    if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && shell::lost_guard::looks_at_start(args().nth(1).as_deref()) {
         std::thread::spawn(shell::lost_guard::restart_if_lost);
     }
 
@@ -1845,39 +1858,39 @@ pub fn main() {
     // `--settings=<category>/<page>#<id>` (design 4.13, `settings_nav::place_from_arg`): `preview/directlook` from DirectLook's
     // tray menu, `dock/dock` from the Dock, `system/diagnostics#action:speed_test` for the speed test; the old names
     // (`directlook`, `dock`, `speed`, `shell/dockright`...) still open what they opened
-    let settings_arg = std::env::args().nth(1).and_then(|a| a.strip_prefix("--settings=").map(str::to_string));
+    let settings_arg = args().nth(1).and_then(|a| a.strip_prefix("--settings=").map(str::to_string));
     // `--link rustyfiles://addon/<id>`: a link on a web page, by the scheme `after_install_or_update` registers. It opens the add-on's
     // card; a link that names none opens the store
     #[cfg(windows)]
     let settings_arg = settings_arg.or_else(|| {
-        (std::env::args().nth(1).as_deref() == Some(rf_win::link_scheme::ARG)).then(|| {
-            let link = std::env::args().nth(2).unwrap_or_default();
+        (args().nth(1).as_deref() == Some(rf_win::link_scheme::ARG)).then(|| {
+            let link = args().nth(2).unwrap_or_default();
             rf_win::link_scheme::addon_of(&link).map_or_else(|| "addons".to_string(), |id| format!("addons#{}{id}", settings_view::ADDON_ID))
         })
     });
     let open_look_settings = settings_arg.is_some();
     // `--pick <pipe>`: an app's Open/Save dialog (rustyfiles_dialog.dll) asks for a file
-    let pick = (std::env::args().nth(1).as_deref() == Some("--pick")).then(|| std::env::args().nth(2)).flatten();
+    let pick = (args().nth(1).as_deref() == Some("--pick")).then(|| args().nth(2)).flatten();
     // `--bar-preview`: our taskbar, as an ordinary window (see taskbar_preview)
     // `--desktop-preview`: our desktop, as an ordinary window (see shell::desktop); treated like the bar preview everywhere below
-    let desktop_preview = std::env::args().nth(1).as_deref() == Some(shell::desktop::args::ARG);
+    let desktop_preview = args().nth(1).as_deref() == Some(shell::desktop::args::ARG);
     // `--switcher-preview`: our window switcher, shown once (see shell::switcher); also treated like the bar preview below
-    let switcher_preview = std::env::args().nth(1).as_deref() == Some(shell::switcher::ARG);
-    let bar_preview = desktop_preview || switcher_preview || std::env::args().nth(1).as_deref() == Some("--bar-preview");
+    let switcher_preview = args().nth(1).as_deref() == Some(shell::switcher::ARG);
+    let bar_preview = desktop_preview || switcher_preview || args().nth(1).as_deref() == Some("--bar-preview");
     // `--quick-search`: the quick search window, as its hotkey opens it (a shortcut of the
     // user's own can run this)
-    let quick_search = std::env::args().nth(1).as_deref() == Some(quick_search::LAUNCH_ARG);
+    let quick_search = args().nth(1).as_deref() == Some(quick_search::LAUNCH_ARG);
     // `--hd-follow=<gid>`: started by HyperDownload's browser host: show that download (in the running window, or in a new one)
-    let hd_follow = std::env::args().nth(1).and_then(|a| a.strip_prefix("--hd-follow=").map(str::to_string));
+    let hd_follow = args().nth(1).and_then(|a| a.strip_prefix("--hd-follow=").map(str::to_string));
     // `--dock`: the dock (see dock/), a process of its own that lives beside the main rustyfiles. `--shell` is the same process under
     // its new name, the shell host (see shell/): the one with the desktop cover, the shell mode and the probe.
-    let dock = shell::is_host_arg(std::env::args().nth(1).as_deref());
+    let dock = shell::is_host_arg(args().nth(1).as_deref());
     // `--snip` with no rustyfiles running to take it: our own screen snip and nothing else (see snip/), no window of the app
-    let snip_only = snip::is_arg(std::env::args().nth(1).as_deref());
+    let snip_only = snip::is_arg(args().nth(1).as_deref());
     // `--no-window`: the main app with no window, started by the dock so that its search has the file index (see search_pipe)
-    let no_window = std::env::args().nth(1).as_deref() == Some(search_pipe::START_ARG);
+    let no_window = args().nth(1).as_deref() == Some(search_pipe::START_ARG);
     // the start at sign-in: no window (see background::START_ARG)
-    let background_start = std::env::args().nth(1).as_deref() == Some(background::START_ARG);
+    let background_start = args().nth(1).as_deref() == Some(background::START_ARG);
     if bar_preview || dock {
         quick_search::disable_hotkey();
     }
@@ -1885,9 +1898,9 @@ pub fn main() {
         // before the settings are loaded: the dock owns no tray icon, no name index and no hotkey
         background::DOCK_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
         // which mode it runs in: found by looking at the shell window (read-only); only logged for now
-        shell::note_host_start(&std::env::args().skip(1).collect::<Vec<_>>());
+        shell::note_host_start(&args().skip(1).collect::<Vec<_>>());
     }
-    let arg = std::env::args()
+    let arg = args()
         .nth(1)
         .map(|a| decode_file_uri_arg(trim_arg(&a)))
         .filter(|a| !a.is_empty());
@@ -1912,8 +1925,8 @@ pub fn main() {
     // with its error, and the first one that is there opens instead; `first_taken` is how many arguments that used up
     let mut first_taken = 1;
     let arg = match arg {
-        Some(a) if std::env::args().nth(2).is_some() && !a.starts_with("::") && !a.to_ascii_lowercase().starts_with("shell:") && !a.starts_with("/") && !a.starts_with('-') && !std::path::Path::new(&a).exists() => {
-            let later = std::env::args()
+        Some(a) if args().nth(2).is_some() && !a.starts_with("::") && !a.to_ascii_lowercase().starts_with("shell:") && !a.starts_with("/") && !a.starts_with('-') && !std::path::Path::new(&a).exists() => {
+            let later = args()
                 .enumerate()
                 .skip(2)
                 .map(|(i, x)| (i, folder_launch_arg(&x)))
@@ -1932,7 +1945,7 @@ pub fn main() {
     // Explorer's `/select,<file>`: its folder, with the file selected
     // (callers also write `/select, <file>`: the path then comes as the next argument)
     // (and `--select <file>`, issue 848: the same for scripts and agents that do not know Explorer's form)
-    let all_args = std::env::args().skip(1).collect::<Vec<_>>();
+    let all_args = args().skip(1).collect::<Vec<_>>();
     let dashed_select = all_args.first().is_some_and(|a| a.eq_ignore_ascii_case("--select") || a.to_ascii_lowercase().starts_with("--select="));
     let mut select = {
         select_arg(&all_args)
@@ -1961,6 +1974,14 @@ pub fn main() {
         *workspace::START_SELECT.lock().unwrap() = Some(name);
     }
     let arg = if select.is_some() { None } else { arg };
+    #[cfg(unix)]
+    let arg = match folder_not_unicode() {
+        Some(folder) => {
+            start = Some(Location::Path(folder));
+            None
+        }
+        None => arg,
+    };
     // desktop icons (This PC, Recycle Bin) arrive as shell namespaces: those we show ourselves
     if let Some(loc) = arg.as_deref().and_then(Location::from_shell_name) {
         start = Some(loc);
@@ -2112,7 +2133,7 @@ pub fn main() {
     // first (issue 125). Only plain folders that are there (one that is gone is passed over without a word), after a first argument that
     // was one too.
     let more_folders: Vec<String> = if matches!(start, Some(Location::Path(_))) && select.is_none() {
-        std::env::args()
+        args()
             .skip(first_taken + 1)
             .map(|a| folder_launch_arg(&a))
             .filter(|a| !a.is_empty() && !a.starts_with("--"))
@@ -2414,7 +2435,7 @@ pub fn main() {
                 cx.quit();
             }
             None if desktop_preview => {
-                let args: Vec<String> = std::env::args().skip(1).collect();
+                let args: Vec<String> = args().skip(1).collect();
                 shell::desktop::open_preview(shell::desktop::args::parse(&args, std::env::var(shell::desktop::args::ENV_DIR).ok().as_deref()), cx)
             }
             // (when no window could be made the process would stay with nothing on the screen and no tray icon: it ends here)

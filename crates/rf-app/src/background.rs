@@ -88,7 +88,7 @@ pub(crate) fn should_activate_main_services_at_start(is_pick: bool, quick_search
 /// manager's own process watches (not the Dock's, DirectLook's or a transient Open / Save dialog process); once a `--pick` process
 /// becomes the primary background/main instance, `MAIN_SERVICES_ACTIVE` lifts the skip so Explorer catch turns on too.
 pub fn sync_explorer_catch(on: bool) {
-    let is_pick = std::env::args().nth(1).as_deref() == Some("--pick");
+    let is_pick = crate::args().nth(1).as_deref() == Some("--pick");
     if !explorer_catch_allowed(side_process() || one_shot(), is_pick, MAIN_SERVICES_ACTIVE.load(Ordering::Relaxed)) {
         return;
     }

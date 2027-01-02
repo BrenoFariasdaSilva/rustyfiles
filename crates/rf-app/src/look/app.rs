@@ -268,7 +268,7 @@ pub fn main() {
 
     // (the tray icon is DirectLook's own: resource 2 of rustyfiles.exe, see rustyfiles.rc)
     rf_win::tray::set_icon_resource(2);
-    let raw: Vec<String> = std::env::args().skip(1).skip_while(|a| a == DISPATCH_ARG).collect();
+    let raw: Vec<String> = crate::args().skip(1).skip_while(|a| a == DISPATCH_ARG).collect();
     let first = parse_args(&raw.iter().map(String::as_str).collect::<Vec<_>>());
     let _instance = match rf_win::single_instance::acquire_app(&app_name(), &first.encode()) {
         rf_win::single_instance::Role::Forwarded => return,
