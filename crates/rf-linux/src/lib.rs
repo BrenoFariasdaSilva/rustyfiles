@@ -70,7 +70,10 @@ pub(crate) fn on_path(program: &str) -> bool {
             return answer;
         }
         let answer = std::env::split_paths(&path).any(|d| d.join(program).is_file());
-        answers.insert(program.to_string(), answer);
+        // (only a helper that is there is remembered: one installed while rustyfiles runs is found the next time it is asked for)
+        if answer {
+            answers.insert(program.to_string(), true);
+        }
         return answer;
     }
     std::env::split_paths(&path).any(|d| d.join(program).is_file())

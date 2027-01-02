@@ -411,11 +411,11 @@ pub(super) fn store_id(exe: &std::path::Path) -> Option<String> {
 /// when an update replaced the old versioned folder (#6251). Keeps `store_id` strict for live window matching.
 pub(super) fn repair_store_id(exe: &std::path::Path) -> Option<String> {
     // a pin whose app is gone cannot be repaired, and asking again every 20 seconds re-listed the package
-    // family and re-read its manifest for the life of the process: a failure is kept for ten minutes, so
-    // an app installed again is still picked up, just not at the next pin cycle
+    // family and re-read its manifest for the life of the process: a failure is kept for a minute, so
+    // an app that is being updated or installed again is still picked up soon
     static FAILED: std::sync::LazyLock<std::sync::Mutex<HashMap<std::path::PathBuf, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
     if let Ok(failed) = FAILED.lock()
-        && failed.get(exe).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(600))
+        && failed.get(exe).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60))
     {
         return None;
     }

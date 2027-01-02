@@ -248,11 +248,11 @@ pub fn parse(text: &str) -> Vec<Event> {
         moved_set.entry(uid.as_str()).or_default().insert(*day);
     }
     // the ones at another time than the series (a second meeting that day)
-    let mut own_time: HashMap<&str, HashSet<When>> = HashMap::new();
+    let mut own_time: HashMap<String, HashSet<When>> = HashMap::new();
     for (at, day) in &extra {
         let e = &events[*at];
         if e.start.written().1 != day.written().1 {
-            own_time.entry(e.uid.as_str()).or_default().insert(*day);
+            own_time.entry(e.uid.clone()).or_default().insert(*day);
         }
     }
     // each series' own exceptions as a set, for the added dates asked about below

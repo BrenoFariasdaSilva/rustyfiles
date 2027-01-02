@@ -184,7 +184,6 @@ enum Msg {
 }
 
 /// What is the same for every row of one frame.
-#[derive(Clone, Copy)]
 struct Frame {
     /// The row that stands for the open folder, and whether it is the folder's own row.
     mark: Option<(usize, bool)>,

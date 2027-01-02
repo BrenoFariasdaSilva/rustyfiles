@@ -218,10 +218,11 @@ impl DesktopModel {
                 kept.push(id);
             }
         }
+        let filter = self.vis.filter();
         for (origin, files) in [(FolderOrigin::User, &self.user), (FolderOrigin::Public, &self.public)] {
             let mut shown_files: Vec<(&String, &DesktopFile)> = Vec::new();
             for (key, f) in files {
-                if !self.virt.disabled && self.vis.accepts(f) {
+                if !self.virt.disabled && filter.accepts_fields(&f.name, f.is_dir, f.attrs) {
                     shown_files.push((key, f));
                 } else {
                     kept.push(ItemId::from_key(origin, key));

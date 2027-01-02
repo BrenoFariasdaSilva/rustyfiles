@@ -115,7 +115,7 @@ const LIMIT: usize = 2 * 1024 * 1024;
 
 fn inflate(bytes: &[u8]) -> Option<String> {
     let mut decoder = Decompress::new(true);
-    let mut out = Vec::with_capacity((bytes.len() * 4).min(LIMIT));
+    let mut out = Vec::with_capacity(LIMIT);
     let status = decoder.decompress_vec(bytes, &mut out, FlushDecompress::Finish).ok()?;
     if status != Status::StreamEnd || decoder.total_in() != bytes.len() as u64 || out.len() > LIMIT {
         return None;

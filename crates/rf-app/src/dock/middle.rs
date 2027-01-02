@@ -3502,7 +3502,7 @@ mod tests {
         assert!(shown(false, Some("right"), true).is_empty());
         // and no pin counts as this screen's while it is on: the menu's screen rows have nothing to say
         assert_eq!(super::split_given(&given, false, Some("left"), true), (Vec::new(), Vec::new()));
-        assert_eq!(super::split_given(&given, false, Some("left"), false), (vec![pin("b")], vec![pin("c")]));
+        assert_eq!(super::split_given(&given, false, Some("left"), false), (vec![&pin("b")], vec![&pin("c")]));
     }
 
     #[test]

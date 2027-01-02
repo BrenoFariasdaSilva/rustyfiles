@@ -1289,7 +1289,7 @@ impl Render for LeftIsland {
                                     super::actions::middle_click_app(&for_click, super::open_here::wish(me.mon, &for_click, cx));
                                     return;
                                 }
-                                let mut app = for_click.clone();
+                                let mut app = (*for_click).clone();
                                 if let Some(mid) = super::host::middle_island_on(me.mon, cx) {
                                     mid.read(cx).target_for_click(&mut app, cx);
                                 }
