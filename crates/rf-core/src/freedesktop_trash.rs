@@ -439,7 +439,7 @@ impl Trash {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        move_path(&item.trashed_path, &item.original_path)?;
+        restore_path(&item.trashed_path, &item.original_path)?;
         let _ = std::fs::remove_file(self.record_path(item));
         Ok(item.original_path.clone())
     }
@@ -611,6 +611,25 @@ fn absolute(path: &Path) -> PathBuf {
     }
 }
 
+/// [`move_path`] for a restore: a file another program saved at `to` after the look at the path is not replaced. A rename replaces a
+/// file without a word; a link to the trashed one is made only where nothing is. (A folder cannot be renamed over a file, nor over a
+/// folder that has something in it.)
+#[cfg(target_os = "linux")]
+fn restore_path(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(from)?.is_dir() {
+        return move_path(from, to);
+    }
+    match std::fs::hard_link(from, to) {
+        Ok(()) => std::fs::remove_file(from).inspect_err(|_| {
+            // (still in the trash, so it is not in both places)
+            let _ = std::fs::remove_file(to);
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        // another device, or a file system without such links
+        Err(_) => move_path(from, to),
+    }
+}
+
 /// Moves a file or a whole folder: a rename where that works, and a copy
 /// followed by a delete where the two live on different filesystems (a rename
 /// across devices fails with `CrossesDevices`). Only that error takes the copy
@@ -628,6 +647,8 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
             });
             let copied = match whole {
                 Ok(copied) => copied,
+                // something is at the name since: it is not ours to take back
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
                 Err(e) => {
                     // The copy did not finish, so the half-copied tree at `to`
                     // is not the item: take it back rather than leaving an
@@ -749,7 +770,13 @@ fn copy_into(from: &Path, to: &Path, copied: &mut Vec<(PathBuf, AsRead)>) -> std
         // (the names in it; best effort, as every file in it is on the disk)
         let _ = on_disk(to);
     } else if meta.is_file() {
-        std::fs::copy(from, to)?;
+        // (made new: `fs::copy` writes over a file that is there; closed to others until it has the item's permissions)
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut read = std::fs::File::open(from)?;
+        let mut copy = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)?;
+        std::io::copy(&mut read, &mut copy)?;
+        copy.set_permissions(meta.permissions())?;
+        drop(copy);
         keep_dates(to, &meta);
         on_disk(to)?;
     } else {
@@ -1014,6 +1041,20 @@ mod linux_tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "a newer file with the same name");
         assert!(trash.files_dir().join("keep.txt").exists());
         assert!(trash.info_dir().join("keep.txt.trashinfo").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The file came after the look at the path: neither the rename nor the copy to another device writes over it.
+    #[test]
+    fn a_file_saved_at_the_place_meanwhile_is_not_replaced() {
+        let (_trash, root) = test_trash("restore-late");
+        let (from, to) = (root.join("trashed.txt"), root.join("there.txt"));
+        write_file(&from, "trashed");
+        write_file(&to, "saved meanwhile");
+        assert_eq!(restore_path(&from, &to).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(copy_tree(&from, &to).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&to).unwrap(), "saved meanwhile");
+        assert_eq!(fs::read_to_string(&from).unwrap(), "trashed");
         let _ = fs::remove_dir_all(&root);
     }
 

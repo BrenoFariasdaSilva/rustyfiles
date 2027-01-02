@@ -272,6 +272,40 @@ impl WriteBehind {
     }
 }
 
+/// What is at `dst` when its copy begins: another program may save there while a big file is on its way.
+#[derive(PartialEq)]
+struct Target(Option<(u64, u64, u64, i64, i64)>);
+
+impl Target {
+    fn of(dst: &Path) -> Self {
+        Target(std::fs::symlink_metadata(dst).ok().map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())))
+    }
+
+    /// Gives the finished part its name, over the file that was there at the start and over no other.
+    fn take(&self, part: &Path, dst: &Path) -> std::io::Result<()> {
+        if self.0.is_none() {
+            return rename_new(part, dst);
+        }
+        if *self != Self::of(dst) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the file to replace changed during the copy"));
+        }
+        std::fs::rename(part, dst)
+    }
+}
+
+/// A rename that replaces nothing. A file system without such a call (some network and FUSE ones) is asked first instead.
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    match crate::fileops::rename_no_replace(from, to) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => {
+            if exists(to) {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            std::fs::rename(from, to)
+        }
+        other => other,
+    }
+}
+
 /// Copies one file's bytes, permissions and times; a link as a link.
 fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     let md = std::fs::symlink_metadata(src)?;
@@ -295,10 +329,11 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     }
     let from = std::fs::File::open(src)?;
     let verify = run.tracker.verify_mode();
+    let target = Target::of(dst);
     let (tmp, to) = create_part(dst, verify)?;
     let result = write_part(src, from, to, &md, run, verify).and_then(|finished| {
         if finished {
-            std::fs::rename(&tmp, dst)?;
+            target.take(&tmp, dst)?;
         }
         Ok(finished)
     });
@@ -822,7 +857,8 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
             if !dst.is_dir() || !src.is_dir() {
                 // A file renamed over a file replaces it in one step on Linux, so a rename that
                 // fails leaves the old file as it was.
-                match std::fs::rename(src, dst) {
+                let moved = if replace.is_some() && exists(dst) { std::fs::rename(src, dst) } else { rename_new(src, dst) };
+                match moved {
                     Ok(()) => {
                         run.drop_bytes(counted.bytes);
                         run.done_items = run.done_items.saturating_add(counted.items.saturating_sub(1));
@@ -1724,6 +1760,26 @@ mod tests {
 
     /// Simulate a name becoming occupied after planning, even on a case-sensitive
     /// test filesystem. The real exFAT lookup returns the earlier file via either spelling.
+    /// Saved at the target while the copy is being written: neither a new file nor a newer version of the old one is lost.
+    #[test]
+    fn a_file_saved_at_the_target_during_the_copy_stays() {
+        let dir = std::env::temp_dir().join(format!("rf-ops-late-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (part, dst) = (dir.join("part"), dir.join("a.txt"));
+        std::fs::write(&part, b"copied").unwrap();
+        let free = Target::of(&dst);
+        std::fs::write(&dst, b"saved").unwrap();
+        assert_eq!(free.take(&part, &dst).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        let old = Target::of(&dst);
+        std::fs::write(&dst, b"saved again").unwrap();
+        assert!(old.take(&part, &dst).is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"saved again");
+        Target::of(&dst).take(&part, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"copied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_late_arrival_is_kept_and_undo_records_the_actual_name() {
         let d = scratch("late-arrival");
