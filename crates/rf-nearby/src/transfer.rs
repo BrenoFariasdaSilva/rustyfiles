@@ -38,16 +38,18 @@ pub fn collect(paths: &[PathBuf]) -> anyhow::Result<(Vec<Item>, Vec<Option<PathB
     for p in paths {
         let own = p.file_name().ok_or_else(|| anyhow!("{} has no name", p.display()))?.to_string_lossy().to_string();
         let name = std::iter::once(own.clone()).chain((2..).map(|n| numbered(&own, n))).find(|n| used.insert(folded(n))).unwrap_or(own);
-        walk(p, &name, &mut items, &mut sources)?;
+        // (names go on the wire in NFC: macOS hands out NFD, the others expect NFC; each name is put in NFC once, here and in `walk`)
+        use unicode_normalization::UnicodeNormalization as _;
+        walk(p, name.nfc().collect(), &mut items, &mut sources)?;
     }
     anyhow::ensure!(!items.is_empty() || paths.is_empty(), "there is no file to send");
     Ok((items, sources))
 }
 
-fn walk(path: &Path, rel: &str, items: &mut Vec<Item>, sources: &mut Vec<Option<PathBuf>>) -> anyhow::Result<()> {
+/// `rel` is already in NFC (see `collect`); a child's own name is put in NFC once and added after a slash, which no
+/// composition crosses, so the whole path is the NFC of what the old code built and normalised again at every level.
+fn walk(path: &Path, rel: String, items: &mut Vec<Item>, sources: &mut Vec<Option<PathBuf>>) -> anyhow::Result<()> {
     use unicode_normalization::UnicodeNormalization as _;
-    // (names go on the wire in NFC: macOS hands out NFD, the others expect NFC)
-    let rel: String = rel.nfc().collect();
     // (a link is sent as a link, never followed: a bundle's links must arrive as links, and following one could send half the disk)
     let meta = std::fs::symlink_metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
     let mtime = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
@@ -65,8 +67,8 @@ fn walk(path: &Path, rel: &str, items: &mut Vec<Item>, sources: &mut Vec<Option<
             sources.push(None);
         }
         for c in children {
-            let child_rel = format!("{rel}/{}", c.file_name().to_string_lossy());
-            walk(&c.path(), &child_rel, items, sources)?;
+            let child_rel = format!("{rel}/{}", c.file_name().to_string_lossy().nfc().collect::<String>());
+            walk(&c.path(), child_rel, items, sources)?;
         }
     } else if meta.is_file() {
         items.push(Item { path: rel, size: meta.len(), mode: mode_of(&meta), mtime, ..Default::default() });
@@ -1073,6 +1075,17 @@ mod tests {
         let (items, sources) = collect(&["a/docs", "b/docs", "c/Docs"].map(|p| dir.path().join(p))).unwrap();
         assert_eq!(items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["docs/1.txt", "docs (2)/2.txt", "Docs (3)/3.txt"]);
         assert_eq!(sources[1], Some(dir.path().join("b/docs/2.txt")));
+    }
+
+    #[test]
+    fn names_written_the_mac_way_go_out_composed_once() {
+        // (macOS hands out NFD: e + combining acute; the offer carries the composed letter, at every level)
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("cafe\u{301}");
+        std::fs::create_dir_all(folder.join("de\u{301}ja\u{300}")).unwrap();
+        std::fs::write(folder.join("de\u{301}ja\u{300}").join("re\u{301}sume\u{301}.txt"), b"x").unwrap();
+        let (items, _) = collect(&[folder]).unwrap();
+        assert_eq!(items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["caf\u{e9}/d\u{e9}j\u{e0}/r\u{e9}sum\u{e9}.txt"]);
     }
 
     #[test]
