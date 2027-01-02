@@ -401,6 +401,9 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
 
     // 3. names that are free, in the order of the facts
     let mut taken: HashSet<String> = HashSet::new();
+    // The next clash number to try for a destination that has clashed before, so a thousand
+    // files wanting one name do not each walk the taken numbers again from the plain name.
+    let mut next_clash: HashMap<String, u32> = HashMap::new();
     for c in cands {
         if looping.contains(&c.rule) {
             continue;
@@ -435,11 +438,28 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
         let name = base.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut dest = base;
         let mut dest_norm = dest_norm;
-        let mut n = 1u32;
+        let mut n = next_clash.get(&dest_norm).copied().unwrap_or(1);
+        // Kept only once a clash makes it worth remembering for the next file.
+        let mut base_norm = None;
+        if n > 1 {
+            base_norm = Some(dest_norm.clone());
+            dest = dir.join(numbered_name(&name, n));
+            dest_norm = norm(&dest);
+        }
         let ok = loop {
-            // A name this plan has taken is not asked about on disk again.
-            if !taken.contains(&dest_norm) && !(ctx.exists)(&dest) {
-                break true;
+            if n > MAX_CLASH {
+                break false;
+            }
+            // A name this plan has taken, or found taken on disk, is not asked about again:
+            // the plan is one point-in-time answer, and taken names only accumulate.
+            if !taken.contains(&dest_norm) {
+                if !(ctx.exists)(&dest) {
+                    break true;
+                }
+                taken.insert(dest_norm.clone());
+            }
+            if base_norm.is_none() {
+                base_norm = Some(dest_norm.clone());
             }
             n += 1;
             if n > MAX_CLASH {
@@ -448,6 +468,9 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
             dest = dir.join(numbered_name(&name, n));
             dest_norm = norm(&dest);
         };
+        if let Some(base_norm) = base_norm {
+            next_clash.insert(base_norm, n + 1);
+        }
         if !ok {
             out.skipped.push(skip(SkipReason::TooManyClashes));
             continue;
@@ -648,6 +671,30 @@ mod tests {
                 format!(r"{PICS}\b.jpg"),
                 format!(r"{PICS}\b (2).jpg"),
                 format!(r"{PICS}\c.jpg"),
+            ]
+        );
+    }
+
+    #[test]
+
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    fn same_name_files_keep_the_numbering_and_use_a_gap_on_disk() {
+        let mut r = rule(1, "r", vec![ext(&["jpg"])], to_pics());
+        r.subfolders = true;
+        let facts: Vec<FileFact> = (0..5).map(|i| file(&format!(r"{DL}\alt{i}"), "a.jpg")).collect();
+        // the plain name, (2) and (4) are on disk: the gap at (3) is used, then numbering goes on
+        let existing = [format!(r"{PICS}\a.jpg"), format!(r"{PICS}\a (2).jpg"), format!(r"{PICS}\a (4).jpg")];
+        let existing: Vec<&str> = existing.iter().map(String::as_str).collect();
+        let p = run(&[r], &facts, &existing);
+        let dest: Vec<String> = moved(&p).into_iter().map(|(_, d)| d).collect();
+        assert_eq!(
+            dest,
+            [
+                format!(r"{PICS}\a (3).jpg"),
+                format!(r"{PICS}\a (5).jpg"),
+                format!(r"{PICS}\a (6).jpg"),
+                format!(r"{PICS}\a (7).jpg"),
+                format!(r"{PICS}\a (8).jpg"),
             ]
         );
     }
