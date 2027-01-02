@@ -478,10 +478,13 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         if stopped() {
             return Ok(false);
         }
-        for e in std::fs::read_dir(exact(&d))?.flatten() {
+        for e in std::fs::read_dir(exact(&d))? {
             if stopped() {
                 return Ok(false);
             }
+            // an entry that cannot be read is not skipped: flattening past it reported
+            // success with that file still in its subfolder
+            let e = e?;
             let p = d.join(e.file_name());
             let ft = e.file_type()?;
             if ft.is_dir() && !ft.is_symlink() {
@@ -522,8 +525,12 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         if stopped() {
             return Ok(false);
         }
-        if std::fs::remove_dir(exact(&d)).is_ok() {
-            rec.removed.push(d);
+        match std::fs::remove_dir(exact(&d)) {
+            Ok(()) => rec.removed.push(d),
+            // already gone is the state flatten wanted; anything else, a folder that is
+            // not empty above all, is a failure and not a finished flatten
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
     (t.on_progress)(total, total, None);
@@ -3277,6 +3284,28 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn a_flatten_that_leaves_a_folder_behind_reports_failure() {
+        // a file appears in the subfolder while flattening moves the collected ones out:
+        // the folder cannot be removed, and that is not a finished flatten
+        let root = std::env::temp_dir().join(format!("rf-flatten-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("a/one.txt"), b"1").unwrap();
+        let sub = root.join("a");
+        let t = fileops::Tracker::new(
+            Box::new(move |_, _, _| {
+                let _ = std::fs::write(sub.join("late.txt"), b"late");
+            }),
+            Default::default(),
+        );
+        let mut rec = Flattened::default();
+        assert!(flatten(&root, &t, &mut rec).is_err(), "the folder left behind is reported");
+        assert_eq!(rec.moves.len(), 1, "what did move is still recorded for undo");
+        assert!(root.join("a/late.txt").is_file());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
