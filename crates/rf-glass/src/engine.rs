@@ -1237,6 +1237,8 @@ struct Engine {
     last_foreground: isize,
     /// The root owner that counted as in front at the last look (see `front_root`).
     front_root: isize,
+    /// The window in front that filled its monitor at the last look, and whether another program's (see `cover::game_monitor`).
+    front_program: Option<(isize, bool)>,
     last_cover_check: Instant,
     cover_due: bool,
     /// What the window manager last said about each window (`DwmFacts`, asked at most every `DWM_ASK_EVERY`).
@@ -1341,6 +1343,7 @@ impl Engine {
             parked: Parking::default(),
             last_foreground: 0,
             front_root: 0,
+            front_program: None,
             last_cover_check: Instant::now(),
             cover_due: true,
             dwm: BTreeMap::new(),
@@ -1549,9 +1552,12 @@ impl Engine {
         let under_pointer = root_at_pointer();
         let freeze_all = super::freeze_when_behind();
         let rules = rest::rules_on();
+        let game = if rules { cover::game_monitor(&mut self.front_program) } else { None };
         let mut thawed = false;
         for w in self.wins.values_mut().filter(|w| w.visible && !w.covered) {
-            let (facts, last) = rest::facts_of(root_owner(w.hwnd), fg_root, under_pointer, w.last_front, now, freeze_all && w.freezable, w.had_picture);
+            let settled = w.presented.is_some() && !w.dirty && !w.shape_moving(now) && !w.lenses.animating();
+            let rests = rest::rests_for_game(game, w.geo.map(|g| g.hmon), settled);
+            let (facts, last) = rest::facts_of(root_owner(w.hwnd), fg_root, under_pointer, w.last_front, now, (freeze_all && w.freezable) || rests, w.had_picture);
             w.last_front = last;
             w.care = rest::care_under(rules, &facts);
             thawed |= w.set_frozen(w.care == Care::Frozen);
