@@ -34,6 +34,10 @@ impl ItemId {
     pub fn virtual_item(k: VirtualKind) -> Self {
         ItemId(k.parsing_name())
     }
+    /// The id for a name already lower-cased, as the model's maps keep it.
+    fn from_key(origin: FolderOrigin, key: &str) -> Self {
+        ItemId(format!("{}:{key}", match origin { FolderOrigin::User => "u", FolderOrigin::Public => "p" }))
+    }
     pub fn file(origin: FolderOrigin, name: &str) -> Self {
         match origin {
             FolderOrigin::User => Self::user(name),
@@ -193,22 +197,31 @@ impl DesktopModel {
     /// "show hidden" rules, virtual items that are off, everything when the desktop is switched off), and whether both folders have
     /// been listed. Pass this to `Store::resolve`, never `items()` alone: the list of what is drawn says nothing about what is gone.
     pub fn listing(&self) -> OwnedListing {
-        let shown: Vec<ItemId> = self.items().into_iter().map(|i| i.id).collect();
-        let on: std::collections::BTreeSet<&ItemId> = shown.iter().collect();
+        // The ids only, worked out directly: this used to build the full sorted item list just to take the ids from it, then
+        // recompute every file's id to find the ones that were not shown. It is asked on every refresh, beside `items()` itself.
+        // The order is the one `items()` gives: virtual items first, then each folder's shown files in natural name order with
+        // folders first; kept items in the order they were listed in before.
+        let mut shown: Vec<ItemId> = Vec::new();
         let mut kept: Vec<ItemId> = Vec::new();
         for k in VirtualKind::ALL {
             let id = ItemId::virtual_item(k);
-            if !on.contains(&id) {
+            if !self.virt.disabled && self.virt.shown.contains(&k) {
+                shown.push(id);
+            } else {
                 kept.push(id);
             }
         }
         for (origin, files) in [(FolderOrigin::User, &self.user), (FolderOrigin::Public, &self.public)] {
-            for f in files.values() {
-                let id = ItemId::file(origin, &f.name);
-                if !on.contains(&id) {
-                    kept.push(id);
+            let mut shown_files: Vec<(&String, &DesktopFile)> = Vec::new();
+            for (key, f) in files {
+                if !self.virt.disabled && self.vis.accepts(f) {
+                    shown_files.push((key, f));
+                } else {
+                    kept.push(ItemId::from_key(origin, key));
                 }
             }
+            shown_files.sort_by(|a, b| b.1.is_dir.cmp(&a.1.is_dir).then_with(|| natural_cmp(&a.1.name, &b.1.name)));
+            shown.extend(shown_files.into_iter().map(|(key, _)| ItemId::from_key(origin, key)));
         }
         OwnedListing { shown, kept, complete: self.listed.0 && self.listed.1 }
     }
@@ -629,6 +642,7 @@ mod tests {
         m.set_visibility(Visibility { show_hidden: true, ..Default::default() });
         let l = m.listing();
         assert!(l.shown.contains(&ItemId::user("h.txt")) && !l.kept.contains(&ItemId::user("h.txt")));
+        assert_eq!(l.shown, m.items().into_iter().map(|i| i.id).collect::<Vec<_>>(), "the shown ids are the items, in their order");
         // "show desktop icons" off: nothing is drawn and everything is kept
         m.set_virtuals(VirtualState { shown: vec![VirtualKind::RecycleBin], disabled: true, ..Default::default() });
         let l = m.listing();
