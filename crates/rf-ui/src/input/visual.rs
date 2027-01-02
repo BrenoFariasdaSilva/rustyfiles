@@ -257,8 +257,12 @@ impl Edges {
         let mut rest = self.glyphs.as_slice();
         let mut start = None;
         while let Some(&(_, x)) = rest.first() {
-            let n = rest.partition_point(|g| g.1 == x);
-            let selected = rest[..n].iter().any(|g| range.contains(&g.0));
+            let mut n = 0;
+            let mut selected = false;
+            while n < rest.len() && rest[n].1 == x {
+                selected |= range.contains(&rest[n].0);
+                n += 1;
+            }
             if selected {
                 start.get_or_insert(x);
             } else if let Some(left) = start.take() {
