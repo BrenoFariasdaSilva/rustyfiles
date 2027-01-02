@@ -1621,11 +1621,21 @@ pub mod fastcopy {
 
     impl Conflict {
         pub fn mismatched(&self) -> bool { self.src_dir != self.dst_dir }
+
+        /// The answer for an engine that asks about one file at a time: [`Resolve::Newer`] by the two dates of this question.
+        pub fn settled(&self, answer: Resolve) -> Resolve {
+            match answer {
+                Resolve::Newer if self.src_time.zip(self.dst_time).is_some_and(|(from, to)| from > to) => Resolve::Replace,
+                Resolve::Newer => Resolve::Skip,
+                other => other,
+            }
+        }
     }
 
-    /// As on Windows: `As` is "keep both" under a name the user typed.
+    /// As on Windows: `As` is "keep both" under a name the user typed, `Newer` merges a folder and replaces only the files in it
+    /// that are newer here.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum Resolve { Replace, Skip, KeepBoth, As(String) }
+    pub enum Resolve { Replace, Skip, KeepBoth, As(String), Newer }
 
     #[derive(Debug, Clone, Default)]
     pub struct Outcome {

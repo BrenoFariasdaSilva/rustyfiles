@@ -2394,6 +2394,7 @@ fn plan_upload(
     }
     let answers = ask(&clashes.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>())?;
     for ((c, name), r) in clashes.into_iter().zip(answers) {
+        let r = c.settled(r);
         let r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
         let wanted = match &r {
             Resolve::Skip => continue,
@@ -2531,9 +2532,9 @@ fn ask_taken(
             }
         })
         .collect();
-    let answers = ask(&list)?.into_iter().map(|a| match a {
+    let answers = ask(&list)?.into_iter().zip(&list).map(|(a, c)| match c.settled(a) {
         Resolve::Replace => Taken::Replace,
-        Resolve::Skip => Taken::Skip,
+        Resolve::Skip | Resolve::Newer => Taken::Skip,
         Resolve::KeepBoth => Taken::KeepBoth,
         Resolve::As(name) => Taken::As(name),
     });

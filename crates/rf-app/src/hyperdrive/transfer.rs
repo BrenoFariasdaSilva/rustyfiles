@@ -363,8 +363,9 @@ fn plan(session: &Session, kind: Transfer, sources: Vec<Endpoint>, dest: &Endpoi
         let mut skip = HashSet::new();
         for ((index, clash), answer) in indices.into_iter().zip(conflicts).zip(answers) {
             let job = &mut jobs[index];
+            let answer = clash.settled(answer);
             match answer {
-                Resolve::Skip => { skip.insert(index); }
+                Resolve::Skip | Resolve::Newer => { skip.insert(index); }
                 Resolve::Replace if !clash.src_dir && !clash.dst_dir => job.replace = true,
                 Resolve::Replace => bail!("{}", t!("Bir klasörün üzerine yazılamaz. Atla veya İkisini de tut seçeneğini kullanın.")),
                 Resolve::KeepBoth | Resolve::As(_) => {

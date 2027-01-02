@@ -294,6 +294,8 @@ impl ConflictView {
             .list
             .iter()
             .map(|c| match (c.src_time, c.dst_time) {
+                // (a folder's own date says nothing about the files in it: issue 8997)
+                _ if c.src_dir && c.dst_dir && !cloud_folder(c) => Resolve::Newer,
                 (Some(a), Some(b)) if a > b && !c.mismatched() && !cloud_folder(c) => Resolve::Replace,
                 _ => Resolve::Skip,
             })
@@ -350,7 +352,7 @@ fn label(r: &Resolve) -> &'static str {
     match r {
         // (given on the strip only, for one item; it is not one of this list's choices)
         Resolve::KeepBoth | Resolve::As(_) => t!("İkisini de tut"),
-        Resolve::Replace => t!("Değiştir"),
+        Resolve::Replace | Resolve::Newer => t!("Değiştir"),
         Resolve::Skip => t!("Atla"),
     }
 }
@@ -403,8 +405,8 @@ impl ConflictView {
         let one = self.list.len() == 1;
         let text = |r: Option<Resolve>| -> (&'static str, &'static str) {
             match (r, one) {
-                (Some(Resolve::Replace), true) => (t!("Dosyayı değiştir"), t!("Gelen dosya, hedeftekinin yerine geçer")),
-                (Some(Resolve::Replace), false) => (t!("Dosyaları değiştir"), t!("Gelenler, hedeftekilerin yerine geçer")),
+                (Some(Resolve::Replace | Resolve::Newer), true) => (t!("Dosyayı değiştir"), t!("Gelen dosya, hedeftekinin yerine geçer")),
+                (Some(Resolve::Replace | Resolve::Newer), false) => (t!("Dosyaları değiştir"), t!("Gelenler, hedeftekilerin yerine geçer")),
                 (Some(Resolve::Skip), true) => (t!("Bu dosyayı atla"), t!("Hedefteki olduğu gibi kalır")),
                 (Some(Resolve::Skip), false) => (t!("Bu dosyaları atla"), t!("Hedeftekiler olduğu gibi kalır")),
                 (Some(Resolve::KeepBoth | Resolve::As(_)), true) => (t!("İkisini de tut"), t!("Gelen dosya \"(2)\" gibi yeni bir adla eklenir")),

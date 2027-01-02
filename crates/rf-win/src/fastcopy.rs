@@ -85,6 +85,15 @@ impl Conflict {
     pub fn mismatched(&self) -> bool {
         self.src_dir != self.dst_dir
     }
+
+    /// The answer for an engine that asks about one file at a time: [`Resolve::Newer`] by the two dates of this question.
+    pub fn settled(&self, answer: Resolve) -> Resolve {
+        match answer {
+            Resolve::Newer if self.src_time.zip(self.dst_time).is_some_and(|(from, to)| from > to) => Resolve::Replace,
+            Resolve::Newer => Resolve::Skip,
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -95,6 +104,8 @@ pub enum Resolve {
     /// Kept beside the one there under this name ("Copy as…", discussion 1194). A name that is taken as well, or that is not a
     /// plain name, is numbered from there as KeepBoth numbers: never a replace.
     As(String),
+    /// A folder over a folder: replace only the files in it that are newer here (issue 8997).
+    Newer,
 }
 
 /// A name that stays in the folder it is given for: not empty, no separator, no drive or stream colon, not "." or "..".
@@ -434,6 +445,7 @@ impl Plan {
     fn resolve(&mut self, answers: &[Resolve]) {
         let conflicts = std::mem::take(&mut self.conflicts);
         for ((c, mut job), r) in conflicts.into_iter().zip(answers.iter().cloned()) {
+            let r = c.settled(r);
             let mut r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
             // Two sources of one name into one destination (issue 2190): the first "replace"
             // takes the name; a second would write over it, and a move would then delete both
@@ -442,7 +454,7 @@ impl Plan {
                 r = Resolve::KeepBoth;
             }
             match r {
-                Resolve::Skip => {}
+                Resolve::Skip | Resolve::Newer => {}
                 Resolve::Replace => {
                     job.replace = true;
                     self.replaced += c.dst_size;
@@ -2096,7 +2108,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let mut plan_records: Vec<&mut Vec<String>> = l.records.iter_mut().filter(|r| r[0] == "J" && r.len() == 6).collect();
     for ((i, c), answer) in at.into_iter().zip(&strangers).zip(answers) {
         let j = &mut jobs[i];
-        match answer {
+        match c.settled(answer) {
             Resolve::Skip => {
                 skipped.insert(i);
             }
@@ -2572,6 +2584,16 @@ mod leftover_tests {
 mod tests {
 
     /// Issue 938: Windows uses the faster plain copy when either end is on SMB.
+    #[test]
+    fn only_newer_is_settled_by_the_dates_of_the_question() {
+        let at = |s| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        let ask = |from, to| Conflict { src: "a".into(), dst: "b".into(), src_dir: true, dst_dir: true, src_size: 0, dst_size: 0, src_time: from, dst_time: to };
+        assert_eq!(ask(at(2), at(1)).settled(Resolve::Newer), Resolve::Replace);
+        assert_eq!(ask(at(1), at(1)).settled(Resolve::Newer), Resolve::Skip);
+        assert_eq!(ask(None, at(1)).settled(Resolve::Newer), Resolve::Skip);
+        assert_eq!(ask(at(1), at(2)).settled(Resolve::KeepBoth), Resolve::KeepBoth);
+    }
+
     #[test]
     fn only_what_moves_into_an_encrypted_folder_is_encrypted() {
         use super::wants_encryption;

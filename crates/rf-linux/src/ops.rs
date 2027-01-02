@@ -56,6 +56,10 @@ struct Run<'a> {
     errors: Vec<String>,
     /// What came into folders that were there already, for Undo: taking such a folder itself back took its old files along (issue 9003).
     arrived: Vec<(PathBuf, PathBuf)>,
+    /// The item in hand is a folder merged with "replace only newer ones": a file at the destination that is as new or newer stays.
+    newer_only: bool,
+    /// How many files it left where they were for that reason.
+    stayed: usize,
 }
 
 impl Run<'_> {
@@ -482,6 +486,7 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run, mut copied: Option<&mut Vec<
             return true;
         }
     };
+    let stayed = run.stayed;
     if md.is_dir() {
         let merging = dst.is_dir();
         if !merging {
@@ -529,6 +534,15 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run, mut copied: Option<&mut Vec<
                 continue;
             }
             let (merges, before) = (merges(&child, &target), run.errors.len());
+            // (by each file's own date, not by the folders': issue 8997)
+            if run.newer_only && old.is_some() && !merges && !is_newer(&child, &target) {
+                let mut left = Totals::default();
+                measure(&child, &mut left);
+                run.drop_bytes(left.bytes);
+                run.step(&child);
+                run.stayed += 1;
+                continue;
+            }
             if !copy_tree(&child, &target, run, copied.as_deref_mut()) {
                 return false;
             }
@@ -555,10 +569,17 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run, mut copied: Option<&mut Vec<
             }
         }
     }
-    if let Some(copied) = copied {
+    // (a folder in which something stayed is not empty: a move leaves it)
+    if let Some(copied) = copied && run.stayed == stayed {
         copied.push((src.to_owned(), SourceVersion::of(&md)));
     }
     true
+}
+
+/// Whether `src` was changed after `dst`; not when one of the two dates cannot be read.
+fn is_newer(src: &Path, dst: &Path) -> bool {
+    let changed = |p: &Path| std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
+    changed(src).zip(changed(dst)).is_some_and(|(from, to)| from > to)
 }
 
 /// Whether the folder `src` goes into the folder `dst` that is there already.
@@ -632,6 +653,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     let mut plan: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut conflict_indices = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
+    let mut newer_only: HashSet<PathBuf> = HashSet::new();
     for src in sources {
         let Some(name) = tracker.arriving_name(src) else { continue };
         let dst = dest_dir.join(&name);
@@ -682,9 +704,13 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
             // A file never takes the place of a folder, nor a folder that of a file: both are kept, as on Windows. The folder was
             // deleted for good before the copy began, also when the file to copy was in it (issue 8996).
             let r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
+            let r = if c.src_dir && c.dst_dir { r } else { c.settled(r) };
             match r {
                 // (a folder over a folder merges)
                 Resolve::Replace => {}
+                Resolve::Newer => {
+                    newer_only.insert(c.src.clone());
+                }
                 Resolve::Skip => {
                     skip[i] = true;
                 }
@@ -722,7 +748,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     for (src, _) in &plan {
         measure(src, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new() };
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new(), newer_only: false, stayed: 0 };
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(totals.items.max(1), 0, None);
 
@@ -774,6 +800,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
         let before = run.errors.len();
         let merged = merges(src, dst);
         run.arrived.clear();
+        run.newer_only = newer_only.contains(src);
         let mut copied = Vec::new();
         if !copy_tree(src, dst, &mut run, move_dir.is_some().then_some(&mut copied)) {
             return Ok(false);
@@ -870,7 +897,7 @@ fn delete_all(paths: &[PathBuf], mounts: &[crate::devices::Mount], tracker: &Tra
             measure(p, &mut totals);
         }
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new() };
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new(), newer_only: false, stayed: 0 };
     for p in paths {
         // Nothing of such a folder is deleted: the walk went on into the other drive and emptied that too (issue 9017).
         if let Some(place) = mounted_in(p, mounts) {
@@ -894,7 +921,7 @@ fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], trac
     for p in paths {
         measure(p, &mut totals);
     }
-    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new() };
+    let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new(), newer_only: false, stayed: 0 };
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(totals.items.max(1), 0, None);
     for p in paths {
@@ -1403,7 +1430,7 @@ mod tests {
         let to = std::fs::OpenOptions::new().write(true).open(name).unwrap();
         assert!(to.set_permissions(std::fs::Permissions::from_mode(0o644)).is_err());
         let t = tracker();
-        let mut run = Run { tracker: &t, done_items: 0, total_items: 1, done_bytes: 0, total_bytes: 5, last_report: None, errors: Vec::new(), arrived: Vec::new() };
+        let mut run = Run { tracker: &t, done_items: 0, total_items: 1, done_bytes: 0, total_bytes: 5, last_report: None, errors: Vec::new(), arrived: Vec::new(), newer_only: false, stayed: 0 };
         let md = std::fs::metadata(&src).unwrap();
         assert!(write_part(&src, std::fs::File::open(&src).unwrap(), to, &md, &mut run, Verify::Off).unwrap());
         assert_eq!(std::fs::read(name).unwrap(), b"hello\n");
@@ -1805,6 +1832,37 @@ mod tests {
         assert_eq!(std::fs::read(d.join("out/src/a")).unwrap(), b"new");
         assert_eq!(std::fs::read(d.join("out/src/b")).unwrap(), b"other");
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Issue 8997: the folders' own dates do not decide for the files in them.
+    #[test]
+    fn replacing_only_newer_ones_goes_by_each_file_in_a_merged_folder() {
+        for kind in [Transfer::Copy, Transfer::Move] {
+            let d = scratch("merge-newer");
+            let (from, to) = (d.join("in/docs"), d.join("out/docs"));
+            let put = |path: PathBuf, text: &str, secs: u64| {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, text).unwrap();
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+            };
+            put(to.join("old"), "there", 1_000);
+            put(to.join("sub/new"), "there", 9_000);
+            put(from.join("old"), "came", 5_000);
+            put(from.join("sub/new"), "came", 5_000);
+            put(from.join("sub/only"), "came", 5_000);
+            let mut t = tracker();
+            t.ask = Some(Box::new(|c| Some(vec![Resolve::Newer; c.len()])));
+            assert!(transfer(kind, std::slice::from_ref(&from), &d.join("out"), &t).unwrap());
+            let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+            assert_eq!(read(to.join("old")), "came");
+            assert_eq!(read(to.join("sub/new")), "there", "the newer one stays");
+            assert_eq!(read(to.join("sub/only")), "came");
+            assert_eq!(read(from.join("sub/new")), "came", "and the one that was not taken is not lost");
+            assert_eq!(from.join("old").exists(), kind == Transfer::Copy);
+            assert_eq!(from.join("sub/only").exists(), kind == Transfer::Copy);
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     /// Issue 2536: two sources of one name must not end at one path. Without a

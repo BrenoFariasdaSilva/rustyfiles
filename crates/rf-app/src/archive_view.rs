@@ -443,10 +443,10 @@ fn ask_clashes(
         .collect();
     let conflicts: Vec<Conflict> = list.iter().map(|(_, c)| c.clone()).collect();
     let Some(resolved) = ask(&conflicts) else { return Ok(None) };
-    for ((top, _), r) in list.into_iter().zip(resolved) {
-        let taken = match r {
+    for ((top, c), r) in list.into_iter().zip(resolved) {
+        let taken = match c.settled(r) {
             Resolve::Replace => rf_archive::Taken::Replace,
-            Resolve::Skip => rf_archive::Taken::Skip,
+            Resolve::Skip | Resolve::Newer => rf_archive::Taken::Skip,
             Resolve::KeepBoth => rf_archive::Taken::KeepBoth,
             Resolve::As(name) => rf_archive::Taken::As(name),
         };
