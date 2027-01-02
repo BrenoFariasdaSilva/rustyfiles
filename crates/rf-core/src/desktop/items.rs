@@ -366,12 +366,28 @@ pub fn diff(before: &[DesktopItem], after: &[DesktopItem]) -> Vec<ItemChange> {
 /// files; ties fall back to the natural name order, and the user's folder before the Public one.
 pub fn sort_items(items: &mut [DesktopItem], key: SortKey, dir: SortDir) {
     let spec = SortSpec { key, dir, dirs_first: true, files_first: false };
-    items.sort_by(|a, b| match (a.origin, b.origin) {
-        (Origin::Virtual(x), Origin::Virtual(y)) => x.cmp(&y),
+    // One entry per item, made once, and the items sorted by index into them: the comparator used to build both entries again
+    // for every comparison, allocating a name and looking the extension up each time.
+    let entries: Vec<Entry> = items.iter().map(|i| i.to_entry()).collect();
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&x, &y| match (items[x].origin, items[y].origin) {
+        (Origin::Virtual(a), Origin::Virtual(b)) => a.cmp(&b),
         (Origin::Virtual(_), _) => std::cmp::Ordering::Less,
         (_, Origin::Virtual(_)) => std::cmp::Ordering::Greater,
-        _ => spec.compare(&a.to_entry(), &b.to_entry()).then_with(|| origin_rank(a.origin).cmp(&origin_rank(b.origin))),
+        _ => spec.compare(&entries[x], &entries[y]).then_with(|| origin_rank(items[x].origin).cmp(&origin_rank(items[y].origin))),
     });
+    // Put the items where the order says, in place: `at[old]` is where that item goes.
+    let mut at = vec![0usize; items.len()];
+    for (new, &old) in order.iter().enumerate() {
+        at[old] = new;
+    }
+    for i in 0..items.len() {
+        while at[i] != i {
+            let j = at[i];
+            items.swap(i, j);
+            at.swap(i, j);
+        }
+    }
 }
 
 fn origin_rank(o: Origin) -> u8 {
