@@ -664,7 +664,7 @@ pub fn group_tokens(b: &Blocks, gx: usize, gy: usize, out: &mut Vec<Token>) {
                     (&b.ac[bi][c], &t.order8, 1, 0)
                 };
                 let n = order.len();
-                let nz = order[first..].iter().filter(|&&k| co[k as usize] != 0).count();
+                let nz = co.iter().filter(|&&v| v != 0).count();
                 out.push(Token { ctx: (nonzero_bucket(predicted) * NUM_BLOCK_CONTEXTS + block_ctx) as u32, val: nz as u32 });
                 let covered = 1 << (log_blocks / 2);
                 let stored = nz.div_ceil(1 << log_blocks) as u8;
