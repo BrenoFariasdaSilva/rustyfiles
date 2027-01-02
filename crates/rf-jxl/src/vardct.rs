@@ -291,38 +291,38 @@ fn ac_sums(b: &[[f32; 64]; 3]) -> [f32; 3] {
 }
 
 /// The best factor of Y to take off X and B, as the decoder can store it: a least squares fit over all blocks of the
-/// high frequencies and of the low ones, [X high, B high, X low, B low].
-pub fn fit_cfl(co: &[[[f32; 64]; 3]]) -> [f32; 4] {
+/// high frequencies and of the low ones, [X high, B high, X low, B low], and the per-tile high-frequency sums
+/// `fit_cfl_tiles` needs, from the same pass over the coefficients. Addition order is the order the two
+/// separate passes used, so the results are identical.
+pub fn cfl_sums(co: &[[[f32; 64]; 3]], bw: usize, bh: usize) -> ([f32; 4], Vec<[f64; 3]>) {
     let (mut yy, mut yx, mut yb) = (0f64, 0f64, 0f64);
     let (mut dyy, mut dyx, mut dyb) = (0f64, 0f64, 0f64);
-    for b in co {
-        let s = ac_sums(b);
-        yy += s[0] as f64;
-        yx += s[1] as f64;
-        yb += s[2] as f64;
-        let y = b[1][0] as f64;
-        dyy += y * y;
-        dyx += y * b[0][0] as f64;
-        dyb += y * b[2][0] as f64;
-    }
-    let f = |num: f64, den: f64| if den > 1e-12 { (num / den).clamp(-3.9, 3.9) as f32 } else { 0.0 };
-    [f(yx, yy), f(yb, yy), f(dyx, dyy), f(dyb, dyy)]
-}
-
-/// Per 64x64 pixel tile, how far (in 84ths) the factor of Y taken off X and B should be from `base`: the least squares
-/// fit of the tile's high frequencies. Returns the tiles' (x, b) offsets, row by row.
-pub fn fit_cfl_tiles(co: &[[[f32; 64]; 3]], bw: usize, bh: usize, base: [f32; 2]) -> Vec<[i32; 2]> {
-    let (tw, th) = (bw.div_ceil(8), bh.div_ceil(8));
-    let mut sums = vec![[0f64; 3]; tw * th];
+    let tw = bw.div_ceil(8);
+    let mut sums = vec![[0f64; 3]; tw * bh.div_ceil(8)];
     for by in 0..bh {
         for bx in 0..bw {
+            let b = &co[by * bw + bx];
+            let p = ac_sums(b);
+            yy += p[0] as f64;
+            yx += p[1] as f64;
+            yb += p[2] as f64;
             let s = &mut sums[(by / 8) * tw + bx / 8];
-            let p = ac_sums(&co[by * bw + bx]);
             for i in 0..3 {
                 s[i] += p[i] as f64;
             }
+            let y = b[1][0] as f64;
+            dyy += y * y;
+            dyx += y * b[0][0] as f64;
+            dyb += y * b[2][0] as f64;
         }
     }
+    let f = |num: f64, den: f64| if den > 1e-12 { (num / den).clamp(-3.9, 3.9) as f32 } else { 0.0 };
+    ([f(yx, yy), f(yb, yy), f(dyx, dyy), f(dyb, dyy)], sums)
+}
+
+/// Per 64x64 pixel tile, how far (in 84ths) the factor of Y taken off X and B should be from `base`: the least squares
+/// fit of the tile's high frequencies, from the sums `cfl_sums` worked out. Returns the tiles' (x, b) offsets, row by row.
+pub fn fit_cfl_tiles(sums: &[[f64; 3]], base: [f32; 2]) -> Vec<[i32; 2]> {
     sums.iter()
         .map(|s| {
             if s[0] < 1e-9 {

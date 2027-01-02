@@ -250,7 +250,8 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
     lap("dct");
     // How much of Y the decoder adds back to X and B: the format's defaults (nothing, all) or a fit to this picture,
     // in the form the header stores it (two 16-bit floats and, for the low frequencies, an offset in 84ths).
-    let fit = if tuning.cfl { vardct::fit_cfl(&coefs) } else { [0.0, 1.0, 0.0, 1.0] };
+    let (fit, tile_sums) = if tuning.cfl || tuning.cfl_tiles { vardct::cfl_sums(&coefs, bw, bh) } else { ([0.0, 1.0, 0.0, 1.0], Vec::new()) };
+    let fit = if tuning.cfl { fit } else { [0.0, 1.0, 0.0, 1.0] };
     let small = |v: f32| if v.abs() < 1e-3 { 0.0 } else { v };
     let base_bits = [bits::f16_bits(small(fit[0])), bits::f16_bits(small(fit[1]))];
     let base = [bits::f16_value(base_bits[0]), bits::f16_value(base_bits[1])];
@@ -269,7 +270,7 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
     // every block gets the same quant (an activity-based map was tried, and cost more than it saved)
     let quant_map = vec![raw_quant as u16; bw * bh];
     let tiles = (bw.div_ceil(8), bh.div_ceil(8));
-    let tile_cfl = if tuning.cfl_tiles { vardct::fit_cfl_tiles(&coefs, bw, bh, [cfl[0], cfl[1]]) } else { vec![[0, 0]; tiles.0 * tiles.1] };
+    let tile_cfl = if tuning.cfl_tiles { vardct::fit_cfl_tiles(&tile_sums, [cfl[0], cfl[1]]) } else { vec![[0, 0]; tiles.0 * tiles.1] };
     let big = (tuning.big_blocks && w * h >= tuning.big_min_pixels).then_some(vardct::BigParams { max_nonzero: tuning.big_max_nonzero, bias: tuning.big_bias });
     let blocks = vardct::quantize(&planes, &coefs, bw, bh, &quant_map, &tile_cfl, &q, big.as_ref(), threads);
     drop((planes, coefs));
