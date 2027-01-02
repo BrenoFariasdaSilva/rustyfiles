@@ -185,22 +185,35 @@ impl Vars<'_> {
     }
 }
 
+/// Whether the template asks for `{year}`, `{month}` or `{day}`, read the way
+/// `expand_template` reads tokens (an unclosed brace is literal text) without building
+/// the expanded string just to throw it away.
 fn uses_date(template: &str) -> bool {
-    let mut used = false;
-    rename::expand_template(template, |tok| {
-        used |= matches!(tok, "year" | "month" | "day");
-        None
-    });
-    used
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else { return false };
+        if matches!(&after[..close], "year" | "month" | "day") {
+            return true;
+        }
+        rest = &after[close + 1..];
+    }
+    false
 }
 
 fn vars_for<'a>(f: &'a FileFact, ctx: &'a PlanContext, template: &str) -> Result<Vars<'a>, SkipReason> {
+    // The date is worked out only when the template asks for it: a `{name}` rename of a
+    // folder full of files paid a time-zone conversion per file for nothing.
     // Only 0 is unknown: a negative time is a real date before 1970 (issue 2615).
-    let t = if f.modified_ms != 0 { f.modified_ms } else { f.created_ms };
-    let date = if t != 0 { ymd(t, ctx.offset_secs) } else { None };
-    if date.is_none() && uses_date(template) {
-        return Err(SkipReason::NoDate);
-    }
+    let date = if uses_date(template) {
+        let t = if f.modified_ms != 0 { f.modified_ms } else { f.created_ms };
+        match if t != 0 { ymd(t, ctx.offset_secs) } else { None } {
+            Some(d) => Some(d),
+            None => return Err(SkipReason::NoDate),
+        }
+    } else {
+        None
+    };
     Ok(Vars { stem: stem_of(&f.name), ext: ext_of(&f.name), kind: &ctx.kind_labels[f.kind.index()], ymd: date })
 }
 
@@ -650,6 +663,19 @@ mod tests {
                 format!(r"{PICS}\c.jpg"),
             ]
         );
+    }
+
+    #[test]
+    fn a_template_asks_for_the_date_only_with_a_date_token() {
+        assert!(uses_date("{year}-{name}"));
+        assert!(uses_date(r"{month}\{day}"));
+        assert!(!uses_date("{name}.{ext}"));
+        assert!(!uses_date("{kind}"));
+        // unknown tokens and an unclosed brace are literal text, as in expand_template
+        assert!(!uses_date("{yil} {name}"));
+        assert!(!uses_date("{year"));
+        assert!(!uses_date("{{year}}"));
+        assert!(!uses_date(""));
     }
 
     #[test]
