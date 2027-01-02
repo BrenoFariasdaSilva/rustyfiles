@@ -39,6 +39,8 @@ enum SelfTest {
         check(repeatView?.review(v.eligible, replace: true, preserve: true).enabled == false, "repeat is a no-op")
         let reversed = PinSelection(old: [], source: Array(folders.reversed()), identify: identify)
         check(reversed?.review(Set(folders.indices), replace: false, preserve: false).folders == folders, "sort by path")
+        let retry = reversed?.review(Set(folders.indices), replace: false, preserve: true)
+        check(retry?.folders == Array(folders.reversed()), "retry with source order after sorting by path")
         let partial = PinSelection(old: old, source: source + [URL(string: "https://invalid.example")!], identify: identify)
         check(partial?.review(v.eligible, replace: true, preserve: true).enabled == false, "incomplete source blocks replace")
         let full = (1..<PinSelection.limit).map { URL(fileURLWithPath: "/\($0)", isDirectory: true) }
