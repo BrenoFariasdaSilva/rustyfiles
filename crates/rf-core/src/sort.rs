@@ -916,50 +916,62 @@ fn is_turkish_word(w: &str) -> bool {
     w.chars().any(|c| matches!(c, 'ç' | 'ğ' | 'ı' | 'ö' | 'ş' | 'ü' | 'Ç' | 'Ğ' | 'İ' | 'Ö' | 'Ş' | 'Ü'))
 }
 
-/// Applies `f(word, turkish_rules)` to each alphanumeric run, keeping separators as they are.
-fn map_words(s: &str, turkish: bool, f: impl Fn(&str, bool) -> String) -> String {
+/// Applies `f(word, turkish_rules, out)` to each alphanumeric run, keeping separators as they
+/// are. The word is a slice of the input and `f` writes straight into the output: building a
+/// string for the word and another for every character in it was most of a case change.
+fn map_words(s: &str, turkish: bool, mut f: impl FnMut(&str, bool, &mut String)) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if !word.is_empty() {
-            out.push_str(&f(word, turkish && is_turkish_word(word)));
-            word.clear();
-        }
-    };
-    for c in s.chars() {
+    let mut start = None;
+    for (i, c) in s.char_indices() {
         if c.is_alphanumeric() {
-            word.push(c);
+            start.get_or_insert(i);
         } else {
-            flush(&mut word, &mut out);
+            if let Some(from) = start.take() {
+                let word = &s[from..i];
+                f(word, turkish && is_turkish_word(word), &mut out);
+            }
             out.push(c);
         }
     }
-    flush(&mut word, &mut out);
+    if let Some(from) = start {
+        let word = &s[from..];
+        f(word, turkish && is_turkish_word(word), &mut out);
+    }
     out
 }
 
-fn upper_char(c: char, tr: bool) -> String {
+fn push_upper(out: &mut String, c: char, tr: bool) {
     match c {
-        'i' if tr => "İ".into(),
-        'ı' => "I".into(),
-        _ => c.to_uppercase().collect(),
+        'i' if tr => out.push('İ'),
+        'ı' => out.push('I'),
+        _ if c.is_ascii() => out.push(c.to_ascii_uppercase()),
+        _ => out.extend(c.to_uppercase()),
     }
 }
 
-fn lower_char(c: char, tr: bool) -> String {
+fn push_lower(out: &mut String, c: char, tr: bool) {
     match c {
-        'I' if tr => "ı".into(),
-        'İ' => "i".into(),
-        _ => c.to_lowercase().collect(),
+        'I' if tr => out.push('ı'),
+        'İ' => out.push('i'),
+        _ if c.is_ascii() => out.push(c.to_ascii_lowercase()),
+        _ => out.extend(c.to_lowercase()),
     }
 }
 
 fn upper_with(s: &str, turkish: bool) -> String {
-    map_words(s, turkish, |w, tr| w.chars().map(|c| upper_char(c, tr)).collect())
+    map_words(s, turkish, |w, tr, out| {
+        for c in w.chars() {
+            push_upper(out, c, tr);
+        }
+    })
 }
 
 fn lower_with(s: &str, turkish: bool) -> String {
-    map_words(s, turkish, |w, tr| w.chars().map(|c| lower_char(c, tr)).collect())
+    map_words(s, turkish, |w, tr, out| {
+        for c in w.chars() {
+            push_lower(out, c, tr);
+        }
+    })
 }
 
 /// "hELLO wORLD-foo" → "Hello World-Foo", with the same per-word Turkish rule.
@@ -999,16 +1011,33 @@ fn title_word(w: &str, turkish: bool) -> String {
         // (a capital I in an ending may be either i: the vowel before it says which, "ANKARA'NIN" is "Ankara'nın" and "AYŞE'NIN" "Ayşe'nin")
         let ending = |before: &str| {
             let back = before.chars().rev().find(|c| "aeıioöuüAEIİOÖUÜ".contains(*c)).is_some_and(|c| "aıouAIOU".contains(c));
-            [back, !back].map(|dotless| part.chars().map(|c| lower_char(c, dotless)).collect::<String>()).into_iter().find(|e| TURKISH_ENDINGS.contains(&e.as_str()))
+            // the ending as it would be written, compared without building it first
+            [back, !back].into_iter().find_map(|dotless| {
+                TURKISH_ENDINGS.iter().copied().find(|e| {
+                    let mut want = e.chars();
+                    part.chars().all(|c| {
+                        let c = match c {
+                            'I' if dotless => 'ı',
+                            'İ' => 'i',
+                            _ => c,
+                        };
+                        c.to_lowercase().all(|l| want.next() == Some(l))
+                    }) && want.next().is_none()
+                })
+            })
         };
         let mut cs = part.chars();
         if joined {
-            out.extend(cs.map(|c| lower_char(c, tr)));
+            for c in cs {
+                push_lower(&mut out, c, tr);
+            }
         } else if let Some(ending) = (!first && turkish).then(|| ending(&w[..w.len() - rest.len()])).flatten() {
-            out.push_str(&ending);
+            out.push_str(ending);
         } else if let Some(f) = cs.next() {
-            out.push_str(&upper_char(f, tr));
-            out.extend(cs.map(|c| lower_char(c, tr)));
+            push_upper(&mut out, f, tr);
+            for c in cs {
+                push_lower(&mut out, c, tr);
+            }
         }
         let Some(apos) = tail.chars().next() else { break };
         out.push(apos);
@@ -1021,29 +1050,29 @@ fn title_word(w: &str, turkish: bool) -> String {
 fn title_with(s: &str, turkish: bool) -> String {
     use unicode_normalization::char::is_combining_mark;
     let mut out = String::with_capacity(s.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if !word.is_empty() {
-            out.push_str(&title_word(word, turkish));
-            word.clear();
-        }
-    };
-    // an apostrophe between two letters belongs to the word, so the part after it can be judged
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c.is_alphanumeric() {
-            word.push(c);
-        } else if is_combining_mark(c) && word.ends_with(|p: char| p.is_alphabetic() || is_combining_mark(p)) {
-            // a Mac writes é as e and an accent, and the accent does not end the word (not after a digit: "1️⃣photo" is "1️⃣Photo")
-            word.push(c);
-        } else if is_apostrophe(c) && !word.is_empty() && chars.peek().is_some_and(|n| n.is_alphanumeric()) {
-            word.push(c);
+    // the word being gathered, as a slice of the input; its last character is kept beside it
+    let mut start = None;
+    let mut last = None;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        // an apostrophe between two letters belongs to the word, so the part after it can be judged
+        let in_word = c.is_alphanumeric()
+            || (is_combining_mark(c) && last.is_some_and(|p: char| p.is_alphabetic() || is_combining_mark(p)))
+            || (is_apostrophe(c) && start.is_some() && chars.peek().is_some_and(|(_, n)| n.is_alphanumeric()));
+        if in_word {
+            start.get_or_insert(i);
+            last = Some(c);
         } else {
-            flush(&mut word, &mut out);
+            if let Some(from) = start.take() {
+                out.push_str(&title_word(&s[from..i], turkish));
+            }
+            last = None;
             out.push(c);
         }
     }
-    flush(&mut word, &mut out);
+    if let Some(from) = start {
+        out.push_str(&title_word(&s[from..], turkish));
+    }
     out
 }
 
