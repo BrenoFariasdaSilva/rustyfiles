@@ -118,7 +118,7 @@ mod tests {
         t.reset();
         assert_eq!(t.key("\u{8}", 10, &it, None), None);
         assert_eq!(t.key("", 20, &it, None), None);
-        assert_eq!(t.key::<ItemId>("x", 30, &[], None), None);
+        assert_eq!(t.key::<ItemId, String>("x", 30, &[], None), None);
         assert!(!t.typing(31), "nothing was typed");
     }
 }
