@@ -328,13 +328,30 @@ impl FolderView {
     }
 
     /// Re-resolves `self.multi` entry indices after `swap_in`, or cancels multi-rename if any item disappeared.
-    pub(crate) fn rebind_multi_after_swap(&mut self) {
+    /// `places`: where each old entry went, for results of several folders, where a name can stand more than once.
+    pub(crate) fn rebind_multi_after_swap(&mut self, places: Option<&[u32]>) {
         let Some(m) = self.multi.as_mut() else { return };
-        if !rebind_multi_indices(m, &self.entries) {
+        let bound = match places {
+            Some(remap) => move_multi_indices(m, remap),
+            None => rebind_multi_indices(m, &self.entries),
+        };
+        if !bound {
             self.multi = None;
             self.set_renaming(None, None);
         }
     }
+}
+
+/// False, and nothing changed, when one of the items is gone.
+fn move_multi_indices(m: &mut Multi, remap: &[u32]) -> bool {
+    let to = |ei| crate::folder_view::moved_entry(ei, remap);
+    let Some(lead) = to(m.lead) else { return false };
+    let Some(eis) = m.items.iter().map(|it| to(it.ei)).collect::<Option<Vec<_>>>() else { return false };
+    m.lead = lead;
+    for (it, ei) in m.items.iter_mut().zip(eis) {
+        it.ei = ei;
+    }
+    true
 }
 
 fn rebind_multi_indices(m: &mut Multi, entries: &[rf_core::Entry]) -> bool {
@@ -375,10 +392,19 @@ fn rebind_multi_indices(m: &mut Multi, entries: &[rf_core::Entry]) -> bool {
 mod tests {
     use rf_core::{Entry, EntryKind};
 
-    use super::{Item, Multi, rebind_multi_indices};
+    use super::{Item, Multi, move_multi_indices, rebind_multi_indices};
 
     fn entry(name: &str) -> Entry {
         Entry::new(name, EntryKind::File, 0, 0, 0, 0)
+    }
+
+    #[test]
+    fn results_of_the_same_name_in_two_folders_stay_apart_when_another_result_goes() {
+        let item = |ei| Item { ei, old: "report.pdf".into(), text: String::new(), hidden_ext: None, shown_ext: String::new() };
+        let mut m = Multi { lead: 2, items: vec![item(0), item(2)], before: String::new(), tokens: false };
+        assert!(move_multi_indices(&mut m, &[0, u32::MAX, 1]));
+        assert_eq!((m.lead, m.items[0].ei, m.items[1].ei), (1, 0, 1));
+        assert!(!move_multi_indices(&mut m, &[0, u32::MAX]), "one of them is gone: the rename ends");
     }
 
     #[test]

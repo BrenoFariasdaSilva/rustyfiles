@@ -2658,6 +2658,20 @@ fn restored_place(name: Option<&str>, old_index: Option<usize>, entries: &[Entry
         .or_else(|| old_index.filter(|_| !visible.is_empty()).map(|i| i.min(visible.len() - 1)))
 }
 
+/// The new index of the old entry `ei` (`remap`: see `swap_in`), `None` when it is gone.
+pub(crate) fn moved_entry(ei: u32, remap: &[u32]) -> Option<u32> {
+    remap.get(ei as usize).copied().filter(|&j| j != u32::MAX)
+}
+
+/// [`restored_place`] for a list whose names are not unique (the results of a search, a tag, a library): the item is followed by its
+/// old entry index.
+fn followed_place(old_entry: Option<u32>, old_index: Option<usize>, remap: &[u32], visible: &[u32]) -> Option<usize> {
+    old_entry
+        .and_then(|ei| moved_entry(ei, remap))
+        .and_then(|j| visible.iter().position(|&i| i == j))
+        .or_else(|| old_index.filter(|_| !visible.is_empty()).map(|i| i.min(visible.len() - 1)))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum FilterEnter {
     SelectFirst,
@@ -5319,8 +5333,14 @@ impl FolderView {
                 }
                 let mut entries = Vec::with_capacity(v.entries.len());
                 let mut parents = Vec::with_capacity(v.parents.len());
+                // (where each old result went: two results of different folders can have the same name, so the selection has to
+                // follow the places; by name it took in the other file too, and Delete then took both)
+                let mut remap = Vec::with_capacity(v.entries.len());
                 for (e, dir) in v.entries.iter().zip(&v.parents) {
-                    if !gone.contains(&(dir.clone(), e.name.clone())) {
+                    if gone.contains(&(dir.clone(), e.name.clone())) {
+                        remap.push(u32::MAX);
+                    } else {
+                        remap.push(entries.len() as u32);
                         entries.push(e.clone());
                         parents.push(dir.clone());
                     }
@@ -5329,7 +5349,8 @@ impl FolderView {
                     return;
                 }
                 v.parents = parents;
-                v.swap_in(entries, None, None, None, cx);
+                let kept = entries.len();
+                v.swap_in(entries, None, None, Some((&remap, kept)), cx);
             });
         })
         .detach();
@@ -6740,6 +6761,10 @@ impl FolderView {
         let cursor_name = self.cursor.and_then(|c| self.visible.get(c)).map(|&i| self.entries[i as usize].name.clone());
         let anchor_name = self.anchor.and_then(|a| self.visible.get(a)).map(|&i| self.entries[i as usize].name.clone());
         let renaming_name = self.renaming.as_ref().map(|(i, _)| self.entries[*i as usize].name.clone());
+        // (results of several folders: a name does not say which of them it is, the old index does)
+        let places = patched.map(|(remap, _)| remap).filter(|_| !self.parents.is_empty());
+        let old_entry = |row: Option<usize>| row.and_then(|r| self.visible.get(r)).copied();
+        let (cursor_entry, anchor_entry) = (old_entry(self.cursor), old_entry(self.anchor));
         // (a grouping by a property keeps each file's group by name until the groups are made again)
         self.props_before_swap();
         // (a patched order needs no carried ranks: it is installed as it is)
@@ -6784,8 +6809,13 @@ impl FolderView {
         self.bump_selection();
         self.focus_walk = false;
         // the cursor's file renamed or deleted in the background: keep the pre-swap place, not the stale-index remap from `install_view` (issue 3659)
-        self.cursor = restored_place(cursor_name.as_deref(), old_cursor, &self.entries, &self.visible);
-        self.anchor = restored_place(anchor_name.as_deref(), old_anchor, &self.entries, &self.visible);
+        (self.cursor, self.anchor) = match places {
+            Some(remap) => (followed_place(cursor_entry, old_cursor, remap, &self.visible), followed_place(anchor_entry, old_anchor, remap, &self.visible)),
+            None => (
+                restored_place(cursor_name.as_deref(), old_cursor, &self.entries, &self.visible),
+                restored_place(anchor_name.as_deref(), old_anchor, &self.entries, &self.visible),
+            ),
+        };
         self.reveal_after_sort = reveal;
         self.reveal_sorted();
         if trace_live() {
@@ -6800,10 +6830,14 @@ impl FolderView {
             );
         }
         if let Some(n) = renaming_name {
-            match self.entries.iter().position(|e| e.name == n) {
+            let now = match places {
+                Some(remap) => self.renaming.as_ref().and_then(|(i, _)| moved_entry(*i, remap)),
+                None => self.entries.iter().position(|e| e.name == n).map(|i| i as u32),
+            };
+            match now {
                 Some(i) => {
                     if let Some(r) = self.renaming.as_mut() {
-                        r.0 = i as u32
+                        r.0 = i
                     }
                 }
                 None => {
@@ -6812,7 +6846,7 @@ impl FolderView {
                 }
             }
         }
-        self.rebind_multi_after_swap();
+        self.rebind_multi_after_swap(places);
         self.apply_reselect(cx);
         // a sort or grouping by a property column is made again for the new entries
         self.props_entries_changed(cx);
@@ -19643,6 +19677,17 @@ mod extend_selection_tests {
         // Empty new list or absent prior cursor yields None.
         assert_eq!(restored_place(Some("a.txt"), Some(0), &patch.fresh, &[]), None);
         assert_eq!(restored_place(None, None, &patch.fresh, &new_visible), None);
+    }
+
+    /// Results of a search: `A\\report.pdf`, `C\\old.txt`, `B\\report.pdf`. The middle one is deleted by another program.
+    #[test]
+    fn a_result_that_goes_does_not_move_the_cursor_to_another_folders_file_of_the_same_name() {
+        let (remap, visible) = ([0, u32::MAX, 1], [0u32, 1]);
+        assert_eq!(super::moved_entry(2, &remap), Some(1));
+        assert_eq!(super::moved_entry(1, &remap), None);
+        assert_eq!(super::followed_place(Some(2), Some(2), &remap, &visible), Some(1), "B's report, not A's");
+        assert_eq!(super::followed_place(Some(1), Some(1), &remap, &visible), Some(1), "gone: the row stays");
+        assert_eq!(super::followed_place(Some(1), Some(1), &remap, &[]), None);
     }
 
     #[test]
