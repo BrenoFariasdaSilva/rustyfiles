@@ -485,6 +485,41 @@ impl NameKeys {
     }
 }
 
+/// Sorts `idx` by the names at those places in `names`, in [`natural_cmp`]'s order, with each
+/// name's key made once instead of comparing the names afresh at every step of the sort.
+pub(crate) fn sort_by_names(names: &[&str], idx: &mut [u32]) {
+    if idx.len() < 32 {
+        idx.sort_by(|&a, &b| natural_cmp(names[a as usize], names[b as usize]));
+        return;
+    }
+    let mut keys = NameKeys {
+        weights: Vec::with_capacity(idx.len().saturating_mul(20)),
+        spans: vec![NO_KEY; names.len()],
+        others: Vec::new(),
+        collate: COLLATOR.get().copied(),
+        turkish: turkish(),
+    };
+    for &i in idx.iter() {
+        if let Some(name) = names.get(i as usize) {
+            keys.spans[i as usize] = keys.push_key(name);
+        }
+    }
+    idx.sort_by(|&a, &b| {
+        let (Some((sa, ka)), Some((sb, kb))) = (keys.key(a), keys.key(b)) else {
+            return natural_cmp(names[a as usize], names[b as usize]);
+        };
+        let by_weights = match ka.iter().zip(kb).position(|(p, q)| p != q) {
+            Some(i) => {
+                let (p, q) = (ka[i], kb[i]);
+                let asked = if p >= OTHER && q >= OTHER { keys.collated(sa + i, sb + i) } else { None };
+                asked.unwrap_or(p.cmp(&q))
+            }
+            None => ka.len().cmp(&kb.len()),
+        };
+        by_weights.then_with(|| names[a as usize].cmp(names[b as usize]))
+    });
+}
+
 /// How many keys come after the first one in a sort by several columns (so four columns at most).
 pub const MAX_THEN: usize = 3;
 

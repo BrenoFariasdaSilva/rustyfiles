@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::sort::natural_cmp;
+use crate::sort::sort_by_names;
 
 pub type NodeId = u32;
 
@@ -415,7 +415,11 @@ impl NavTree {
 
     fn sort_children(&mut self, id: NodeId) {
         let mut kids = std::mem::take(&mut self.nodes[id as usize].children);
-        kids.sort_by(|&a, &b| natural_cmp(self.nodes[a as usize].shown(), self.nodes[b as usize].shown()));
+        // each child's key made once, instead of comparing names at every step of the sort
+        let names: Vec<&str> = kids.iter().map(|&k| self.nodes[k as usize].shown()).collect();
+        let mut order: Vec<u32> = (0..kids.len() as u32).collect();
+        sort_by_names(&names, &mut order);
+        kids = order.iter().map(|&i| kids[i as usize]).collect();
         self.nodes[id as usize].children = kids;
     }
 
