@@ -1143,7 +1143,7 @@ impl MiddleIsland {
     }
 
     /// The pins given to one screen, told apart for this dock: the ones it holds, and the ones another dock holds.
-    fn screen_pins(&self, cx: &App) -> (Vec<PinnedApp>, Vec<PinnedApp>) {
+    fn screen_pins(&self, cx: &App) -> (Vec<&PinnedApp>, Vec<&PinnedApp>) {
         // (a dock that is still being made is not in the host's list and has no name yet: until it is, it holds none of them)
         let name = host::monitor_name_on(self.mon, cx);
         split_given(&self.given, self.mon.is_home(), name.as_deref(), pins_main_only(cx))
@@ -3171,8 +3171,8 @@ fn split_own_left(mut items: Vec<DockItem>, n: usize) -> (Vec<DockItem>, Vec<rf_
 
 /// The pins a dock merges its windows with: the whole list less the pins another screen's dock holds (`elsewhere`). The list itself when
 /// there are none, which is nearly always: this runs at every change of the windows.
-fn pins_here<'a>(pins: &'a [PinnedApp], elsewhere: &[PinnedApp]) -> std::borrow::Cow<'a, [PinnedApp]> {
-    if elsewhere.is_empty() { pins.into() } else { pins.iter().filter(|p| !elsewhere.contains(p)).cloned().collect() }
+fn pins_here<'a>(pins: &'a [PinnedApp], elsewhere: &[&PinnedApp]) -> std::borrow::Cow<'a, [PinnedApp]> {
+    if elsewhere.is_empty() { pins.into() } else { pins.iter().filter(|p| !elsewhere.iter().any(|e| *e == *p)).cloned().collect() }
 }
 
 /// Settings › Dock › "Pinned apps on the main screen only" (`dock_pins_main_only`, issue 1644).
@@ -3184,12 +3184,20 @@ fn pins_main_only(cx: &App) -> bool {
 /// one on the monitor `name`: the ones it holds, and the ones another dock holds. With the pins on the main screen only
 /// (`main_only`, issue 1644) none of either: that setting says where every pin is, the ones given to another screen too, so the
 /// main dock has the whole list and the others have no idle pin. The screens stay in the file for when it is switched off.
-fn split_given(given: &[(PinnedApp, Option<String>)], home: bool, name: Option<&str>, main_only: bool) -> (Vec<PinnedApp>, Vec<PinnedApp>) {
+fn split_given<'a>(given: &'a [(PinnedApp, Option<String>)], home: bool, name: Option<&str>, main_only: bool) -> (Vec<&'a PinnedApp>, Vec<&'a PinnedApp>) {
     if main_only {
         return (Vec::new(), Vec::new());
     }
-    let (here, elsewhere): (Vec<_>, Vec<_>) = given.iter().cloned().partition(|(_, dock)| if home { dock.is_none() } else { dock.is_some() && dock.as_deref() == name });
-    (here.into_iter().map(|(pin, _)| pin).collect(), elsewhere.into_iter().map(|(pin, _)| pin).collect())
+    // borrowed, not cloned: this runs at every change of the windows, and a pin is several strings
+    let (mut here, mut elsewhere) = (Vec::new(), Vec::new());
+    for (pin, dock) in given {
+        if if home { dock.is_none() } else { dock.is_some() && dock.as_deref() == name } {
+            here.push(pin);
+        } else {
+            elsewhere.push(pin);
+        }
+    }
+    (here, elsewhere)
 }
 
 /// Whether an app of the island is this pin's (`model::merge` gives a pin's app the pin's name and what it starts).
@@ -3415,7 +3423,8 @@ mod tests {
         let pin = |id: &str| PinnedApp { name: id.into(), aumid: Some(id.into()), exe: None, launch: Launch::Packaged(id.into()), icon: IconSource::Packaged(id.into()) };
         let task = |hwnd: isize, id: &str| Task { hwnd, title: id.into(), pid: hwnd as u32, exe: None, app_id: Some(id.into()), minimized: false, relaunch: None };
         let apps = |items: &[DockItem]| items.iter().filter_map(|i| match i { DockItem::App(a) => Some((a.key.clone(), a.pinned)), _ => None }).collect::<Vec<_>>();
-        let (pins, elsewhere) = (vec![pin("a"), pin("b"), pin("c")], [pin("b")]);
+        let elsewhere_pin = pin("b");
+        let (pins, elsewhere) = (vec![pin("a"), pin("b"), pin("c")], [&elsewhere_pin]);
         // "b" is another screen's: idle it is not on this dock; a window of it here is a running app after the pinned ones, not the pin
         assert_eq!(apps(&model::merge(&pins_here(&pins, &elsewhere), Vec::new(), 0)), [("a".to_string(), true), ("c".to_string(), true)]);
         let open = vec![("b".to_string(), vec![task(2, "b")])];
