@@ -924,19 +924,25 @@ fn delete_all(paths: &[PathBuf], mounts: &[crate::devices::Mount], tracker: &Tra
 /// Moves `paths` into `trash` (rf-core's freedesktop implementation), reporting each one like
 /// [`delete_permanent`] does and remembering where each went in `tracker.results` (the undo record).
 fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], tracker: &Tracker) -> anyhow::Result<bool> {
+    // each path counted once: the per-path numbers are kept for the progress steps below
     let mut totals = Totals::default();
-    for p in paths {
-        measure(p, &mut totals);
-    }
+    let measured: Vec<Totals> = paths
+        .iter()
+        .map(|p| {
+            let mut one = Totals::default();
+            measure(p, &mut one);
+            totals.items += one.items;
+            totals.bytes += one.bytes;
+            one
+        })
+        .collect();
     let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new(), newer_only: false, stayed: 0 };
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(totals.items.max(1), 0, None);
-    for p in paths {
+    for (p, one) in paths.iter().zip(&measured) {
         if run.cancelled() {
             return Ok(false);
         }
-        let mut one = Totals::default();
-        measure(p, &mut one);
         // one path at a time: the operation can be cancelled between two of them
         match trash.trash(std::slice::from_ref(p)).pop() {
             Some((_, Ok(dest))) => {
