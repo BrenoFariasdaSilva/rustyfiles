@@ -12515,10 +12515,9 @@ impl Workspace {
             (s.sidebar_compact || s.sidebar_extra_compact, s.sidebar_medium && !s.sidebar_compact && !s.sidebar_extra_compact, s.sidebar_extra_compact)
         };
         let below_divider = if compact { px(0.) } else if medium { px(4.) } else { px(8.) };
-        // a section folded with a click on its heading shows the heading alone (issues 351 and 1050); not on the rail, whose headings
-        // are bare dividers with nothing to click on: there every section stays open
+        let opens_on_hover = cx.global::<crate::settings::Settings>().sidebar_rail_opens_on_hover;
         let folded_keys = cx.global::<crate::settings::Settings>().sidebar_folded.clone();
-        let folded = |k: &str| !rail && folded_keys.iter().any(|f| f == k);
+        let folded = |k: &str| sidebar_section_folded(rail, opens_on_hover, folded_keys.iter().any(|f| f == k));
         let section_divider = if p.dark || self.glass_shown || theme::light_explorer_uses_material() {
             p.divider
         } else {
@@ -14638,6 +14637,12 @@ impl Workspace {
 
 fn rail_stays_narrow(sidebar_rail: bool, opens_on_hover: bool) -> bool {
     sidebar_rail && !opens_on_hover
+}
+
+/// The strip and the panel that opens over it must show the same rows, or a click meant for Downloads can open a drive
+/// instead (issue 8774). When the strip stays narrow it has no headings to reopen a section, so show every row there.
+fn sidebar_section_folded(rail: bool, opens_on_hover: bool, folded: bool) -> bool {
+    folded && !rail_stays_narrow(rail, opens_on_hover)
 }
 
 fn rail_peek_wanted(show_sidebar: bool, sidebar_rail: bool, opens_on_hover: bool, rail_peek: [bool; 2]) -> bool {
@@ -18910,6 +18915,18 @@ mod sidebar_width_tests {
         // hidden, or a compact window, which has none
         assert!(!sidebar_rail_can_change(false, false, true, 1000., 0.));
         assert!(!sidebar_rail_can_change(true, true, true, 1000., 0.));
+    }
+
+    #[test]
+    fn an_icon_stays_in_place_when_the_sidebar_opens_over_a_folded_section() {
+        use super::{rail_peek_wanted, sidebar_section_folded};
+        assert!(rail_peek_wanted(true, true, true, [true, false]));
+        for folded in [true, false] {
+            assert_eq!(sidebar_section_folded(true, true, folded), folded);
+            assert_eq!(sidebar_section_folded(false, true, folded), folded);
+            assert!(!sidebar_section_folded(true, false, folded));
+            assert_eq!(sidebar_section_folded(false, false, folded), folded);
+        }
     }
 
     #[test]
