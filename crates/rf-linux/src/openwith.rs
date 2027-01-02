@@ -584,25 +584,66 @@ fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
     out
 }
 
-/// The MIME type of an extension: the heaviest `*.ext` glob of shared-mime-info.
-fn mime_of(ext: &str, data: &[PathBuf]) -> Option<String> {
-    let want = format!("*.{ext}");
-    // (a case-sensitive glob that matches wins over a case-blind one of the same weight: `*.C` is C++, `*.c` is C)
-    let mut best: Option<((u32, bool), String)> = None;
-    for d in data {
-        let Ok(text) = std::fs::read_to_string(d.join("mime/globs2")) else { continue };
+/// The parsed `globs2` tables, kept until a file changes: opening a file asked for its type
+/// by reading and scanning the whole database, every time. Case-sensitive globs are keyed as
+/// written, case-blind ones lower-cased; each key keeps its heaviest entry, first on a tie,
+/// as the scan did.
+struct Globs {
+    stamps: Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)>,
+    sensitive: HashMap<String, ((u32, bool), String)>,
+    blind: HashMap<String, ((u32, bool), String)>,
+}
+
+static GLOBS: std::sync::Mutex<Option<Globs>> = std::sync::Mutex::new(None);
+
+fn globs(data: &[PathBuf]) -> std::sync::MutexGuard<'static, Option<Globs>> {
+    let stamps: Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)> = data
+        .iter()
+        .map(|d| {
+            let path = d.join("mime/globs2");
+            let stamp = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+            (path, stamp)
+        })
+        .collect();
+    let mut cache = GLOBS.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_some_and(|g| g.stamps == stamps) {
+        return cache;
+    }
+    let mut sensitive: HashMap<String, ((u32, bool), String)> = HashMap::new();
+    let mut blind: HashMap<String, ((u32, bool), String)> = HashMap::new();
+    for (path, _) in &stamps {
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
         for line in text.lines().filter(|l| !l.starts_with('#')) {
             let mut parts = line.splitn(4, ':');
             let (Some(weight), Some(mime), Some(glob)) = (parts.next(), parts.next(), parts.next()) else { continue };
             let case_sensitive = parts.next().is_some_and(|f| f.split(',').any(|f| f == "cs"));
-            let hit = if case_sensitive { glob == want } else { glob.eq_ignore_ascii_case(&want) };
             let rank = (weight.parse::<u32>().unwrap_or(50), case_sensitive);
-            if hit && best.as_ref().is_none_or(|(r, _)| rank > *r) {
-                best = Some((rank, mime.to_string()));
+            let (table, key) = if case_sensitive {
+                (&mut sensitive, glob.to_string())
+            } else {
+                (&mut blind, glob.to_ascii_lowercase())
+            };
+            let entry = table.entry(key).or_insert_with(|| (rank, mime.to_string()));
+            if rank > entry.0 {
+                *entry = (rank, mime.to_string());
             }
         }
     }
-    best.map(|(_, m)| m)
+    *cache = Some(Globs { stamps, sensitive, blind });
+    cache
+}
+
+/// The MIME type of an extension: the heaviest `*.ext` glob of shared-mime-info.
+fn mime_of(ext: &str, data: &[PathBuf]) -> Option<String> {
+    let want = format!("*.{ext}");
+    // (a case-sensitive glob that matches wins over a case-blind one of the same weight: `*.C` is C++, `*.c` is C)
+    let cache = globs(data);
+    let table = cache.as_ref()?;
+    [table.sensitive.get(&want), table.blind.get(&want.to_ascii_lowercase())]
+        .into_iter()
+        .flatten()
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, mime)| mime.clone())
 }
 
 /// The MIME type aliases of shared-mime-info (`mime/aliases`: `alias canonical`, e.g. `video/x-matroska video/matroska`).
@@ -1238,6 +1279,17 @@ mod tests {
         std::fs::write(root.join("mime/globs2"), "#comment\n40:text/x-generic:*.c\n50:text/x-csrc:*.c\n50:text/x-c++src:*.C:cs\n").unwrap();
         assert_eq!(mime_of("c", std::slice::from_ref(&root)).as_deref(), Some("text/x-csrc"));
         assert_eq!(mime_of("C", std::slice::from_ref(&root)).as_deref(), Some("text/x-c++src"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_changed_globs2_is_read_again() {
+        let root = scratch("glob-change");
+        std::fs::create_dir_all(root.join("mime")).unwrap();
+        std::fs::write(root.join("mime/globs2"), "50:text/plain:*.txt\n").unwrap();
+        assert_eq!(mime_of("txt", std::slice::from_ref(&root)).as_deref(), Some("text/plain"));
+        std::fs::write(root.join("mime/globs2"), "50:text/x-changed-longer:*.txt\n").unwrap();
+        assert_eq!(mime_of("txt", std::slice::from_ref(&root)).as_deref(), Some("text/x-changed-longer"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
