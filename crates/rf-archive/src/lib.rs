@@ -2863,7 +2863,13 @@ pub fn compress_with(
         Ok(()) => {
             let (path, archive_bytes) = match part {
                 Part::One(file, _) => {
+                    let id = volume::file_id(&file);
                     drop(file);
+                    // (another copy of the program packing the same archive took our file for a leftover and has its own there,
+                    // perhaps half written: that one is not given the name)
+                    if !id.is_ok_and(|id| volume::is_file(&part_path, id)) {
+                        bail!(crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &final_path.display().to_string()));
+                    }
                     let archive_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
                     // The name chosen before packing may have been taken while the archive was being written.
                     let path = rename_free(&part_path, dest_archive, true)
@@ -2887,8 +2893,11 @@ pub fn compress_with(
         Err(e) => {
             match part {
                 Part::One(file, _) => {
+                    let id = volume::file_id(&file);
                     drop(file);
-                    let _ = fs::remove_file(&part_path);
+                    if id.is_ok_and(|id| volume::is_file(&part_path, id)) {
+                        let _ = fs::remove_file(&part_path);
+                    }
                 }
                 Part::Split(parts) => parts.discard(),
             }
