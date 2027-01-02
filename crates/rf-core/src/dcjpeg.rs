@@ -508,6 +508,18 @@ fn planes_to_rgb(comps: &[Comp], out: &[i16], mcux: usize, mcuy: usize, hmax: us
     let per_mcu: usize = comps.iter().map(|c| c.h * c.v).sum();
     let mut rgb = vec![0u8; bw * bh * 3];
     let avg = |v: i32, q: i32| (v * q) as f32 / 8.0 + 128.0;
+    // Which block of each component covers each output pixel, worked out once: dividing
+    // for it per pixel, and converting a chroma block again for every pixel it covers,
+    // was the conversion's cost. The colour sums themselves are the same operations in
+    // the same order, so the rounding is unchanged.
+    let mut picks = [[0usize; 16]; 3];
+    for (ci, c) in comps.iter().enumerate() {
+        for by in 0..vmax {
+            for bx in 0..hmax {
+                picks[ci][by * hmax + bx] = (by * c.v / vmax) * c.h + bx * c.h / hmax;
+            }
+        }
+    }
     for my in 0..mcuy {
         if !wanted.get(my).copied().unwrap_or(false) {
             continue;
@@ -516,25 +528,32 @@ fn planes_to_rgb(comps: &[Comp], out: &[i16], mcux: usize, mcuy: usize, hmax: us
             let m = my * mcux + mx;
             let base = m * per_mcu;
             let mut off = 0;
-            let mut planes: [&[i16]; 3] = [&[], &[], &[]];
+            let mut planes = [[0f32; 16]; 3];
             for (ci, c) in comps.iter().enumerate() {
-                planes[ci] = &out[base + off..base + off + c.h * c.v];
+                for k in 0..c.h * c.v {
+                    planes[ci][k] = avg(out[base + off + k] as i32, c.q);
+                }
                 off += c.h * c.v;
+            }
+            // the chroma parts of the colour sums, once per output pixel position
+            let mut chroma = [(0f32, 0f32, 0f32, 0f32); 16];
+            if comps.len() > 1 {
+                for p in 0..hmax * vmax {
+                    let cb = planes[1][picks[1][p]] - 128.0;
+                    let cr = planes[2][picks[2][p]] - 128.0;
+                    chroma[p] = (1.402 * cr, 0.344136 * cb, 0.714136 * cr, 1.772 * cb);
+                }
             }
             for by in 0..vmax {
                 for bx in 0..hmax {
                     let px = (my * vmax + by) * bw + mx * hmax + bx;
-                    let pick = |ci: usize| {
-                        let c = &comps[ci];
-                        let (cx, cy) = (bx * c.h / hmax, by * c.v / vmax);
-                        avg(planes[ci][cy * c.h + cx] as i32, c.q)
-                    };
+                    let p = by * hmax + bx;
+                    let y = planes[0][picks[0][p]];
                     let (r, g, b) = if comps.len() == 1 {
-                        let y = pick(0);
                         (y, y, y)
                     } else {
-                        let (y, cb, cr) = (pick(0), pick(1) - 128.0, pick(2) - 128.0);
-                        (y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb)
+                        let (ro, go1, go2, bo) = chroma[p];
+                        (y + ro, y - go1 - go2, y + bo)
                     };
                     rgb[px * 3] = r.clamp(0.0, 255.0) as u8;
                     rgb[px * 3 + 1] = g.clamp(0.0, 255.0) as u8;
