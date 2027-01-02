@@ -324,13 +324,43 @@ fn offset_at(layout: &TextLayout, at: Point<Pixels>, len: usize) -> usize {
 /// `www.` are taken, so a text file cannot make a click start a program or open a local path. A link ends at white space, a quote
 /// or an angle bracket; full stops, commas and the like at its end are left out, and so is a closing bracket it did not open (a
 /// link written in brackets, as in "(see https://x.y/z)").
+/// The next link prefix at or after `at`, found by its anchor (`://` or the dot of `www.`) instead of
+/// lowercasing the whole line: a visible line with no link allocates nothing.
+fn next_link(line: &str, at: usize) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut best: Option<(usize, usize)> = None;
+    let mut from = at;
+    while let Some(i) = line[from..].find("://") {
+        let p = from + i;
+        if p >= 5 && bytes[p - 5..p].eq_ignore_ascii_case(b"https") {
+            best = Some((p - 5, 8));
+            break;
+        }
+        if p >= 4 && bytes[p - 4..p].eq_ignore_ascii_case(b"http") {
+            best = Some((p - 4, 7));
+            break;
+        }
+        from = p + 3;
+    }
+    let mut from = at;
+    while let Some(i) = line[from..].find('.') {
+        let p = from + i;
+        if p >= 3 && bytes[p - 3..=p].eq_ignore_ascii_case(b"www.") {
+            if best.is_none_or(|(x, _)| p - 3 < x) {
+                best = Some((p - 3, 4));
+            }
+            break;
+        }
+        from = p + 1;
+    }
+    best
+}
+
 fn links(line: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
-    let lower = line.to_ascii_lowercase();
     let mut at = 0;
     while at < line.len() {
-        let next = ["https://", "http://", "www."].iter().filter_map(|m| lower[at..].find(m).map(|i| (at + i, m.len()))).min_by_key(|(i, _)| *i);
-        let Some((start, prefix)) = next else { break };
+        let Some((start, prefix)) = next_link(line, at) else { break };
         // "www." inside a word ("awww.") is not a link
         if prefix == 4 && line[..start].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '/' || c == '.') {
             at = start + prefix;
