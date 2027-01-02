@@ -140,6 +140,10 @@ struct Converter {
     in_rate: u32,
     in_channels: usize,
     resampler: Option<Resampler>,
+    /// Scratch for one block of mapped and resampled samples, kept between blocks: blocks arrive
+    /// every few milliseconds for as long as a video plays, and each used to allocate both.
+    mapped: Vec<f32>,
+    out: Vec<f32>,
 }
 
 /// What belongs to the device stream in use; replaced as a whole when the device changes.
@@ -437,34 +441,40 @@ impl AudioSink for AudioOutput {
     }
 
     fn push(&self, pts: f64, pcm: &[f32]) {
-        let mut mapped = Vec::new();
-        let mut out = Vec::new();
-        {
-            let mut c = self.inner.conv.lock().unwrap();
-            let dev_channels = self.inner.dev.lock().unwrap().channels;
-            map_channels(pcm, c.in_channels, dev_channels, &mut mapped);
-            match c.resampler.as_mut() {
-                Some(r) => r.process(&mapped, &mut out),
-                None => out = mapped,
-            }
-            // still under `conv`: a device change waits for it, so `out` is in the format the
-            // queue holds
-            let mut r = self.inner.ring.lock().unwrap();
-            r.base_media.get_or_insert(pts);
-            r.data.extend(out);
+        let mut c = self.inner.conv.lock().unwrap();
+        let dev_channels = self.inner.dev.lock().unwrap().channels;
+        let mut mapped = std::mem::take(&mut c.mapped);
+        let mut out = std::mem::take(&mut c.out);
+        mapped.clear();
+        out.clear();
+        map_channels(pcm, c.in_channels, dev_channels, &mut mapped);
+        match c.resampler.as_mut() {
+            Some(r) => r.process(&mapped, &mut out),
+            None => std::mem::swap(&mut out, &mut mapped),
         }
+        // still under `conv`: a device change waits for it, so `out` is in the format the
+        // queue holds
+        let mut r = self.inner.ring.lock().unwrap();
+        r.base_media.get_or_insert(pts);
+        r.data.extend(&out);
+        drop(r);
+        c.mapped = mapped;
+        c.out = out;
     }
 
     fn end_of_data(&self) {
         // the resampler holds back the last few input frames: give them out
         let mut c = self.inner.conv.lock().unwrap();
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut c.out);
+        out.clear();
         if let Some(rs) = c.resampler.as_mut() {
             rs.finish(&mut out);
         }
         let mut r = self.inner.ring.lock().unwrap();
-        r.data.extend(out);
+        r.data.extend(&out);
         r.eos = true;
+        drop(r);
+        c.out = out;
     }
 
     fn buffered(&self) -> f64 {
@@ -789,7 +799,7 @@ fn render_thread(
             last: 0.0,
             running: false,
         }),
-        conv: Mutex::new(Converter { in_rate: first.rate, in_channels: first.channels, resampler: None }),
+        conv: Mutex::new(Converter { in_rate: first.rate, in_channels: first.channels, resampler: None, mapped: Vec::new(), out: Vec::new() }),
         dev: Mutex::new(Dev { clock: SendBox(first.clock.clone()), volume: SendBox(first.volume.clone()), freq: first.freq, rate: first.rate, channels: first.channels }),
         gain: AtomicU32::new(opts.volume.clamp(0.0, 1.0).to_bits()),
         muted: AtomicBool::new(opts.muted),
