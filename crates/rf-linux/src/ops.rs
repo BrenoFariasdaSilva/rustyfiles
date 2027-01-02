@@ -72,9 +72,14 @@ impl Run<'_> {
     }
     fn step(&mut self, name: &Path) {
         self.done_items = (self.done_items + 1).min(self.total_items.max(1));
-        self.last_report = Some(std::time::Instant::now());
-        let label = name.file_name().map(|n| n.to_string_lossy().into_owned());
-        (self.tracker.on_progress)(self.total_items.max(1), self.done_items, label);
+        // Item progress is throttled like chunk progress: a many-small-files copy
+        // otherwise allocates a label and calls back for every single item. The
+        // last item always reports, so completion is never hidden.
+        if self.done_items >= self.total_items || self.last_report.is_none_or(|t| t.elapsed() >= Duration::from_millis(50)) {
+            self.last_report = Some(std::time::Instant::now());
+            let label = name.file_name().map(|n| n.to_string_lossy().into_owned());
+            (self.tracker.on_progress)(self.total_items.max(1), self.done_items, label);
+        }
     }
     fn add_bytes(&mut self, n: u64) {
         self.done_bytes += n;
