@@ -122,30 +122,60 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut RulesFile)) {
 
 /// The rules follow a folder renamed or moved in rustyfiles, as the pins do (`places::pins_follow`): the (old, new) paths of one batch.
 pub fn follow(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
-    let mut rules = state(cx).file.rules.clone();
-    if followed(&mut rules, pairs) {
+    // A read-only pass first: the rules are cloned only when one will actually move.
+    if would_follow(&state(cx).file.rules, pairs) {
+        let mut rules = state(cx).file.rules.clone();
+        followed(&mut rules, pairs);
         update(cx, move |file| file.rules = rules);
     }
+}
+
+/// The pairs by their old path: the last of a repeated old path wins, as the longest-match scan had it.
+fn pair_map(pairs: &[(PathBuf, PathBuf)]) -> std::collections::HashMap<&Path, &Path> {
+    pairs.iter().map(|(from, to)| (from.as_path(), to.as_path())).collect()
+}
+
+/// Where `old` goes under the pairs: the nearest renamed folder above it (or itself), found by walking its parents.
+fn goes(old: &Path, map: &std::collections::HashMap<&Path, &Path>) -> Option<PathBuf> {
+    old.ancestors().find_map(|a| {
+        map.get(a).map(|to| {
+            let rest = old.strip_prefix(a).unwrap_or(Path::new(""));
+            if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) }
+        })
+    })
+}
+
+/// Whether any rule would follow `pairs`, without touching the rules.
+fn would_follow(rules: &[Rule], pairs: &[(PathBuf, PathBuf)]) -> bool {
+    use rf_core::organize::Action;
+    let map = pair_map(pairs);
+    rules.iter().any(|rule| {
+        goes(&rule.folder, &map).is_some()
+            || match &rule.action {
+                Action::MoveTo { folder } => goes(folder, &map).is_some(),
+                Action::MoveToTemplate { template } => {
+                    let before = template.matches(['{', '}']).count();
+                    goes(Path::new(template), &map).is_some_and(|p| p.to_string_lossy().matches(['{', '}']).count() == before)
+                }
+                _ => false,
+            }
+    })
 }
 
 /// [`follow`] on the rules themselves: the folder a rule looks at and the one it moves to. Whether any did. Every path is looked up
 /// once, so two folders may take each other's names.
 fn followed(rules: &mut [Rule], pairs: &[(PathBuf, PathBuf)]) -> bool {
     use rf_core::organize::Action;
-    let goes = |old: &Path| {
-        // (the nearest one, when a folder and something in it were both renamed)
-        let (from, to) = pairs.iter().filter(|(from, _)| old.starts_with(from)).max_by_key(|(from, _)| from.as_os_str().len())?;
-        crate::places::pins_after(&[old.to_path_buf()], from, Some(to))?.pop()
-    };
+    let map = pair_map(pairs);
     let mut changed = false;
     for rule in rules {
-        if let Some(new) = goes(&rule.folder) {
+        if let Some(new) = goes(&rule.folder, &map) {
             rule.folder = new;
             changed = true;
         }
         match &mut rule.action {
             Action::MoveTo { folder } => {
-                if let Some(new) = goes(folder) {
+                if let Some(new) = goes(folder, &map) {
                     *folder = new;
                     changed = true;
                 }
@@ -153,7 +183,7 @@ fn followed(rules: &mut [Rule], pairs: &[(PathBuf, PathBuf)]) -> bool {
             Action::MoveToTemplate { template } => {
                 // (a brace in the folder's new name would be read as a placeholder: the rule stays as it was)
                 let before = template.matches(['{', '}']).count();
-                if let Some(new) = goes(Path::new(template)).map(|p| p.to_string_lossy().into_owned()).filter(|t| t.matches(['{', '}']).count() == before) {
+                if let Some(new) = goes(Path::new(template), &map).map(|p| p.to_string_lossy().into_owned()).filter(|t| t.matches(['{', '}']).count() == before) {
                     *template = new;
                     changed = true;
                 }
