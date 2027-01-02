@@ -1838,7 +1838,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Karmalar", "Hashes"),
     ("Arşivleri klasör gibi aç", "Open archives like folders"),
     ("Şifreli arşiv parolalarını oturum boyunca hatırla", "Remember encrypted archive passwords for this session"),
-    ("Kapalıyken parola bellekte tutulmaz ve her işlemde yeniden sorulur", "When off, passwords are not kept in memory and are asked again each time"),
+    ("Kapalıyken parola yalnızca arşiv bir sekmede ya da bölmede açıkken bellekte tutulur", "When off, a password is kept in memory only while its archive is open in a tab or a pane"),
     ("ZIP, 7z ve tar dosyalarının içine çift tıklayarak girilir; içindeki dosyalar açılınca geçici bir klasöre çıkarılır", "Double-click a ZIP, 7z or tar file to browse it; files you open inside are extracted to a temporary folder"),
     ("Windows Arama dizini (dosya içerikleri, kind:, size:)", "Windows Search index (file contents, kind:, size:)"),
     ("Yazarken alt klasörlerde de ara", "Search subfolders while typing"),

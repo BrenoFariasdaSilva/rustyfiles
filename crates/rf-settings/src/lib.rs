@@ -2389,7 +2389,8 @@ pub struct Settings {
     pub mount_disk_images_on_open: bool,
     /// Double-clicking an archive extracts it, as a click on "Çıkar" does (`quick_extract`), whatever `browse_archives` says (issue 3055).
     pub extract_on_open: bool,
-    /// Keep passwords entered for encrypted archives in memory for the current session (on by default, issue 3484).
+    /// Keep passwords entered for encrypted archives in memory for the current session (on by default, issue 3484). Off: while the
+    /// archive is open in a tab or a pane (issue 6365).
     pub archive_remember_passwords: bool,
     /// Where an archive opened like a folder goes (Discord, 2026-11-20: "an option/toggle to make zips open separately from the
     /// normal window").

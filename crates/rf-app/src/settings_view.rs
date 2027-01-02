@@ -7585,7 +7585,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::Lock,
         t!("Şifreli arşiv parolalarını oturum boyunca hatırla"),
-        Some(t!("Kapalıyken parola bellekte tutulmaz ve her işlemde yeniden sorulur")),
+        Some(t!("Kapalıyken parola yalnızca arşiv bir sekmede ya da bölmede açıkken bellekte tutulur")),
         sw("archive-remember-pw", p, s.archive_remember_passwords, |s, v| s.archive_remember_passwords = v),
     ));
     {

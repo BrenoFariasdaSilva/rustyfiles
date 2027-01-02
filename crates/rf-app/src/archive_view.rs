@@ -111,14 +111,17 @@ pub fn winrar() -> Option<PathBuf> {
 
 // (`Zeroizing`: a removed password is overwritten, not only freed, issue 6264)
 static PASSWORDS: Mutex<Option<HashMap<PathBuf, Zeroizing<String>>>> = Mutex::new(None);
-/// Whether encrypted archive passwords stay in memory for the session (issue 3484).
+/// Whether encrypted archive passwords stay in memory for the session (issue 3484). When not, one is kept while its archive is open
+/// ([`OpenPlace`]).
 static REMEMBER_PASSWORDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Updates session password retention; turning it off wipes any passwords kept in memory right away (issue 3484).
+/// Updates session password retention; turning it off wipes any passwords kept in memory right away (issue 3484). Only turning it off:
+/// this is called again for every other setting that changes.
 pub fn set_remember_passwords(remember: bool) {
-    REMEMBER_PASSWORDS.store(remember, std::sync::atomic::Ordering::Relaxed);
-    if !remember {
+    let was = REMEMBER_PASSWORDS.swap(remember, std::sync::atomic::Ordering::Relaxed);
+    if was && !remember {
         clear_passwords();
+        forget_closed(&open_places());
     }
 }
 
@@ -148,13 +151,80 @@ fn kept_by(archive: &Path) -> PathBuf {
     if inside.as_os_str().is_empty() { path } else { path.join(inside) }
 }
 
-/// Drops the password for `archive` once an operation has read it when session retention is off (issue 3484).
-pub fn forget_if_not_remembered(archive: &Path) {
-    if !remember_passwords() {
-        let archive = &kept_by(archive);
-        if let Some(m) = PASSWORDS.lock().unwrap().as_mut() {
-            m.remove(archive);
+/// What is open now, once for each [`OpenPlace`].
+static OPEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn open_places() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    // (also asked while an `OpenPlace` is dropped by a panic: a second one there would end the program)
+    OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A place that is open: shown by a tab or a pane, or used by an operation that is running. An archive is open while one of these is
+/// the archive or somewhere inside it.
+///
+/// WHY (issue 6365): with passwords not remembered, the one typed for an archive was dropped after a single use and asked for again at
+/// every file. It is kept as long as the archive is open now, and wiped when the last of these is dropped.
+pub struct OpenPlace(PathBuf);
+
+impl OpenPlace {
+    pub fn new(place: PathBuf) -> Self {
+        open_places().push(place.clone());
+        Self(place)
+    }
+
+    /// For an operation on `items`, all in the folders shown: one place for each run of items that are side by side.
+    pub fn of_items(items: &[PathBuf]) -> Vec<Self> {
+        items.chunk_by(|a, b| a.parent() == b.parent()).map(|side_by_side| Self::new(side_by_side[0].clone())).collect()
+    }
+}
+
+impl Drop for OpenPlace {
+    fn drop(&mut self) {
+        let mut open = open_places();
+        if let Some(i) = open.iter().position(|p| *p == self.0) {
+            open.swap_remove(i);
         }
+        forget_closed(&open);
+    }
+}
+
+fn is_open(open: &[PathBuf], kept: &Path) -> bool {
+    open.iter().any(|place| holds(kept, place))
+}
+
+/// With passwords not remembered: wipes those of the archives that are not open any more, and drops their lists, so that opening one
+/// again asks for its password. `open` is what [`OPEN`] holds, locked by the caller: a worker cannot keep a password in between.
+fn forget_closed(open: &[PathBuf]) {
+    if remember_passwords() {
+        return;
+    }
+    if let Some(m) = PASSWORDS.lock().unwrap().as_mut() {
+        m.retain(|kept, _| is_open(open, kept));
+    }
+    let mut closed: Vec<PathBuf> = PROBES.lock().unwrap().iter().flatten().filter(|(_, (_, protected))| *protected).map(|(a, _)| a.clone()).collect();
+    closed.retain(|a| !is_open(open, &kept_by(a)));
+    if let Some(c) = LISTINGS.lock().unwrap().as_mut() {
+        for a in &closed {
+            c.remove(a);
+        }
+    }
+}
+
+/// Keeps a password typed for an operation on `archive`: for the session, or while the archive is open.
+fn keep_typed(archive: &Path, pw: &Zeroizing<String>) {
+    let open = open_places();
+    if remember_passwords() || is_open(&open, &kept_by(archive)) {
+        set_password(archive, Some(pw.clone()));
+    }
+}
+
+/// Drops the password kept for `archive` when it is the one just found wrong. (Another operation may have been given the right one.)
+fn forget_wrong(archive: &Path, wrong: Option<&Zeroizing<String>>) {
+    let kept = kept_by(archive);
+    if let Some(m) = PASSWORDS.lock().unwrap().as_mut()
+        && m.get(&kept) == wrong
+    {
+        m.remove(&kept);
     }
 }
 
@@ -214,39 +284,35 @@ pub fn password_gate(archive: &Path) -> Option<bool> {
 /// Reads a place inside an archive for a folder view; the error is a [`PASSWORD_MARK`] one where a password is to be asked for. Disk
 /// access.
 ///
-/// With passwords not remembered (issue 6365) the one just typed is used for this one reading and then dropped. So a folder of an
-/// archive whose list is known is shown from the list, without asking again at every step.
+/// The password typed for it stays for the session, or while the archive is open ([`OpenPlace`]). Where there is none (the setting was
+/// just turned off), a folder of an archive whose list is known is shown from the list.
 pub fn browse(archive: PathBuf, inner: PathBuf) -> Result<Vec<Entry>, String> {
     let asks = |archive: &Path, wrong: bool| format!("{PASSWORD_MARK}{}{}", wrong as u8, archive.display());
-    let mut real = archive.clone();
-    let read = || {
-        if let Some(wrong) = browse_gate(&archive) {
-            return Err(asks(&archive, wrong));
-        }
-        // an archive inside the archive is read from its copy (issue 2973) and asks for its own password when it has one
-        let rest;
-        (real, rest) = resolved(archive.clone(), inner);
-        // (the outer archive's list is known, but taking the inner archive out of it needs the password again)
-        if real == archive && needs_password_kept(&archive) && options(&archive).password.is_none() && nested_place(&archive, &rest) {
-            return Err(asks(&archive, false));
-        }
-        if let Some(wrong) = browse_gate(&real) {
-            return Err(asks(&real, wrong));
-        }
-        list_inside(&real, &rest).map_err(|e| match password_problem(&e) {
-            Some(wrong) => asks(&real, wrong),
-            None => format!("{e:#}"),
-        })
-    };
-    let r = read();
-    forget_if_not_remembered(&archive);
-    forget_if_not_remembered(&real);
-    r
+    if let Some(wrong) = browse_gate(&archive) {
+        return Err(asks(&archive, wrong));
+    }
+    // an archive inside the archive is read from its copy (issue 2973) and asks for its own password when it has one
+    let (real, rest) = resolved(archive.clone(), inner);
+    // (the outer archive's list is known, but taking the inner archive out of it needs the password again)
+    if real == archive && needs_password_kept(&archive) && options(&archive).password.is_none() && nested_place(&archive, &rest) {
+        return Err(asks(&archive, false));
+    }
+    if let Some(wrong) = browse_gate(&real) {
+        return Err(asks(&real, wrong));
+    }
+    list_inside(&real, &rest).map_err(|e| match password_problem(&e) {
+        Some(wrong) => asks(&real, wrong),
+        None => format!("{e:#}"),
+    })
 }
 
 /// [`password_gate`] for showing a folder: with passwords not remembered, an archive whose list is known needs none.
 pub fn browse_gate(archive: &Path) -> Option<bool> {
-    let known = || LISTINGS.lock().unwrap().as_ref().and_then(|c| c.get(archive)).is_some_and(|(t, _)| *t == mtime_ms(archive));
+    let known = || {
+        // (the disk is asked before the lists are locked: the interface thread takes that lock too, see `forget_closed`)
+        let now = mtime_ms(archive);
+        LISTINGS.lock().unwrap().as_ref().and_then(|c| c.get(archive)).is_some_and(|(t, _)| *t == now)
+    };
     if !remember_passwords() && known() { None } else { password_gate(archive) }
 }
 
@@ -354,10 +420,12 @@ fn add_into_with(cx: &mut gpui::App, archive: PathBuf, inner: PathBuf, sources: 
     // are added then
     let asks: Arc<Mutex<Option<bool>>> = Arc::default();
     let (asks_done, again, back_again) = (asks.clone(), sources.clone(), back.clone());
+    let open = OpenPlace::new(started.clone());
     crate::status_center::start_with(
         cx,
         title,
         move |t| {
+            let _open = open;
             rf_win::fileops::refuse_look_alike(&started)?;
             writing(&started, true);
             let cancel = t.cancel.clone();
@@ -462,10 +530,12 @@ pub fn rename_inside(cx: &mut gpui::App, archive: PathBuf, inner: String, new_na
     }
     let title = format!("{} {} → {new_name}", t!("Arşivde yeniden adlandırılıyor:"), inner.rsplit('/').next().unwrap_or_default());
     let (started, done) = (archive.clone(), archive);
+    let open = OpenPlace::new(started.clone());
     crate::status_center::start_with(
         cx,
         title,
         move |t| {
+            let _open = open;
             writing(&started, true);
             let cancel = t.cancel.clone();
             let opts = options(&started);
@@ -487,10 +557,12 @@ pub fn mkdir_inside(cx: &mut gpui::App, archive: PathBuf, inner_dir: String, nam
     }
     let title = format!("{} {name}", t!("Arşivde klasör oluşturuluyor:"));
     let (started, done) = (archive.clone(), archive);
+    let open = OpenPlace::new(started.clone());
     crate::status_center::start_with(
         cx,
         title,
         move |t| {
+            let _open = open;
             writing(&started, true);
             let cancel = t.cancel.clone();
             let opts = options(&started);
@@ -525,10 +597,12 @@ pub fn delete_inside(cx: &mut gpui::App, archive: PathBuf, inners: Vec<String>) 
     }
     let title = format!("{} {} ← {}", t!("Arşivden siliniyor:"), crate::i18n::items(inners.len()), rf_core::history::display_name(&archive));
     let (started, done) = (archive.clone(), archive);
+    let open = OpenPlace::new(started.clone());
     crate::status_center::start_with(
         cx,
         title,
         move |t| {
+            let _open = open;
             writing(&started, true);
             let cancel = t.cancel.clone();
             let opts = options(&started);
@@ -551,10 +625,15 @@ fn cancel_password(text: &mut Option<String>) {
 /// Asks for an archive's password; `then` runs once one was entered.
 pub fn ask_password(archive: PathBuf, wrong: bool, window: &mut gpui::Window, cx: &mut gpui::App, then: impl Fn(&mut gpui::App) + 'static) {
     let kept = archive.clone();
-    ask_secret(archive, wrong, window, cx, move |pw, cx| {
-        set_password(&kept, Some(pw));
-        then(cx);
-    });
+    ask_secret(archive, wrong, window, cx, move |pw, cx| go_on_with(&kept, pw, || then(cx)));
+}
+
+/// Keeps the password just typed for `archive` while `then` starts what it was asked for. After that it stays as long as what was
+/// started has the archive open: nothing has when its tab was closed behind the question.
+pub(crate) fn go_on_with(archive: &Path, pw: Zeroizing<String>, then: impl FnOnce()) {
+    let _open = OpenPlace::new(kept_by(archive));
+    set_password(archive, Some(pw));
+    then();
 }
 
 /// [`ask_password`] that hands the password to `got` and keeps nothing.
@@ -1123,9 +1202,7 @@ pub fn options_asking(archive: &Path, ask: AskPassword, cancelled: &dyn Fn() -> 
     if opts.password.is_none() && rf_archive::needs_password(archive).unwrap_or(false) {
         match ask(archive, false, cancelled) {
             Asked::Password(pw) => {
-                if remember_passwords() {
-                    set_password(archive, Some(pw.clone()));
-                }
+                keep_typed(archive, &pw);
                 opts.password = Some(pw);
             }
             Asked::Closed => return None,
@@ -1248,12 +1325,12 @@ fn extract_items_with(
         while let Err(e) = rf_archive::extract_with(&archive, &dir, &opts, progress, cancelled) {
             let _ = std::fs::remove_dir_all(&dir);
             let (Some(wrong), Some(ask)) = (password_problem(&e), ask) else { return Err(e) };
+            if wrong {
+                forget_wrong(&archive, opts.password.as_ref());
+            }
             match ask(&archive, wrong, cancelled) {
                 Asked::Password(pw) => {
-                    // (a password that is not to be remembered is in this operation's options only)
-                    if remember_passwords() {
-                        set_password(&archive, Some(pw.clone()));
-                    }
+                    keep_typed(&archive, &pw);
                     opts.password = Some(pw);
                 }
                 Asked::Closed => return Err(rf_archive::Cancelled.into()),
@@ -1522,7 +1599,9 @@ pub fn open_items(cx: &mut gpui::App, paths: Vec<PathBuf>) {
     let ask = password_asker(cx);
     let (taken_out, copies) = futures::channel::oneshot::channel();
     crate::archive_edits::follow(cx, copies);
+    let open = OpenPlace::of_items(&paths);
     crate::status_center::start(cx, title, move |t| {
+        let _open = open;
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
         let real = match extract_items_asking(&paths, &ask, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
@@ -1570,7 +1649,9 @@ fn with_copies(cx: &mut gpui::App, paths: Vec<PathBuf>, opens: bool, action: imp
         crate::archive_edits::follow(cx, copies);
         taken_out
     });
+    let open = OpenPlace::of_items(&paths);
     crate::status_center::start(cx, title, move |t| {
+        let _open = open;
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
         let real = match extract_items_asking(&paths, &ask, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
@@ -1664,7 +1745,9 @@ pub fn copy_items(cx: &mut gpui::App, paths: Vec<PathBuf>) {
     let title = format!("{} {}", t!("Arşivden kopyalanıyor:"), names(&paths));
     let pending = Pending::begin();
     let ask = password_asker(cx);
+    let open = OpenPlace::of_items(&paths);
     crate::status_center::start(cx, title, move |t| {
+        let _open = open;
         // (held until the files are on the clipboard, or the copy gave up)
         let _pending = pending;
         let seq = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(0);
@@ -1719,7 +1802,9 @@ pub fn look_send(path: PathBuf, size: u64, follow: bool) {
     if follow && size > LOOK_FOLLOW_MAX {
         return;
     }
+    let open = OpenPlace::new(path.clone());
     std::thread::spawn(move || {
+        let _open = open;
         if let Some(real) = real_copy(&path) {
             send(msg(real), !follow);
         }
@@ -2369,10 +2454,16 @@ mod tests {
         }
         assert_eq!(asked.get(), 1, "remembered");
         assert!(options(&place).password.is_some());
-        // not remembered: in this operation's options only
+        // not remembered and not open: in this operation's options only
         set_password(&real, None);
         set_remember_passwords(false);
         assert!(options_asking(&real, &answer, &|| false).unwrap().password.is_some());
+        assert_eq!(options(&real).password, None);
+        // open in a tab: by its place, as the tab has it
+        let tab = OpenPlace::new(place.clone());
+        assert!(options_asking(&real, &answer, &|| false).unwrap().password.is_some());
+        assert!(options(&place).password.is_some());
+        drop(tab);
         assert_eq!(options(&real).password, None);
         set_remember_passwords(true);
         forget(&outer);
@@ -2773,8 +2864,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Issue 6365: with passwords not remembered, the folders of an archive once listed are shown without asking again, and what is
-    /// taken out of it asks for the password, until it is right, without keeping it.
+    /// Issue 6365: with passwords not remembered, what is taken out of an archive that is not open asks for the password, until it is
+    /// right, without keeping it.
     #[test]
     fn with_passwords_not_remembered_taking_items_out_asks_for_the_password() {
         let _one = PASSWORD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2787,13 +2878,6 @@ mod tests {
         rf_archive::compress_with(&[base.join("sub")], &zip, rf_archive::Format::Zip, 5, &opts, &mut |_| {}, &|| false).unwrap();
         let item = [zip.join("sub").join("x.txt")];
         set_remember_passwords(false);
-
-        let asks = |r: Result<Vec<Entry>, String>| r.err().is_some_and(|e| e.starts_with(PASSWORD_MARK));
-        assert!(asks(browse(zip.clone(), PathBuf::new())));
-        set_password(&zip, Some("right".to_owned().into()));
-        assert_eq!(browse(zip.clone(), PathBuf::new()).unwrap().len(), 1);
-        assert_eq!(options(&zip).password, None, "used for the reading and dropped");
-        assert_eq!(browse(zip.clone(), PathBuf::from("sub")).unwrap().len(), 1, "the list is known: no second question");
 
         let asked = std::cell::RefCell::new(Vec::new());
         let answer = |archive: &Path, wrong: bool, _: &dyn Fn() -> bool| {
@@ -2819,6 +2903,170 @@ mod tests {
         extract_items_asking(&item, &answer, &|| false, &mut |_| {}).unwrap();
         assert_eq!(*asked.borrow(), [false, true]);
         set_password(&zip, None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn locked_zip(dir: &Path, name: &str, password: &str, text: &str) -> PathBuf {
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for file in ["x.txt", "y.txt"] {
+            std::fs::write(dir.join("sub").join(file), text).unwrap();
+        }
+        let zip = dir.join(name);
+        let opts = rf_archive::CompressOptions { password: Some(password.into()), ..Default::default() };
+        rf_archive::compress_with(&[dir.join("sub")], &zip, rf_archive::Format::Zip, 5, &opts, &mut |_| {}, &|| false).unwrap();
+        zip
+    }
+
+    /// What [`browse`] asks: `Some(true)` = the password was wrong, `Some(false)` = one is needed.
+    fn asked_by(r: Result<Vec<Entry>, String>) -> Option<bool> {
+        r.err().map(|e| e.strip_prefix(PASSWORD_MARK).expect("a question, not another error").starts_with('1'))
+    }
+
+    fn kept(archive: &Path) -> Option<String> {
+        options(archive).password.map(|p| p.to_string())
+    }
+
+    const NEVER: AskPassword<'static> = &|archive, _, _| panic!("{} asked again", archive.display());
+
+    /// Issue 6365: with passwords not remembered, the one typed is kept while its archive is open in any tab or pane, and wiped with
+    /// the last of them. The next opening asks again.
+    #[test]
+    fn a_password_not_remembered_is_kept_while_its_archive_is_open() {
+        let _one = PASSWORD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("rf-av-open-pw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (zip, other) = (locked_zip(&base, "a.zip", "right", "hello"), locked_zip(&base, "a.zip.zip", "second", "hello"));
+        set_remember_passwords(false);
+
+        let mut tab = OpenPlace::new(zip.clone());
+        assert_eq!(asked_by(browse(zip.clone(), PathBuf::new())), Some(false));
+        go_on_with(&zip, "typo".to_owned().into(), || {});
+        assert_eq!(asked_by(browse(zip.clone(), PathBuf::new())), Some(true));
+        assert_eq!(kept(&zip), None, "a wrong one is not kept");
+        go_on_with(&zip, "right".to_owned().into(), || {});
+        assert_eq!(browse(zip.clone(), PathBuf::new()).unwrap().len(), 1);
+        for file in ["x.txt", "y.txt"] {
+            let got = extract_items_asking(&[zip.join("sub").join(file)], NEVER, &|| false, &mut |_| {}).unwrap();
+            assert_eq!(std::fs::read(&got[0]).unwrap(), b"hello");
+        }
+
+        // the other pane, and this one on its way into a folder of the archive
+        let pane = OpenPlace::new(zip.join("sub"));
+        tab = { let next = OpenPlace::new(zip.join("sub")); drop(tab); next };
+        assert_eq!(kept(&zip).as_deref(), Some("right"));
+
+        // another archive has its own, though its name begins the same
+        let other_tab = OpenPlace::new(other.clone());
+        assert_eq!(asked_by(browse(other.clone(), PathBuf::new())), Some(false));
+        go_on_with(&other, "second".to_owned().into(), || {});
+        assert_eq!((kept(&zip).as_deref(), kept(&other).as_deref()), (Some("right"), Some("second")));
+
+        drop(tab);
+        assert_eq!(kept(&zip).as_deref(), Some("right"), "still open in the other pane");
+        drop(pane);
+        assert_eq!((kept(&zip).as_deref(), kept(&other).as_deref()), (None, Some("second")));
+        drop(other_tab);
+        assert_eq!(kept(&other), None);
+        assert!(PASSWORDS.lock().unwrap().as_ref().is_none_or(|m| !m.keys().any(|k| k.starts_with(&base))));
+
+        // opened again, by Back or a new tab
+        let _tab = OpenPlace::new(zip.clone());
+        assert_eq!(asked_by(browse(zip.clone(), PathBuf::from("sub"))), Some(false));
+        set_remember_passwords(true);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An operation that was started has the archive open too: its tab can close behind it, and behind the question it asks.
+    #[test]
+    fn an_operation_keeps_the_password_until_it_ends() {
+        let _one = PASSWORD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("rf-av-op-pw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let zip = locked_zip(&base, "a.zip", "right", "hello");
+        let items = [zip.join("sub").join("x.txt"), zip.join("sub").join("y.txt")];
+        set_remember_passwords(false);
+
+        let tab = OpenPlace::new(zip.clone());
+        go_on_with(&zip, "right".to_owned().into(), || {});
+        let operation = OpenPlace::of_items(&items);
+        assert_eq!(operation.len(), 1, "one place for items side by side");
+        drop(tab);
+        extract_items_asking(&items, NEVER, &|| false, &mut |_| {}).unwrap();
+        drop(operation);
+        assert_eq!(kept(&zip), None);
+
+        // started by the answer to a question (extracting an archive that is not open)
+        let mut operation = None;
+        go_on_with(&zip, "right".to_owned().into(), || operation = Some(OpenPlace::new(zip.clone())));
+        assert_eq!(kept(&zip).as_deref(), Some("right"));
+        drop(operation);
+        assert_eq!(kept(&zip), None);
+        // the tab that asked was closed behind the question: nothing goes on, nothing is kept
+        go_on_with(&zip, "right".to_owned().into(), || {});
+        assert_eq!(kept(&zip), None);
+
+        // a typing error is not left behind when the second question is closed
+        let _tab = OpenPlace::new(zip.clone());
+        let typo_then_closed = |_: &Path, wrong: bool, _: &dyn Fn() -> bool| if wrong { Asked::Closed } else { Asked::Password("typo".to_owned().into()) };
+        assert!(extract_items_asking(&items, &typo_then_closed, &|| false, &mut |_| {}).is_err());
+        assert_eq!(kept(&zip), None);
+        set_remember_passwords(true);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Two locked archives, one inside the other: the inner one's password goes when its place is left, the outer one's stays with
+    /// the outer archive.
+    #[test]
+    fn a_nested_archive_and_the_one_around_it_are_closed_apart() {
+        let _one = PASSWORD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("rf-av-nested-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let inner = locked_zip(&base, "in.zip", "inner", "hello");
+        let outer = base.join("out.zip");
+        let opts = rf_archive::CompressOptions { password: Some("outer".into()), ..Default::default() };
+        rf_archive::compress_with(&[inner], &outer, rf_archive::Format::Zip, 5, &opts, &mut |_| {}, &|| false).unwrap();
+        let place = outer.join("in.zip");
+        set_remember_passwords(false);
+
+        let tab = OpenPlace::new(place.clone());
+        assert_eq!(asked_by(browse(outer.clone(), "in.zip".into())), Some(false));
+        go_on_with(&outer, "outer".to_owned().into(), || {});
+        // (the question names the inner archive's copy, as the tab passes it on)
+        let copy = PathBuf::from(&browse(outer.clone(), "in.zip".into()).unwrap_err()[PASSWORD_MARK.len() + 1..]);
+        assert_ne!(copy, outer);
+        go_on_with(&copy, "inner".to_owned().into(), || {});
+        assert_eq!(browse(outer.clone(), "in.zip".into()).unwrap().len(), 1);
+        extract_items_asking(&[place.join("sub").join("x.txt")], NEVER, &|| false, &mut |_| {}).unwrap();
+
+        // up into the outer archive
+        let up = OpenPlace::new(outer.clone());
+        drop(tab);
+        assert_eq!((kept(&outer).as_deref(), kept(&place)), (Some("outer"), None));
+        assert_eq!(asked_by(browse(outer.clone(), "in.zip".into())), Some(false), "opened again");
+        drop(up);
+        assert_eq!(kept(&outer), None);
+        set_remember_passwords(true);
+        forget(&outer);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn another_archive_put_in_the_place_of_an_open_one_asks_for_its_own_password() {
+        let _one = PASSWORD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("rf-av-swapped-pw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (zip, new) = (locked_zip(&base, "a.zip", "right", "hello"), locked_zip(&base, "b.zip", "other", "other text"));
+        set_remember_passwords(false);
+        let _tab = OpenPlace::new(zip.clone());
+        go_on_with(&zip, "right".to_owned().into(), || {});
+        browse(zip.clone(), PathBuf::new()).unwrap();
+
+        std::fs::copy(&new, &zip).unwrap();
+        // (what the folder's watcher does)
+        forget(&zip);
+        assert_eq!(asked_by(browse(zip.clone(), PathBuf::new())), Some(true));
+        assert_eq!(kept(&zip), None);
+        set_remember_passwords(true);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2856,21 +3104,24 @@ mod tests {
         set_remember_passwords(true);
         set_password(&p, Some("hunter2".to_owned().into()));
         assert_eq!(options(&p).password.as_deref().map(String::as_str), Some("hunter2"));
-        forget_if_not_remembered(&p);
+        drop(OpenPlace::new(p.clone()));
         assert_eq!(options(&p).password.as_deref().map(String::as_str), Some("hunter2"), "kept while retention is on");
 
-        // turning retention off wipes any cached password immediately
+        // turning retention off wipes any cached password immediately, that of an open archive too
+        let tab = OpenPlace::new(p.clone());
         set_remember_passwords(false);
         assert_eq!(options(&p).password, None);
 
-        // a one-shot password entered for an operation is dropped once consumed
-        set_password(&p, Some("once".to_owned().into()));
-        assert_eq!(options(&p).password.as_deref().map(String::as_str), Some("once"));
-        forget_if_not_remembered(&p);
-        assert_eq!(options(&p).password, None);
+        // the settings are applied again whenever one of them changes: that wipes nothing
+        set_password(&p, Some("again".to_owned().into()));
+        set_remember_passwords(false);
+        assert_eq!(options(&p).password.as_deref().map(String::as_str), Some("again"));
 
-        // restore default for other tests in the same process
+        // turned on, what is kept stays for the session
         set_remember_passwords(true);
+        drop(tab);
+        assert_eq!(options(&p).password.as_deref().map(String::as_str), Some("again"));
+        set_password(&p, None);
     }
 }
 

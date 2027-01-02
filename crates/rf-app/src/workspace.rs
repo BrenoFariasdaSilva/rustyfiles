@@ -1754,6 +1754,12 @@ pub(crate) fn reread_archive(archive: &Path, cx: &mut App) {
     }
 }
 
+/// Keeps `loc` open while its tab goes to a window of its own: the tab here is gone before that window is made, and an archive's
+/// password would be asked for again there ([`crate::archive_view::OpenPlace`]).
+fn stays_open(loc: &Location) -> Option<crate::archive_view::OpenPlace> {
+    loc.path().map(|p| crate::archive_view::OpenPlace::new(p.to_path_buf()))
+}
+
 /// Whether any app window (not a menu / flyout popup) is still open.
 /// The open main windows (not Settings, DirectLook or popups).
 pub fn main_windows(cx: &App) -> Vec<AnyWindowHandle> {
@@ -10148,7 +10154,9 @@ impl Workspace {
                         // the new window's corner where the pointer is, a little up and left so the tab strip is under it
                         let mut b = window.bounds();
                         b.origin = point(px(at.0 as f32 / scale - 60.), px(at.1 as f32 / scale - 16.));
+                        let open = stays_open(&loc);
                         cx.defer(move |cx| {
+                            let _open = open;
                             crate::open_main_window_in_front_at(Some(loc), Some(WindowBounds::Windowed(b)), cx);
                         });
                     }
@@ -10177,7 +10185,9 @@ impl Workspace {
         let mut b = window.bounds();
         b.origin.x += px(48.);
         b.origin.y += px(48.);
+        let open = stays_open(&loc);
         cx.defer(move |cx| {
+            let _open = open;
             crate::open_main_window_in_front_at(Some(loc), Some(WindowBounds::Windowed(b)), cx);
         });
     }

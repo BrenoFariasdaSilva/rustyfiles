@@ -2715,6 +2715,8 @@ pub(crate) struct KeptPlace {
 
 pub struct FolderView {
     pub history: History,
+    /// While the place shown is inside an archive: keeps the archive's password when passwords are not remembered.
+    archive_open: Option<crate::archive_view::OpenPlace>,
     #[cfg(target_os = "linux")]
     network_share_password: Option<(String, String)>,
     /// Set by the workspace while this view is one of two panes.
@@ -3452,6 +3454,7 @@ impl FolderView {
         let prefs = cx.global::<crate::settings::Settings>().clone();
         let mut this = Self {
             history: History::new(location),
+            archive_open: None,
             #[cfg(target_os = "linux")]
             network_share_password: None,
             dual: false,
@@ -5084,6 +5087,12 @@ impl FolderView {
         {
             self.history.replace_current(Location::Home);
         }
+        // (the new place is open before the old one is let go: the archive stays open on the way to a folder inside it)
+        self.archive_open = self
+            .location()
+            .path()
+            .filter(|p| crate::nav_touch::may_hold_archive(p))
+            .map(|p| crate::archive_view::OpenPlace::new(p.to_path_buf()));
         // The Downloads page is let go when the tab leaves it: it asks the add-on every 600 ms for
         // as long as it exists. Coming back makes it again and asks at once, as the Recycle Bin
         // page already does. The disk usage page stays: going from the analysis into a folder and
