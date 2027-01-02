@@ -187,6 +187,18 @@ pub fn encode_channels(chans: &[Chan], stream: u32, tree: &Tree, out: &mut Vec<T
     }
 }
 
+/// A channel of one repeated value, coded with the gradient predictor: the first pixel is the value itself
+/// (predicted from the zero at its left) and every pixel after it is predicted exactly, so the rest are zeros.
+/// The same tokens `encode_gradient` makes for such a channel, without building it.
+pub fn encode_constant(w: usize, h: usize, value: i32, id: u32, out: &mut Vec<Token>) {
+    if w * h == 0 {
+        return;
+    }
+    out.reserve(w * h);
+    out.push(Token { ctx: id, val: pack_signed(value) });
+    out.resize(out.len() + w * h - 1, Token { ctx: id, val: pack_signed(0) });
+}
+
 /// One channel that is coded with a single leaf of the tree (the gradient predictor, one distribution), without the
 /// work of evaluating the tree for every pixel.
 pub fn encode_gradient(ch: &Chan, pred: u8, id: u32, out: &mut Vec<Token>) {
@@ -230,4 +242,22 @@ pub fn write_stream_header(bw: &mut BitWriter) {
 pub fn write_stream(bw: &mut BitWriter, codes: &Codes, tokens: &[Token]) {
     write_stream_header(bw);
     codes.write_stream(bw, tokens);
+}
+
+#[cfg(test)]
+mod constant_tests {
+    use super::*;
+
+    #[test]
+    fn a_constant_channel_makes_the_same_tokens_as_the_built_one() {
+        for (w, h, value) in [(1, 1, 7), (32, 32, 7), (5, 3, 0), (3, 5, -2), (0, 4, 7)] {
+            let ch = Chan { w, h, data: vec![value; w * h] };
+            let mut built = Vec::new();
+            encode_gradient(&ch, PRED_GRADIENT, 3, &mut built);
+            let mut direct = Vec::new();
+            encode_constant(w, h, value, 3, &mut direct);
+            let pairs = |toks: &[Token]| toks.iter().map(|t| (t.ctx, t.val)).collect::<Vec<_>>();
+            assert_eq!(pairs(&direct), pairs(&built), "{w}x{h} of {value}");
+        }
+    }
 }
