@@ -78,6 +78,23 @@ fn yuv<P: Plane>(frame: &Frame, y: &P, u: &P, v: &P, shifts: (u32, u32), c: &Coe
     if fw == 0 || fh == 0 || y.len() < fw * fh || u.len() < cw * ch || v.len() < cw * ch {
         return out;
     }
+    if w as usize == fw && h as usize == fh {
+        // native size: the bilinear maths lands on the source pixel, so read it directly
+        out.par_chunks_mut((w * 4) as usize).enumerate().for_each(|(oy, row)| {
+            let crow = (oy >> sy).min(ch - 1) * cw;
+            for (ox, px) in row.chunks_exact_mut(4).enumerate() {
+                let cx = (ox >> sx).min(cw - 1);
+                let luma = (y.at(oy * fw + ox) - c.y_off) * c.y_scale;
+                let cb = (u.at(crow + cx) - c.c_off) * c.c_scale;
+                let cr = (v.at(crow + cx) - c.c_off) * c.c_scale;
+                px[0] = u8c(luma + c.bu * cb);
+                px[1] = u8c(luma + c.gu * cb + c.gv * cr);
+                px[2] = u8c(luma + c.rv * cr);
+                px[3] = 255;
+            }
+        });
+        return out;
+    }
     let (kx, ky) = (fw as f32 / w as f32, fh as f32 / h as f32);
     // sütun başına: (x0, x1, ağırlık, renk sütunu)
     let cols: Vec<(usize, usize, f32, usize)> = (0..w as usize)
