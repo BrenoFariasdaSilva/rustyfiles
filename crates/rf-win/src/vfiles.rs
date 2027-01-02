@@ -390,7 +390,7 @@ unsafe fn global_bytes(h: HGLOBAL, limit: Option<u64>) -> Vec<u8> {
 }
 
 /// Pours the contents of item `index` into `file`. `Ok(false)`: cancelled part way.
-fn pour(data: &IDataObject, contents: u16, p: &Planned, file: &mut std::fs::File, wrote: &mut dyn FnMut(u64), cancel: &AtomicBool) -> anyhow::Result<bool> {
+fn pour(data: &IDataObject, contents: u16, p: &Planned, file: &mut std::fs::File, buf: &mut Vec<u8>, wrote: &mut dyn FnMut(u64), cancel: &AtomicBool) -> anyhow::Result<bool> {
     let medium = ask(data, contents, p.index as i32, (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0 | TYMED_ISTORAGE.0) as u32).context("the source did not hand the file over")?;
     if medium.0.tymed == TYMED_ISTREAM.0 as u32 {
         // SAFETY: the medium says its union holds a stream
@@ -399,17 +399,25 @@ fn pour(data: &IDataObject, contents: u16, p: &Planned, file: &mut std::fs::File
         unsafe {
             let _ = stream.Seek(0, STREAM_SEEK_SET, None);
         }
-        let mut buf = vec![0u8; 1 << 20];
+        // One buffer for the whole drop, filled through its spare capacity: no 1 MiB allocation and zeroing per file,
+        // however small the file. Only the bytes the source reports are written.
+        if buf.capacity() < (1 << 20) {
+            buf.reserve((1 << 20) - buf.len());
+        }
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(false);
             }
+            buf.clear();
             let mut got = 0u32;
-            unsafe { stream.Read(buf.as_mut_ptr() as *mut c_void, buf.len() as u32, Some(&mut got)) }.ok().context("reading from the source")?;
+            // SAFETY: the spare capacity is at least 1 MiB the source may write; the length is set only to the count it reports.
+            unsafe { stream.Read(buf.spare_capacity_mut().as_mut_ptr() as *mut c_void, (1 << 20) as u32, Some(&mut got)) }.ok().context("reading from the source")?;
             if got == 0 {
                 return Ok(true);
             }
-            file.write_all(&buf[..got as usize])?;
+            // SAFETY: the source wrote `got` bytes into the spare capacity (never more than it was offered).
+            unsafe { buf.set_len((got as usize).min(1 << 20)) };
+            file.write_all(buf)?;
             wrote(u64::from(got));
         }
     }
@@ -467,6 +475,7 @@ pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &
     let total: u64 = planned.iter().filter(|p| !p.is_dir).filter_map(|p| p.size).sum();
     let files = planned.iter().filter(|p| !p.is_dir).count();
     let mut out = Pasted { arrived, ..Default::default() };
+    let mut buf: Vec<u8> = Vec::new();
     let (mut done, mut finished) = (0u64, 0usize);
     let fail = |out: &mut Pasted, p: &Planned, why: String| {
         out.failed += 1;
@@ -499,7 +508,7 @@ pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &
             }
         };
         let before = done;
-        let poured = pour(data, contents, p, &mut file, &mut |n| {
+        let poured = pour(data, contents, p, &mut file, &mut buf, &mut |n| {
             done += n;
             progress(Progress { bytes: (done, total), files: (finished, files), current: None });
         }, cancel);
