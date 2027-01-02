@@ -493,6 +493,13 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         }
     }
     let total = files.len() as u32;
+    // The names already at the top, read once: probing the disk for every number tried made many
+    // same-named files cost a metadata call per name already taken. A link that leads nowhere is
+    // in the listing all the same, so its name still counts as taken.
+    let name_key = |name: &str| if cfg!(windows) { name.to_lowercase() } else { name.to_string() };
+    let mut taken: std::collections::HashSet<String> = std::fs::read_dir(exact(dir))
+        .map(|entries| entries.flatten().map(|e| name_key(&e.file_name().to_string_lossy())).collect())
+        .unwrap_or_default();
     for (i, f) in files.iter().enumerate() {
         if stopped() {
             return Ok(false);
@@ -505,11 +512,16 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
             _ => (name.clone(), String::new()),
         };
         let mut n = 2;
-        // (a link that leads nowhere has its name all the same, and a rename would replace it)
-        while std::fs::symlink_metadata(exact(&dest)).is_ok() {
-            dest = dir.join(format!("{stem} ({n}){ext}"));
+        let mut dest_name = name.clone();
+        // One disk check per file stays, for a name that appeared since the listing was read: if it
+        // is taken after all, the search moves to the next number instead of replacing it.
+        while taken.contains(&name_key(&dest_name)) || std::fs::symlink_metadata(exact(&dest)).is_ok() {
+            taken.insert(name_key(&dest_name));
+            dest_name = format!("{stem} ({n}){ext}");
+            dest = dir.join(&dest_name);
             n += 1;
         }
+        taken.insert(name_key(&dest_name));
         if stopped() {
             return Ok(false);
         }
