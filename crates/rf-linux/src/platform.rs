@@ -306,12 +306,12 @@ pub mod apps {
     /// The entry a `.desktop` file's text holds, when it is one to show: a program with a name and a command, neither hidden
     /// nor `NoDisplay`, and its `TryExec=` (when it has one) really installed.
     fn entry_of(id: &str, text: &str) -> Option<Entry> {
-        entry_named(id, text, &crate::openwith::language(|k| std::env::var(k).ok()))
+        entry_named(id, text, &crate::openwith::name_keys(&crate::openwith::language(|k| std::env::var(k).ok())))
     }
 
-    /// [`entry_of`] with its name in the language `lang` ("tr_TR.UTF-8") when the entry has one, as "Open with" shows it.
-    fn entry_named(id: &str, text: &str, lang: &str) -> Option<Entry> {
-        let name_keys = crate::openwith::name_keys(lang);
+    /// [`entry_of`] with the name keys of one language ("Name[tr_TR]", "Name[tr]", "Name"), worked out once
+    /// for a whole folder of entries instead of once per file.
+    fn entry_named(id: &str, text: &str, name_keys: &[String]) -> Option<Entry> {
         let mut names = vec![String::new(); name_keys.len()];
         let mut section = false;
         let (mut exec, mut icon, mut kind) = (String::new(), String::new(), String::new());
@@ -382,6 +382,7 @@ pub mod apps {
     /// folder, as the XDG spec says), sorted by name.
     fn entries_in(dirs: &[PathBuf]) -> Vec<Entry> {
         // (one that is not to be shown keeps its id too: that is how a user hides an application of the system)
+        let name_keys = crate::openwith::name_keys(&crate::openwith::language(|k| std::env::var(k).ok()));
         let mut by_id: std::collections::BTreeMap<String, Option<Entry>> = std::collections::BTreeMap::new();
         for d in dirs {
             for (id, path) in files_in(d) {
@@ -389,13 +390,28 @@ pub mod apps {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                let entry = entry_of(&id, &text);
+                let entry = entry_named(&id, &text, &name_keys);
                 by_id.insert(id, entry);
             }
         }
         let mut v: Vec<Entry> = by_id.into_values().flatten().collect();
-        v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
+        v.sort_by_cached_key(|e| (e.name.to_lowercase(), e.id.clone()));
         v
+    }
+
+    /// The one application `id` names, and its `.desktop` file: the first folder that has the id decides,
+    /// as in [`entries_in`] (a hidden entry there hides the system's), and no other entry is read or parsed.
+    fn entry_for(dirs: &[PathBuf], id: &str) -> Option<(Entry, PathBuf)> {
+        for d in dirs {
+            for (found, path) in files_in(d) {
+                if found != id {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                return entry_of(id, &text).map(|e| (e, path));
+            }
+        }
+        None
     }
 
     /// The installed applications of the desktop: what "All apps" lists and what the default-app chooser offers.
@@ -471,8 +487,7 @@ pub mod apps {
     /// Starts one application of the list.
     pub fn launch(app: &App) -> anyhow::Result<()> {
         let dirs = data_dirs();
-        let entry = entries_in(&dirs).into_iter().find(|e| e.id == app.id).ok_or_else(|| anyhow::anyhow!("{}: no application entry", app.id))?;
-        let file = dirs.iter().flat_map(|d| files_in(d)).find(|(id, _)| *id == entry.id).map(|(_, p)| p).unwrap_or_default();
+        let (entry, file) = entry_for(&dirs, &app.id).ok_or_else(|| anyhow::anyhow!("{}: no application entry", app.id))?;
         let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, &file.to_string_lossy())
             .ok_or_else(|| anyhow::anyhow!("{}: empty Exec=", entry.id))?;
         spawn(&if entry.terminal { crate::shell::in_terminal(argv)? } else { argv }, &entry.folder)
@@ -583,7 +598,7 @@ pub mod apps {
         #[test]
         fn an_application_is_listed_by_its_name_in_the_users_language() {
             let text = desktop("Files", "files") + "Name[pt]=Ficheiros\nName[pt_BR]=Arquivos\nName[tr]=Dosyalar\n[Desktop Action new]\nName[tr]=Yeni\n";
-            let name = |lang: &str| entry_named("files.desktop", &text, lang).unwrap().name;
+            let name = |lang: &str| entry_named("files.desktop", &text, &crate::openwith::name_keys(lang)).unwrap().name;
             assert_eq!(name("tr_TR.UTF-8"), "Dosyalar");
             assert_eq!((name("pt_BR.UTF-8"), name("pt_PT.UTF-8")), ("Arquivos".into(), "Ficheiros".into()));
             assert_eq!([name("de_DE.UTF-8"), name("C"), name("")], ["Files", "Files", "Files"]);
