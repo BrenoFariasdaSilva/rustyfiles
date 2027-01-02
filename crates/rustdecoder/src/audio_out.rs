@@ -122,6 +122,8 @@ struct Ring {
     written: u64,
     /// Silence the render thread wrote for lack of data: (first device frame, frames).
     silence: Vec<(u64, u64)>,
+    /// Frames of that silence already played and folded out of the list.
+    silent_done: f64,
     underruns: u64,
     /// Seconds of non-silent sound played before the last reset (or device change).
     cum: f64,
@@ -197,7 +199,19 @@ impl Inner {
         let d = self.dev.lock().unwrap();
         let s = (self.device_secs(&d, r.running, r.pos_zero + r.last) - r.pos_zero).max(0.0);
         let frames = s * d.rate as f64;
-        let silent: f64 = r.silence.iter().map(|&(a, n)| (frames - a as f64).clamp(0.0, n as f64)).sum();
+        // silence fully played folds into a running total, so this scan stays short
+        let mut keep = 0;
+        for i in 0..r.silence.len() {
+            let (a, n) = r.silence[i];
+            if frames >= a as f64 + n as f64 {
+                r.silent_done += n as f64;
+            } else {
+                r.silence[keep] = (a, n);
+                keep += 1;
+            }
+        }
+        r.silence.truncate(keep);
+        let silent: f64 = r.silent_done + r.silence.iter().map(|&(a, n)| (frames - a as f64).clamp(0.0, n as f64)).sum::<f64>();
         let t = r.cum + (frames - silent) / d.rate as f64;
         let t = t.max(r.last_total());
         r.last = t - r.cum;
@@ -214,8 +228,8 @@ impl Inner {
         let mut d = self.dev.lock().unwrap();
         let secs = (self.device_secs(&d, r.running, r.pos_zero + r.last) - r.pos_zero).max(0.0);
         let frames = secs * d.rate as f64;
-        let silent_total: f64 = r.silence.iter().map(|&(_, n)| n as f64).sum();
-        let silent_played: f64 = r.silence.iter().map(|&(a, n)| (frames - a as f64).clamp(0.0, n as f64)).sum();
+        let silent_total: f64 = r.silent_done + r.silence.iter().map(|&(_, n)| n as f64).sum::<f64>();
+        let silent_played: f64 = r.silent_done + r.silence.iter().map(|&(a, n)| (frames - a as f64).clamp(0.0, n as f64)).sum::<f64>();
         let heard = frames - silent_played;
         let lost = (r.written as f64 - silent_total - heard).max(0.0);
         let played = (r.cum + heard / d.rate as f64).max(r.last_total());
@@ -230,6 +244,7 @@ impl Inner {
         r.cum = played;
         r.last = 0.0;
         r.silence.clear();
+        r.silent_done = 0.0;
         r.written = 0;
         r.running = false;
         let mut p0 = 0u64;
@@ -766,6 +781,7 @@ fn render_thread(
             base_media: None,
             written: 0,
             silence: Vec::new(),
+            silent_done: 0.0,
             underruns: 0,
             cum: 0.0,
             cum_flush: 0.0,
@@ -852,6 +868,7 @@ fn render_thread(
                         r.base_media = None;
                         r.running = false;
                         r.silence.clear();
+                        r.silent_done = 0.0;
                         r.written = 0;
                         r.last = 0.0;
                         running = false;
@@ -935,11 +952,12 @@ fn flush(inner: &Inner, st: &Stream, running: &mut bool) {
         let (freq, rate) = (st.freq, st.rate as f64);
         // sound played so far, with the silence taken out
         let b = (before as f64 / freq - r.pos_zero).max(0.0) * rate;
-        let silent: f64 = r.silence.iter().map(|&(a, n)| (b - a as f64).clamp(0.0, n as f64)).sum();
+        let silent: f64 = r.silent_done + r.silence.iter().map(|&(a, n)| (b - a as f64).clamp(0.0, n as f64)).sum::<f64>();
         r.cum += (b - silent) / rate;
         r.cum_flush = r.cum;
         r.pos_zero = after as f64 / freq;
         r.silence.clear();
+        r.silent_done = 0.0;
         r.written = 0;
         r.last = 0.0;
         r.data.clear();
