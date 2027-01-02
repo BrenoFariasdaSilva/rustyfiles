@@ -3020,6 +3020,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Açık klasörü izle seçeneği açıkken sabitlenmiş bir klasöre gittiğinizde ağaçta o klasör seçilir ve görünür yere kaydırılır", "With Follow the open folder on, opening a pinned folder selects it in the tree and scrolls it into view."),
     ("Klasör ağacında kullanıcı klasörünü gizle", "Hide user folder in the folder tree"),
     ("Klasör ağacında yalnızca sürücüleri gösterir; üstteki kullanıcı profili klasörünü kaldırır", "Hides the user profile folder at the top of the Folders tree, leaving only drives"),
+    ("Her sekmenin kendi ağacı olsun", "Give each tab its own folder tree"),
+    ("Her sekmede ağacın açık klasörlerini, seçili klasörünü ve kaydırma konumunu ayrı tutar", "Keeps the tree's open folders, selected folder and scroll position separate in each tab."),
     ("Sabitlenen klasörler yerinde açılsın", "Expand pinned folders in place"),
     ("Sabitlenenler başlığı kalkar ve klasörler hep görünür; her birinin yanındaki ok alt klasörlerini yerinde açar", "The Pinned heading goes away and its folders always show; the arrow beside each one opens its subfolders in place"),
     ("Gezindikçe ağaç, açık klasöre giden dalı açar, klasörü seçili gösterir ve görünür yere kaydırır", "As you browse, the tree opens the branch to the open folder, marks it selected and scrolls it into view"),

@@ -6180,6 +6180,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let follow_pins = s.sidebar_tree_follow_pins;
     let close_others = s.sidebar_tree_close_others;
     let hide_profile = s.sidebar_tree_hide_profile;
+    let tree_per_tab = s.sidebar_tree_per_tab;
     let (tree_on, tree_follow, pins_tree) = (s.sidebar_tree, s.sidebar_tree_follow, s.sidebar_pins_tree);
     let pp = *p;
     v.push((ag(AppearanceGroup::Sidebar), expander(
@@ -6306,6 +6307,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 })),
                 sub(&pp, t!("Klasör ağacında kullanıcı klasörünü gizle"), Some(t!("Klasör ağacında yalnızca sürücüleri gösterir; üstteki kullanıcı profili klasörünü kaldırır")), switch("sb-tree-hide-profile", &pp, hide_profile, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_tree_hide_profile = !hide_profile)
+                })),
+                sub(&pp, t!("Her sekmenin kendi ağacı olsun"), Some(t!("Her sekmede ağacın açık klasörlerini, seçili klasörünü ve kaydırma konumunu ayrı tutar")), switch("sb-tree-per-tab", &pp, tree_per_tab, move |_, cx| {
+                    settings::update(cx, |s| s.sidebar_tree_per_tab = !tree_per_tab)
                 })),
                 sub(&pp, t!("Sabitlenen klasörler yerinde açılsın"), Some(t!("Sabitlenenler başlığı kalkar ve klasörler hep görünür; her birinin yanındaki ok alt klasörlerini yerinde açar")), switch("sb-pins-tree", &pp, pins_tree, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_pins_tree = !pins_tree)
