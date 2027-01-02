@@ -11116,6 +11116,48 @@ impl FolderView {
         self.acted_on().into_iter().filter_map(|i| self.path_of(i)).collect()
     }
 
+    /// Whether every item of [`Self::selection_paths`] can be turned in place and none
+    /// is inside an archive, answered from the rows: the command bar asks it on every
+    /// frame while a rotate button is on it, for up to 200 selected pictures.
+    pub(crate) fn selection_rotatable(&self) -> bool {
+        let by_path = |p: &Path| rf_win::rotate::can_rotate(p) && !crate::archive_view::is_browsable_path_by_name(p);
+        if matches!(self.location(), Location::Home) && !self.recent_selected.is_empty() {
+            return self.recent_selected.iter().all(|p| by_path(p));
+        }
+        if let Some(p) = self.home_target() {
+            return by_path(&p);
+        }
+        // a picture's own name is never an archive's, so only its folder can be inside one;
+        // the folders are asked once each, not once per picture in them
+        let mut folders: Vec<(&Path, bool)> = Vec::new();
+        self.acted_on().into_iter().all(|ei| {
+            if matches!(self.location(), Location::Shell { .. }) {
+                return self.shell_items.get(ei as usize).and_then(|c| c.fs_path.as_deref()).is_none_or(by_path);
+            }
+            #[cfg(target_os = "linux")]
+            if self.location().path().is_some_and(|p| rf_win::network::server_root(p).is_some()) {
+                return true;
+            }
+            let (Some(entry), Some(dir)) = (self.entries.get(ei as usize), self.parent_of(ei)) else { return true };
+            if self.renamed.as_ref().is_some_and(|(old, _)| old == &entry.name) {
+                return self.path_of(ei).is_none_or(|p| by_path(&p));
+            }
+            let name: &std::ffi::OsStr = entry.real_name.as_deref().map_or_else(|| std::ffi::OsStr::new(&*entry.name), |real| real.as_os_str());
+            if !rf_win::rotate::can_rotate_name(name) {
+                return false;
+            }
+            let inside = match folders.iter().find(|(folder, _)| *folder == dir) {
+                Some((_, inside)) => *inside,
+                None => {
+                    let inside = crate::archive_view::is_browsable_path_by_name(dir);
+                    folders.push((dir, inside));
+                    inside
+                }
+            };
+            !inside
+        })
+    }
+
     #[cfg(windows)]
     pub(crate) fn cloud_target(&self) -> Option<(u64, rf_core::hyperdrive::CloudPath)> {
         let generation = self.cloud_generation?;
