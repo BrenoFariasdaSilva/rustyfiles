@@ -395,19 +395,28 @@ async fn receive(
         return Err(Declined.into());
     };
     tokio::fs::create_dir_all(&dest).await.with_context(|| format!("cannot make {}", dest.display()))?;
-    let targets = targets(&dest, &items);
-    // everything is written at its staging path and takes its real name only once the whole transfer checks out
-    let stages: Vec<PathBuf> = targets.iter().map(|t| staging(&dest, t)).collect();
-    // (what an earlier attempt left there is a file or a folder of ours; a link in its place would be written through)
-    for t in &targets {
-        let top = staging(&dest, &top_of(&dest, t));
-        anyhow::ensure!(!std::fs::symlink_metadata(&top).is_ok_and(|m| m.is_symlink()), "{} is a link", top.display());
-    }
-    let resume: Vec<u64> = items
-        .iter()
-        .zip(&stages)
-        .map(|(i, s)| if !i.is_file() { 0 } else { std::fs::metadata(s).map(|m| m.len()).ok().filter(|&l| l <= i.size).unwrap_or(0) })
-        .collect();
+    // planning asks the disk about every item (taken names, staging links, resume sizes): on a
+    // blocking thread, so a large offer does not stall the runtime's two workers and the other
+    // transfers and discovery on them
+    let planning_dest = dest.clone();
+    let (items, targets, stages, resume) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let dest = &planning_dest;
+        let targets = targets(dest, &items);
+        // everything is written at its staging path and takes its real name only once the whole transfer checks out
+        let stages: Vec<PathBuf> = targets.iter().map(|t| staging(dest, t)).collect();
+        // (what an earlier attempt left there is a file or a folder of ours; a link in its place would be written through)
+        for t in &targets {
+            let top = staging(dest, &top_of(dest, t));
+            anyhow::ensure!(!std::fs::symlink_metadata(&top).is_ok_and(|m| m.is_symlink()), "{} is a link", top.display());
+        }
+        let resume: Vec<u64> = items
+            .iter()
+            .zip(&stages)
+            .map(|(i, s)| if !i.is_file() { 0 } else { std::fs::metadata(s).map(|m| m.len()).ok().filter(|&l| l <= i.size).unwrap_or(0) })
+            .collect();
+        Ok((items, targets, stages, resume))
+    })
+    .await??;
     proto::write_frame(ctl_send, &Answer { accept: true, reason: None, resume: resume.clone() }).await?;
     let started = std::time::Instant::now();
 
@@ -494,6 +503,7 @@ async fn receive(
     anyhow::ensure!(hashes.len() == items.len(), "hash count mismatch");
     // every file is checked; a damaged one is thrown away, so the next attempt sends it again instead of going on from its end
     let mut failure = None;
+    let mut keep: Vec<(PathBuf, Option<i64>, Option<u32>)> = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let stage = &stages[index];
         if item.dir {
@@ -515,8 +525,15 @@ async fn receive(
             failure = Some(format!("{} arrived damaged", item.path));
             continue;
         }
-        keep_attributes(stage, item);
+        keep.push((stage.clone(), item.mtime, item.mode));
     }
+    // setting times and permission bits is disk work per file: off the runtime workers too
+    tokio::task::spawn_blocking(move || {
+        for (stage, mtime, mode) in &keep {
+            keep_attributes(stage, *mtime, *mode);
+        }
+    })
+    .await?;
     // links last: none exists while files are written, so no file can be written through one
     let mut tops: Vec<String> = Vec::new();
     if failure.is_none() {
@@ -651,8 +668,8 @@ fn free_name_if(dest: &Path, name: &str, available: impl Fn(&Path) -> bool) -> S
 }
 
 /// A received file keeps the sender's modification time and, on Unix, its permission bits. Failures are only logged.
-fn keep_attributes(target: &Path, item: &Item) {
-    if let Some(ms) = item.mtime
+fn keep_attributes(target: &Path, mtime: Option<i64>, mode: Option<u32>) {
+    if let Some(ms) = mtime
         && let Ok(f) = std::fs::OpenOptions::new().write(true).open(target)
     {
         // (the sender's number: one past what a time can hold was a panic, which ends the program; reported privately)
@@ -662,7 +679,7 @@ fn keep_attributes(target: &Path, item: &Item) {
         }
     }
     #[cfg(unix)]
-    if let Some(mode) = item.mode {
+    if let Some(mode) = mode {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode & 0o777));
     }
