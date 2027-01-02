@@ -107,10 +107,12 @@ impl Drop for PickSession {
 /// credentials, and any local path could be opened).
 fn is_pick_pipe(pipe: &str) -> bool {
     const PREFIX: &str = r"\\.\pipe\rustyfiles-pick-";
-    pipe.len() > PREFIX.len()
+    // A multi-byte character across byte 25 is rejected instead of panicking on the slice (issue 9028).
+    let Some((prefix, rest)) = pipe.split_at_checked(PREFIX.len()) else { return false };
+    !rest.is_empty()
         && pipe.len() < 200
-        && pipe[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
-        && pipe[PREFIX.len()..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && prefix.eq_ignore_ascii_case(PREFIX)
+        && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// `--pick <pipe>` (or the same message from a second launch): read the request, open the window.
@@ -466,6 +468,32 @@ mod size_tests {
         assert!(!super::is_pick_pipe(r"C:\Users\me\secret.txt"));
         assert!(!super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-..\x"));
         assert!(!super::is_pick_pipe(r"\\.\pipe\other"));
+    }
+
+    /// Issue 9028: a multi-byte UTF-8 character across byte 25 is rejected instead of panicking.
+    #[test]
+    fn a_multibyte_character_at_the_pipe_prefix_boundary_is_rejected() {
+        assert!(!super::is_pick_pipe(concat!(r"\\.\pipe\rustyfiles-pick", "é")));
+        assert!(!super::is_pick_pipe(&"é".repeat(15)));
+        assert!(!super::is_pick_pipe(&format!("{}€", "a".repeat(23))));
+        assert!(!super::is_pick_pipe(&format!("{}€", "a".repeat(24))));
+        assert!(!super::is_pick_pipe(&format!("{}😀", "a".repeat(22))));
+        assert!(!super::is_pick_pipe(&format!("{}😀", "a".repeat(24))));
+        assert!(!super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-é"));
+    }
+
+    #[test]
+    fn the_pipe_check_handles_case_lengths_and_other_prefixes() {
+        assert!(super::is_pick_pipe(r"\\.\PIPE\RUSTYFILES-PICK-1234-0-abcd"));
+        assert!(super::is_pick_pipe(r"\\.\Pipe\RustyFiles-Pick-A-9"));
+        assert!(super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-a"));
+        assert!(super::is_pick_pipe(&format!(r"\\.\pipe\rustyfiles-pick-{}", "a".repeat(174))));
+        assert!(!super::is_pick_pipe(&format!(r"\\.\pipe\rustyfiles-pick-{}", "a".repeat(175))));
+        assert!(!super::is_pick_pipe(""));
+        assert!(!super::is_pick_pipe("é"));
+        assert!(!super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick"));
+        assert!(!super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-"));
+        assert!(!super::is_pick_pipe(r"\\.\pipe\other-long-pipe-name-1234"));
     }
 
     // (not `super::*`: GPUI's own `test` attribute would come with it)
