@@ -37,6 +37,9 @@ use super::appcmd::{self, Executor, SystemOutputs};
 /// `HSHELL_APPCOMMAND` (winuser.h).
 pub const HSHELL_APPCOMMAND: usize = 12;
 
+/// `HSHELL_WINDOWCREATED` (winuser.h): a window that gets a taskbar button is there, its handle in `lParam`.
+pub const HSHELL_WINDOWCREATED: usize = 1;
+
 /// Private message posted to the shell-hook window to re-register the task manager window if Windows lost it while no shell ran.
 const WM_ENSURE_TASKMAN: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
@@ -45,18 +48,27 @@ static HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Coalesces `WM_ENSURE_TASKMAN` posts so the hook window never queues duplicates.
 static TASKMAN_RECLAIM_QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the media and volume keys that reach the hook are answered: the hook also keeps minimized windows hidden, and is there with
+/// the keys' own switch off.
+static KEYS: AtomicBool = AtomicBool::new(true);
+
+/// Says whether the hook answers the media and volume keys.
+pub fn take_keys(on: bool) {
+    KEYS.store(on, Ordering::Relaxed);
+}
+
 /// How long Explorer is given to come (back) before our task manager window takes its place. Long, because a slow sign-in took
 /// Explorer more than 40 s to have its taskbar; the cost is title bars for that time when Explorer was closed for good.
-const EXPLORER_GRACE: Duration = Duration::from_secs(120);
+pub const EXPLORER_GRACE: Duration = Duration::from_secs(120);
 
 /// Whether Windows starts Explorer as this user's shell, from the user's own Winlogon `Shell` value (`None`: there is none, and the
 /// machine's default is Explorer).
-fn explorer_expected(user_shell: Option<&str>) -> bool {
+pub(crate) fn explorer_expected(user_shell: Option<&str>) -> bool {
     user_shell.is_none_or(|v| v.to_ascii_lowercase().contains("explorer.exe"))
 }
 
 /// Whether the task manager window is still left free for an Explorer that is on its way.
-fn waits_for_explorer(expected: bool, without_shell: Duration) -> bool {
+pub(crate) fn waits_for_explorer(expected: bool, without_shell: Duration) -> bool {
     expected && without_shell < EXPLORER_GRACE
 }
 
@@ -198,6 +210,9 @@ impl ShellHook {
             let mut ex = Executor::new();
             let mut out = SystemOutputs;
             while let Ok(code) = cmd_rx.recv() {
+                if !KEYS.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let shell = appcmd::shell_now();
                 let d = appcmd::act(code, shell, &mut ex, Instant::now(), &mut out);
                 log::debug!("shell hook: command {code}, shell {shell:?}: {d:?}");
@@ -437,6 +452,9 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
             m if m == (*ptr).message => {
                 if wp.0 == HSHELL_APPCOMMAND {
                     let _ = (*ptr).tx.send(appcmd::command_of_lparam(lp.0));
+                }
+                if wp.0 == HSHELL_WINDOWCREATED {
+                    crate::dock::toolbar::tell_button_is_there(lp.0);
                 }
                 if wp.0 == HSHELL_GETMINRECT && answer_min_rect(lp.0) {
                     return LRESULT(1);

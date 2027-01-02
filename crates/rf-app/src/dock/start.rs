@@ -97,6 +97,8 @@ struct AppMenu {
     location: Option<PathBuf>,
     /// Whether the app can be pinned to the dock (starts true until the background check says otherwise).
     can_pin_dock: bool,
+    /// Whether the app can be started as administrator (starts true, as above; issue 8108).
+    can_admin: bool,
     /// Whether the app is currently pinned on the dock (middle island or left island launchers).
     pinned_dock: bool,
     /// The menu of an app in the open folder (it can be taken out of it).
@@ -118,6 +120,17 @@ const AUTO_START_EVERY: Duration = Duration::from_secs(60);
 
 fn acts(shown: bool, closing: bool, now: Instant, quiet_until: Instant) -> bool {
     shown && !closing && now >= quiet_until
+}
+
+fn alphabet_step(cells: &[(char, Option<usize>)], at: usize, step: isize) -> usize {
+    let next_in = |delta: isize| {
+        // Count the empty places on the last row so Up and Down wrap in the same column.
+        let len = cells.len().next_multiple_of(delta.unsigned_abs()) as isize;
+        (1..len / delta.abs()).map(|i| (at as isize + i * delta).rem_euclid(len) as usize)
+            .find(|&i| cells.get(i).is_some_and(|(_, row)| row.is_some()))
+    };
+    // If this column has no other letters, take the next available one as Tab would.
+    next_in(step).or_else(|| next_in(step.signum())).unwrap_or(at)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +180,9 @@ impl AppMenu {
         if self.in_folder {
             v.push(AppMenuItem::OutOfFolder);
         }
-        v.push(AppMenuItem::Admin);
+        if self.can_admin {
+            v.push(AppMenuItem::Admin);
+        }
         if self.location.is_some() {
             v.push(AppMenuItem::Location);
         }
@@ -243,9 +258,10 @@ pub struct StartView {
     /// Whether the field shows the short placeholder of the island's row (the field stands there) and not the panel's own sentence.
     placeholder_short: bool,
     query: String,
-    /// What the user opened most for these letters before is a file or a folder (`quick_search::best_is_a_file`): Enter waits for
-    /// the files, which arrive after the other rows.
-    best_is_file: bool,
+    /// What lifts an item for the current query, made once when the query changed and shared by the local rows and every rebuild
+    /// of the entries: what the user opened most for these letters before being a file or a folder is in it too, and Enter waits
+    /// for the files then, which arrive after the other rows.
+    ranking: quick_search::Ranking,
     /// The page shown when nothing is typed; the panel opens on the home page every time.
     page: Page,
     /// The keyboard cursor on the home page (a pinned tile or a recommended entry) and on the all-apps page (an app).
@@ -290,7 +306,8 @@ pub struct StartView {
     files: Vec<Item>,
     files_state: Files,
     files_req: u64,
-    entries: Vec<Entry>,
+    /// Shared, so a frame of the results borrows the rows by reference instead of cloning them all.
+    entries: std::rc::Rc<Vec<Entry>>,
     selection: Selection,
     sel_ix: usize,
     pending: Option<How>,
@@ -563,7 +580,7 @@ impl StartView {
             input,
             placeholder_short: false,
             query: String::new(),
-            best_is_file: false,
+            ranking: quick_search::Ranking::default(),
             page: Page::Home,
             spot: None,
             cursor: None,
@@ -595,7 +612,7 @@ impl StartView {
             files: Vec::new(),
             files_state: Files::Idle,
             files_req: 0,
-            entries: Vec::new(),
+            entries: std::rc::Rc::new(Vec::new()),
             selection: Selection::First,
             sel_ix: 0,
             pending: None,
@@ -742,11 +759,18 @@ impl StartView {
     pub fn show_power_menu(&mut self, cx: &mut Context<Self>) {
         if self.open() && self.shown {
             self.app_menu = None;
-            self.power_hi = 0;
-            self.set_power(PowerMenu::Open, cx);
+            self.open_power_at_shut_down(cx);
         } else {
             self.power_on_shown = true;
         }
+    }
+
+    /// The power menu as Alt+F4 opens it: "Shut down" is the row Enter takes, as in the box Windows shows for these keys. (Opened with
+    /// its button, the menu begins at the top.)
+    fn open_power_at_shut_down(&mut self, cx: &mut Context<Self>) {
+        self.set_power(PowerMenu::Open, cx);
+        self.power_hi = power::shut_down_row(&self.power_items);
+        cx.notify();
     }
 
     /// Opens the text-box right-click menu for the search field at `screen_pos` (logical screen coords).
@@ -771,8 +795,7 @@ impl StartView {
         self.sync_placeholder(window, cx);
         self.focus_field(window, cx);
         if std::mem::take(&mut self.power_on_shown) {
-            self.power_hi = 0;
-            self.set_power(PowerMenu::Open, cx);
+            self.open_power_at_shut_down(cx);
         }
         cx.notify();
     }
@@ -834,7 +857,7 @@ impl StartView {
         self.local.clear();
         self.files.clear();
         self.files_state = Files::Idle;
-        self.entries.clear();
+        self.entries = std::rc::Rc::new(Vec::new());
         self.selection = Selection::First;
         self.sel_ix = 0;
         self.detail = detail::Detail::default();
@@ -974,14 +997,14 @@ impl StartView {
     // ------------------------------------------------------------------ the search
 
     fn on_query_changed(&mut self, cx: &mut Context<Self>) {
-        let q = self.input.read(cx).value().to_string();
+        let q = self.input.read(cx).search_text().to_string();
         if q == self.query {
             return;
         }
         self.query = q.clone();
         self.alphabet = None;
         self.suggestion_cursor = None;
-        self.best_is_file = quick_search::best_is_a_file(&q);
+        self.ranking = quick_search::Ranking::for_query(&q);
         super::panel::set_typed(&q, cx);
         self.cursor = None;
         self.spot = None;
@@ -996,7 +1019,7 @@ impl StartView {
             self.local.clear();
             self.files.clear();
             self.files_state = Files::Idle;
-            self.entries.clear();
+            self.entries = std::rc::Rc::new(Vec::new());
             cx.notify();
             return;
         }
@@ -1014,7 +1037,8 @@ impl StartView {
         let (engine, bookmarks) = (s.web_search, s.quick_search_bookmarks);
         // (the pinned shortcuts are in no app list: they are looked through beside it, issue 4730)
         let pinned: Vec<AppEntry> = self.pin_apps.iter().filter(|a| startpins::own_link(&a.id).is_some()).cloned().collect();
-        let work = cx.background_spawn(async move { quick_search::search_start(&query, engine, bookmarks, &pinned) });
+        let ranking = self.ranking.clone();
+        let work = cx.background_spawn(async move { quick_search::search_start(&query, engine, bookmarks, &pinned, &ranking) });
         self._search = Some(cx.spawn(async move |this, cx| {
             let local = work.await;
             let _ = this.update(cx, |me, cx| {
@@ -1099,7 +1123,7 @@ impl StartView {
     }
 
     fn rebuild_entries(&mut self) {
-        self.entries = search::entries(&self.query, &self.local, &self.files, self.files_state);
+        self.entries = std::rc::Rc::new(search::entries(&self.query, &self.ranking, &self.local, &self.files, self.files_state));
         self.sel_ix = self.selection.index(&self.entries);
     }
 
@@ -1112,7 +1136,7 @@ impl StartView {
     }
 
     fn must_wait(&self) -> bool {
-        self.local_for != self.generation || search::enter_must_wait(&self.selection, &self.entries, self.files_state, self.best_is_file)
+        self.local_for != self.generation || search::enter_must_wait(&self.selection, &self.entries, self.files_state, self.ranking.best_is_a_file())
     }
 
     fn move_selection(&mut self, up: bool) {
@@ -1236,7 +1260,7 @@ impl StartView {
         Self::let_it_come_forward();
         std::thread::spawn(move || {
             // (the path is not logged: it can be a document from the user's recent files)
-            super::panel_parts::open_now("start: a file or folder could not be opened", move || rf_win::openrules::open(&path));
+            super::panel_parts::open_now("start: a file or folder could not be opened", move || rf_win::openrules::open_and_note(&path));
         });
     }
 
@@ -1288,11 +1312,11 @@ impl StartView {
                 Some(Entry::Item(Item { target: Target::App { id: sel, .. }, .. })) if sel.eq_ignore_ascii_case(&id)
             )
             && self.detail.pinned_dock;
-        self.app_menu = Some(AppMenu { app, at, location: None, can_pin_dock: true, pinned_dock, in_folder, file: None });
+        self.app_menu = Some(AppMenu { app, at, location: None, can_pin_dock: true, can_admin: true, pinned_dock, in_folder, file: None });
         cx.spawn(async move |this, cx| {
-            let (loc, (can_pin_dock, pinned_dock)) = cx
+            let (loc, (can_pin_dock, pinned_dock), can_admin) = cx
                 .background_executor()
-                .spawn(async move { (startapps::location(&a), crate::dock::own_pins::start_app_dock_state(&a)) })
+                .spawn(async move { (startapps::location(&a), crate::dock::own_pins::start_app_dock_state(&a), startapps::can_run_as_admin(&a.id)) })
                 .await;
             let _ = this.update(cx, |me, cx| {
                 if let Some(m) = me.app_menu.as_mut()
@@ -1300,6 +1324,7 @@ impl StartView {
                 {
                     m.location = loc;
                     m.can_pin_dock = can_pin_dock;
+                    m.can_admin = can_admin;
                     m.pinned_dock = pinned_dock;
                     cx.notify();
                 }
@@ -1952,11 +1977,7 @@ impl StartView {
             "up" => -(INDEX_COLS as isize),
             _ => return false,
         };
-        // Try the same column first on vertical movement; sparse letters may leave this column empty.
-        let len = cells.len() as isize;
-        let next_in = |delta: isize| (1..=len).map(|i| (at as isize + i * delta).rem_euclid(len) as usize)
-            .find(|&i| i != at && cells[i].1.is_some());
-        self.alphabet = next_in(step).or_else(|| next_in(step.signum())).or(Some(at));
+        self.alphabet = Some(alphabet_step(&cells, at, step));
         cx.notify();
         true
     }
@@ -2225,8 +2246,7 @@ impl StartView {
                 Entry::Item(Item { target: Target::App { id, name }, .. }) => Some(AppEntry { id: id.clone(), name: name.clone() }),
                 _ => None,
             };
-            let mut row = h_flex()
-                .id(("start-result", ix))
+            let mut row = rf_ui::a11y::option(h_flex().id(("start-result", ix)), title.clone(), sel)
                 .group("start-result")
                 .relative()
                 .h(px(RESULT_H))
@@ -2242,14 +2262,13 @@ impl StartView {
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_sm().truncate().child(title))
+                        .child(div().text_sm().truncate().child(title.clone()))
                         .when(!detail.is_empty(), |d| d.child(div().text_xs().text_color(tertiary).truncate().child(detail))),
                 )
                 // The small arrow at the row's end: this row's details beside the list, without opening it (a click on the row itself
                 // opens it). It shows on the row under the pointer and stays on the selected one, pointing at the pane.
                 .child(
-                    div()
-                        .id(("start-result-more", ix))
+                    rf_ui::a11y::button(div().id(("start-result-more", ix)), title.clone())
                         .size(px(24.))
                         .flex_shrink_0()
                         .flex()
@@ -2352,8 +2371,7 @@ impl StartView {
         let head = super::grow_host::head_layout(cx).map(|l| l.head);
         let power_right = head.map_or(PAD, |h| h.side);
         let item = move |id: (&'static str, usize), icon: L, label: &'static str, hot: bool| {
-            h_flex()
-                .id(id)
+            rf_ui::a11y::menu_item(h_flex().id(id), label, true, None, None, hot)
                 .h(px(MENU_ROW))
                 .px(px(10.))
                 .gap_3()
@@ -2447,8 +2465,7 @@ impl StartView {
                 let yes_on = self.confirm_yes;
                 let field = pal.field_fill().hsla();
                 let answer = |id: &'static str, label: &'static str, yes: bool, hot: bool, faint: bool, cx: &mut Context<Self>| {
-                    div()
-                        .id(id)
+                    rf_ui::a11y::menu_button(div().id(id), label, !faint)
                         .flex_1()
                         .h(px(34.))
                         .flex()
@@ -2580,6 +2597,22 @@ mod tests {
     use crate::t;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn alphabet_arrows_wrap_in_the_same_column_even_with_a_short_last_row() {
+        use super::{startlist, Row, INDEX_COLS, alphabet_step};
+        let down = INDEX_COLS as isize;
+        for (turkish, last) in [(false, "Y"), (true, "W")] {
+            let rows = ["#", "A", "B", last, "Z"].map(|c| Row::Header(c.into()));
+            let cells = startlist::jump_index(&rows, turkish);
+            let index = |row| cells.iter().position(|(_, r)| *r == Some(row)).unwrap();
+            assert_eq!(alphabet_step(&cells, index(1), -down), index(3));
+            assert_eq!(alphabet_step(&cells, index(3), down), index(1));
+            let sparse = startlist::jump_index(&rows[..3], turkish);
+            assert_eq!(alphabet_step(&sparse, index(1), down), index(2));
+            assert_eq!(alphabet_step(&sparse, index(1), -down), index(0));
+        }
+    }
+
     /// Typing in Start with no rustyfiles running starts one without a window for the files, at once the first time and then not
     /// more than once a minute (one that cannot start is not started again at every keystroke).
     #[test]
@@ -2606,7 +2639,7 @@ mod tests {
     }
 
     fn menu(location: Option<&str>) -> AppMenu {
-        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui::point(gpui::px(0.), gpui::px(0.)), location: location.map(Into::into), can_pin_dock: true, pinned_dock: false, in_folder: false, file: None }
+        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui::point(gpui::px(0.), gpui::px(0.)), location: location.map(Into::into), can_pin_dock: true, can_admin: true, pinned_dock: false, in_folder: false, file: None }
     }
 
     /// The field in the island's row shows the word the island's own field shows (a long sentence was cut mid-word in the 220 unit pill:
@@ -2631,6 +2664,9 @@ mod tests {
         let mut unpinnable = menu(None);
         unpinnable.can_pin_dock = false;
         assert_eq!(unpinnable.items(), [AppMenuItem::Pin, AppMenuItem::Admin, AppMenuItem::DesktopShortcut], "an app that cannot be pinned hides PinDock");
+        let mut boxed = menu(None);
+        boxed.can_admin = false;
+        assert_eq!(boxed.items(), [AppMenuItem::Pin, AppMenuItem::PinDock, AppMenuItem::DesktopShortcut], "Calculator cannot run as administrator");
     }
 
     #[test]

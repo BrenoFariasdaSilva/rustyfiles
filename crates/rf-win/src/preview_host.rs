@@ -549,7 +549,7 @@ pub fn is_playable(path: &Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     matches!(
         ext.as_str(),
-        "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "mpg" | "mpeg" | "ts" | "m2ts" | "mts" | "3gp" | "mp3" | "wav" | "m4a" | "aac" | "flac" | "wma" | "ogg" | "opus"
+        "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "mpg" | "mpeg" | "ts" | "m2ts" | "mts" | "3gp" | "lrf" | "mp3" | "wav" | "m4a" | "aac" | "flac" | "wma" | "ogg" | "opus"
     )
 }
 
@@ -567,15 +567,25 @@ pub fn mf_decodes(codec: &str) -> bool {
         MFVideoFormat_HEVC, MFVideoFormat_VP90,
     };
     let c = codec.to_ascii_lowercase();
-    let sub = if c.contains("hevc") || c.contains("265") {
-        MFVideoFormat_HEVC
+    let (bucket, sub) = if c.contains("hevc") || c.contains("265") {
+        (0usize, MFVideoFormat_HEVC)
     } else if c.contains("h264") || c.contains("avc") || c.contains("264") {
-        MFVideoFormat_H264
+        (1, MFVideoFormat_H264)
     } else if c.contains("vp9") || c.contains("vp09") {
-        MFVideoFormat_VP90
+        (2, MFVideoFormat_VP90)
     } else {
         return false;
     };
+    // Three buckets, and the answer only changes when a codec extension is installed or removed: kept for a
+    // few minutes instead of enumerating decoders at every heavy-video open.
+    static KEPT: std::sync::Mutex<[Option<(std::time::Instant, bool)>; 3]> = std::sync::Mutex::new([None; 3]);
+    if let Ok(kept) = KEPT.lock() {
+        if let Some((at, answer)) = kept[bucket] {
+            if at.elapsed() < std::time::Duration::from_secs(300) {
+                return answer;
+            }
+        }
+    }
     let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: sub };
     // DirectLook may ask from a worker thread that has no apartment yet (already in one is fine)
     let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
@@ -583,14 +593,20 @@ pub fn mf_decodes(codec: &str) -> bool {
         let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut n = 0u32;
         let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-        if MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None, &mut list, &mut n).is_err() || list.is_null() {
-            return false;
+        let answer = if MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None, &mut list, &mut n).is_err() || list.is_null() {
+            false
+        } else {
+            for i in 0..n as usize {
+                drop(std::ptr::read(list.add(i)));
+            }
+            windows::Win32::System::Com::CoTaskMemFree(Some(list as *const _));
+            n > 0
+        };
+        // (a "no" is not kept: a codec installed a moment ago has to work at the next open)
+        if answer && let Ok(mut kept) = KEPT.lock() {
+            kept[bucket] = Some((std::time::Instant::now(), answer));
         }
-        for i in 0..n as usize {
-            drop(std::ptr::read(list.add(i)));
-        }
-        windows::Win32::System::Com::CoTaskMemFree(Some(list as *const _));
-        n > 0
+        answer
     }
 }
 
@@ -1000,6 +1016,34 @@ fn watch_shown(epoch: u64, host: HWND, handler: usize, path: &Path) {
     });
 }
 
+/// How long a handler may take to load a file before the preview goes on without it. Long: Office's first start on a slow disk, or a
+/// large file on a share, is no hang.
+const LOAD_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Watches the handler that is loading `path` for generation `epoch` until what this returns is dropped. One that takes longer than
+/// `limit` has its type marked as [`watch_shown`] marks it, and `leave` is called to go on without the thread it holds. If the load
+/// does end later, it was only slow: the type is previewed again.
+///
+/// WHY (issue 9033): [`watch_shown`] begins when the handler has loaded, so one that hangs in the load was watched by nobody.
+fn watch_load(epoch: u64, path: &Path, limit: std::time::Duration, leave: impl FnOnce() + Send + 'static) -> std::sync::mpsc::Sender<()> {
+    let (loading, ended) = std::sync::mpsc::channel::<()>();
+    let kind = type_of(path).unwrap_or_default();
+    let _ = std::thread::Builder::new().name("preview-load-watch".into()).spawn(move || {
+        if ended.recv_timeout(limit) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            return;
+        }
+        log::warn!("preview: the handler for {kind} files has been loading for over {} s; previews go on without it", limit.as_secs());
+        HUNG_TYPES.lock().unwrap_or_else(|e| e.into_inner()).push(kind.clone());
+        // (only if nothing newer was asked for meanwhile)
+        let _ = GEN.compare_exchange(epoch, epoch.wrapping_add(1), Ordering::SeqCst, Ordering::SeqCst);
+        leave();
+        let _ = ended.recv();
+        HUNG_TYPES.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| *t != kind);
+        log::info!("preview: the handler for {kind} files has loaded after all");
+    });
+    loading
+}
+
 /// The windows directly in `host` (the handler's own).
 fn handler_windows(host: HWND) -> Vec<HWND> {
     use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GW_HWNDNEXT, GetWindow};
@@ -1047,7 +1091,7 @@ pub fn show(owner: isize, path: &Path, rect: RECT, colors: &Colors) -> bool {
 /// Like [`show`], cancelling without attaching if [`begin_show`], [`detach_for_hide`], or
 /// [`detach_from`] advanced the generation while the handler was loading (issue 471).
 pub fn show_gen(epoch: u64, owner: isize, path: &Path, rect: RECT, colors: &Colors) -> bool {
-    if GEN.load(Ordering::SeqCst) != epoch || !owner_can_show(owner) || stopped_answering(path) {
+    if GEN.load(Ordering::SeqCst) != epoch || !owner_can_show(owner) || stopped_answering(path) || kept_off(path) {
         return false;
     }
     let Some(hwnd) = ensure_host_window(HostKind::Handler) else { return false };
@@ -1080,7 +1124,12 @@ pub fn show_gen(epoch: u64, owner: isize, path: &Path, rect: RECT, colors: &Colo
     // Size the hidden, unowned host to the target dimensions before SetWindow/DoPreview so the
     // handler lays out its initial view at the right client rect without being visible or owned.
     position_hidden(hwnd, rect);
-    let Some(ph) = load(hwnd, path, rect, colors) else {
+    let loading = watch_load(epoch, path, LOAD_WITHIN, || {
+        crate::sta::replace_preview_thread(LOAD_WITHIN / 2);
+    });
+    let loaded = load(hwnd, path, rect, colors);
+    drop(loading);
+    let Some(ph) = loaded else {
         return false;
     };
     if GEN.load(Ordering::SeqCst) != epoch || !owner_can_show(owner) {
@@ -1429,6 +1478,23 @@ pub fn release_paths(paths: &[PathBuf], limit: std::time::Duration) -> bool {
         log::info!("preview: let go of the file it showed before it is deleted");
     }
     released
+}
+
+/// How long [`keep_off`] holds: long enough for the pane's next frames after a question closed and for the try itself.
+const KEEP_OFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+static KEPT_OFF: std::sync::Mutex<Option<(Vec<PathBuf>, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// `paths` are not loaded into the preview for a moment. Call before [`release_paths`] when an operation on them is tried again.
+///
+/// WHY (issue 8326): the preview is hidden while a question stands over it and comes back in the frame after the answer. That could
+/// be just after `release_paths` had looked and found nothing: the file was then opened again under the second try, every time.
+pub fn keep_off(paths: &[PathBuf]) {
+    *KEPT_OFF.lock().unwrap() = Some((paths.to_vec(), std::time::Instant::now()));
+}
+
+fn kept_off(path: &Path) -> bool {
+    KEPT_OFF.lock().unwrap().as_ref().is_some_and(|(paths, since)| since.elapsed() < KEEP_OFF && paths.iter().any(|p| path.starts_with(p)))
 }
 
 /// The host window, its currently attached owner, and the latest owner with a pending show —
@@ -2052,6 +2118,27 @@ mod watch_tests {
         assert!(!super::stopped_answering(Path::new(r"C:\books\no extension")));
     }
 
+    /// Issue 9033: a load that takes too long marks the type and lets the next preview go on, until it ends after all.
+    #[test]
+    fn a_load_that_hangs_is_gone_past() {
+        use std::time::Duration;
+        let (quick, slow) = (Path::new(r"C:\x\a.rfquicktest"), Path::new(r"C:\x\a.rfslowtest"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let left = tx.clone();
+        drop(super::watch_load(u64::MAX, quick, Duration::from_secs(20), move || left.send("quick").unwrap()));
+        let loading = super::watch_load(u64::MAX, slow, Duration::from_millis(50), move || tx.send("slow").unwrap());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok("slow"));
+        assert!(super::stopped_answering(slow));
+        assert!(!super::stopped_answering(quick));
+        drop(loading);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while super::stopped_answering(slow) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!super::stopped_answering(slow), "it was only slow");
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_err(), "nothing was left for the quick one");
+    }
+
     /// A handler whose window stops answering (here: a window of another thread that never reads its messages) has its type marked
     /// and the shown generation ended, within the watch's two seconds and the five it waits for an answer. Takes about 7 s.
     #[test]
@@ -2317,5 +2404,19 @@ mod lookup_tests {
             lookup_handler_with("pdf", &half_braced),
             HandlerLookup::Unregistered { ext: "pdf".into(), clsid: "{3A84F9C2-6164-485C-A7D9-4B27F8AC009E".into() }
         );
+    }
+}
+
+#[cfg(test)]
+mod keep_off_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_tried_again_is_not_loaded_for_a_moment() {
+        keep_off(&[PathBuf::from(r"C:\docs\a.pdf"), PathBuf::from(r"C:\old")]);
+        assert!(kept_off(Path::new(r"C:\docs\a.pdf")) && kept_off(Path::new(r"C:\old\in\b.docx")));
+        assert!(!kept_off(Path::new(r"C:\docs\a.pdf.pdf")) && !kept_off(Path::new(r"C:\docs")), "another file, the folder around it");
+        KEPT_OFF.lock().unwrap().as_mut().unwrap().1 -= KEEP_OFF;
+        assert!(!kept_off(Path::new(r"C:\docs\a.pdf")), "over");
     }
 }

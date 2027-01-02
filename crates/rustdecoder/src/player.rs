@@ -441,8 +441,14 @@ impl Player {
 
     /// Like [`Player::open`], with a given time source for the clock.
     pub fn open_with(path: &Path, ring: usize, time: Arc<dyn TimeSource>) -> Result<Player> {
+        let movie = crate::container::read(&mut std::fs::File::open(path)?)?;
+        Self::open_movie(path, &movie, ring, time)
+    }
+
+    /// Like [`Player::open_with`], with the file's index read already (`movie` read from `path`).
+    pub fn open_movie(path: &Path, movie: &crate::mp4::Movie, ring: usize, time: Arc<dyn TimeSource>) -> Result<Player> {
         let ring = ring.max(2);
-        let dec = VideoDecoder::open(path)?;
+        let dec = VideoDecoder::open_movie(path, movie)?;
         let device = dec.gpu().device.clone();
         let context = dec.gpu().context.clone();
         if let Ok(mt) = context.cast::<ID3D11Multithread>() {

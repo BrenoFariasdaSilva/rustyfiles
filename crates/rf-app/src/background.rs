@@ -88,7 +88,7 @@ pub(crate) fn should_activate_main_services_at_start(is_pick: bool, quick_search
 /// manager's own process watches (not the Dock's, DirectLook's or a transient Open / Save dialog process); once a `--pick` process
 /// becomes the primary background/main instance, `MAIN_SERVICES_ACTIVE` lifts the skip so Explorer catch turns on too.
 pub fn sync_explorer_catch(on: bool) {
-    let is_pick = std::env::args().nth(1).as_deref() == Some("--pick");
+    let is_pick = crate::args().nth(1).as_deref() == Some("--pick");
     if !explorer_catch_allowed(side_process() || one_shot(), is_pick, MAIN_SERVICES_ACTIVE.load(Ordering::Relaxed)) {
         return;
     }
@@ -193,9 +193,7 @@ pub fn quit_all(cx: &mut App) {
     #[cfg(windows)]
     if crate::hyperdrive::mount::defer(crate::hyperdrive::mount::End::Quit, cx) { return; }
     QUITTING.store(true, Ordering::Relaxed);
-    if rf_win::engine_guard::shell_present() {
-        crate::dock::control::stop_now();
-    }
+    crate::dock::control::stop_now();
     // (sent here and now, not from a thread of its own: this process is about to end). Not when DirectLook has work of its own, the
     // Space key in Explorer and on the desktop (issue 681: after an Exit, Space in Explorer no longer worked until the next sign-in).
     if !crate::look::config::LookSettings::load().stays_alone() {
@@ -224,6 +222,7 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
         return;
     }
     let Some((title, phase, took)) = ops.read(cx).summary(id) else { return };
+    let skipped = ops.read(cx).all_skipped(id);
     if took < NOTIFY_AFTER {
         return;
     }
@@ -232,6 +231,8 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
     // with the notification, which sounds itself.
     if sound && !toast {
         match phase {
+            // (everything was skipped: nothing arrived that a chime could announce, issue 8970)
+            OpPhase::Done if skipped.is_some() => {}
             OpPhase::Done => rf_win::sound::notify(),
             OpPhase::Failed(_) => rf_win::sound::error(),
             OpPhase::Cancelled | OpPhase::Running => {}
@@ -241,7 +242,8 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
         return;
     }
     let (head, body) = match phase {
-        OpPhase::Done => (t!("İşlem tamamlandı"), title),
+        // the time counts the wait for the answer too, so a skipped file's question alone can make it long (issue 8970)
+        OpPhase::Done => (skipped.as_deref().unwrap_or(t!("İşlem tamamlandı")), title),
         OpPhase::Failed(e) => (t!("İşlem başarısız oldu"), format!("{title}\n{e}")),
         OpPhase::Cancelled | OpPhase::Running => return,
     };

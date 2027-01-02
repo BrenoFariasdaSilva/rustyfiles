@@ -367,6 +367,8 @@ impl DesktopView {
     // ---------- delete ----------
 
     pub(super) fn delete_selection(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // (a second click still waiting to become a rename would open its box under the delete question, issue 8703)
+        self.slow_click = None;
         let ids = self.selection_ids();
         if ids.is_empty() || self.renaming.is_some() {
             return;
@@ -609,7 +611,9 @@ impl DesktopView {
         self.rename_sub = None;
         window.focus(&self.focus, cx);
         let typed = r.input.read(cx).value().to_string();
-        match rename_check::check(&r.old, &typed, r.hidden_ext.as_deref()) {
+        // characters Windows does not allow: tidied rather than refused when the setting is on, as in the file list (issue 370)
+        let check = if cx.global::<crate::settings::Settings>().fix_name_characters { rename_check::check_tidied } else { rename_check::check };
+        match check(&r.old, &typed, r.hidden_ext.as_deref()) {
             Check::Unchanged => {}
             Check::Refuse(problem) => {
                 let why = match problem {
@@ -757,7 +761,12 @@ impl DesktopView {
                 }
                 // read-only: no; into the Public Desktop: no; the Public Desktop's own files are copied, never moved out
                 match verdict {
-                    Ok(kind) => crate::workspace::transfer_dropped(cx, kind, sources, dest, |_, _| {}),
+                    Ok(_) => {
+                        let default = crate::ops::drop_transfer(&sources, &dest, ctrl, shift);
+                        for (kind, files) in policy::parts_of_drop(default, sources, self.public_dir().as_deref()) {
+                            crate::workspace::transfer_dropped(cx, kind, files, dest.clone(), |_, _| {});
+                        }
+                    }
                     Err(why) => self.refuse(why, cx),
                 }
             }
@@ -962,8 +971,13 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
             }
             let default = crate::ops::drop_transfer(&files_for_folder, &dest, rules.ctrl, rules.shift);
             match policy::into_folder(rules.read_only, rules.sources_public, dest_public, default) {
-                Ok(kind) => {
-                    cx.update(|cx| crate::status_center::transfer(cx, kind, files_for_folder, dest));
+                Ok(_) => {
+                    let parts = policy::parts_of_drop(default, files_for_folder, rules.public_dir.as_deref());
+                    cx.update(|cx| {
+                        for (kind, files) in parts {
+                            crate::status_center::transfer(cx, kind, files, dest.clone());
+                        }
+                    });
                 }
                 Err(why) => {
                     let _ = this.update(cx, |v, cx| v.refuse(why, cx));

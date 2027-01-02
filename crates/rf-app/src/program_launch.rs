@@ -80,27 +80,45 @@ fn quoted_for_cmd(path: &OsStr) -> OsString {
     q
 }
 
+const PROGRAM_EXTS: [&str; 5] = ["exe", "com", "bat", "cmd", "lnk"];
+
 pub(crate) fn accepts_program(path: &Path) -> bool {
-    path.extension().is_some_and(|e| ["exe", "com", "bat", "cmd", "lnk"].iter().any(|ext| e.eq_ignore_ascii_case(ext)))
+    path.extension().is_some_and(|e| PROGRAM_EXTS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
+}
+
+/// [`accepts_program`] for an extension that is lower case already, as `Entry::ext` is: a row being drawn has that and no path yet.
+pub(crate) fn accepts_program_ext(ext: &str) -> bool {
+    PROGRAM_EXTS.contains(&ext)
 }
 
 /// Whether files dropped on `path` go to its type's drop handler, as Explorer gives them (a Python script runs with them, a zip takes
 /// them in; issue 865). Programs and shortcuts are not asked here: [`accepts_program`] starts them itself. Remembered per extension
 /// for a minute: every row of the list asks while it is drawn, and a type installed meanwhile is seen soon enough.
 pub(crate) fn takes_drops(path: &Path) -> bool {
+    let Some(ext) = path.extension().map(|e| e.to_string_lossy().to_lowercase()) else { return false };
+    takes_drops_ext(&ext, || Some(path.to_path_buf()))
+}
+
+/// [`takes_drops`] for a lower-case extension, as `Entry::ext` is. The path is made only when the remembered answer is missing or a
+/// minute old, because the registry is asked by extension: a row whose type was asked about lately needs no path at all. `None` from
+/// `path` (the item has no path here) answers no and remembers nothing, since that says nothing about the type.
+pub(crate) fn takes_drops_ext(ext: &str, path: impl FnOnce() -> Option<PathBuf>) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     static SEEN: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
-    let Some(ext) = path.extension().map(|e| e.to_string_lossy().to_lowercase()) else { return false };
+    if ext.is_empty() {
+        return false;
+    }
     let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(&(yes, at)) = seen.get(&ext)
+    if let Some(&(yes, at)) = seen.get(ext)
         && at.elapsed() < Duration::from_secs(60)
     {
         return yes;
     }
-    let yes = rf_win::fileactions::has_drop_handler(path);
-    seen.insert(ext, (yes, Instant::now()));
+    let Some(path) = path() else { return false };
+    let yes = rf_win::fileactions::has_drop_handler(&path);
+    seen.insert(ext.to_owned(), (yes, Instant::now()));
     yes
 }
 
@@ -185,7 +203,23 @@ pub(crate) fn launch_error(error: anyhow::Error, window: &mut Window, cx: &mut A
 
 #[cfg(test)]
 mod tests {
-    use super::{Arg, launch};
+    use super::{Arg, accepts_program_ext, launch, takes_drops_ext};
+
+    #[test]
+    fn a_program_extension_is_known_without_a_path_and_a_type_without_one_takes_nothing() {
+        assert!(accepts_program_ext("exe") && accepts_program_ext("lnk") && accepts_program_ext("bat"));
+        assert!(!accepts_program_ext("zip") && !accepts_program_ext("txt") && !accepts_program_ext(""));
+        // no extension: the path is never made
+        assert!(!takes_drops_ext("", || panic!("a file with no extension needs no path")));
+        // a type nobody registered: asked once by path, then remembered for a minute
+        let ext = "rf-no-such-type-drop-target";
+        assert!(!takes_drops_ext(ext, || Some(std::path::PathBuf::from(format!("notes.{ext}")))));
+        assert!(!takes_drops_ext(ext, || panic!("the remembered answer needs no path")));
+        // no path here answers no and remembers nothing, so the next ask still makes its path
+        let ext = "rf-no-such-type-drop-target-no-path";
+        assert!(!takes_drops_ext(ext, || None));
+        assert!(!takes_drops_ext(ext, || Some(std::path::PathBuf::from(format!("notes.{ext}")))));
+    }
 
     /// Issue 1290: `cmd /c ... {selection}` with "a(bc).txt" was refused. The path goes to cmd in quotes now, where the parentheses
     /// and the space are plain; a path with a character cmd would still act on, even in quotes, is refused as before.

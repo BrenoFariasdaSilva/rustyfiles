@@ -120,7 +120,7 @@ pub enum Level {
 impl Level {
     /// `text` of this level for a plain text: `10` and a raised `2` are `10²`, not `102`. Text that has no such signs (the `st` of
     /// `1st`) stays as it is.
-    pub(crate) fn signs(self, text: &str) -> String {
+    pub fn signs(self, text: &str) -> String {
         let (from, to) = match self {
             Level::Line => return text.to_string(),
             Level::Above => ("0123456789+-\u{2212}=()nixy", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁿⁱˣʸ"),
@@ -128,6 +128,21 @@ impl Level {
         };
         let sign = |c: char| if " ,.\n".contains(c) { Some(c) } else { from.chars().position(|f| f == c).and_then(|i| to.chars().nth(i)) };
         text.chars().map(sign).collect::<Option<String>>().unwrap_or_else(|| text.to_string())
+    }
+
+    /// The level an OpenDocument text style gives with `text-position`: `super 58%`, `sub 58%`, or how far as a percentage
+    /// (`33% 58%`, `-33% 58%`, and `0% 100%` for on the line).
+    pub fn of_text_position(position: &str) -> Level {
+        match position.split_whitespace().next() {
+            Some("super") => Level::Above,
+            Some("sub") => Level::Below,
+            Some(v) => match v.trim_end_matches('%').parse::<f32>() {
+                Ok(p) if p > 0.0 => Level::Above,
+                Ok(p) if p < 0.0 => Level::Below,
+                _ => Level::Line,
+            },
+            None => Level::Line,
+        }
     }
 }
 

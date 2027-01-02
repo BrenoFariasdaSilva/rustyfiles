@@ -90,21 +90,77 @@ pub fn icon_bgra_chain(srcs: &[IconSource], px: u32) -> anyhow::Result<Bgra> {
     Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no icon source")))
 }
 
-/// The shell's icon for `p` at about `size` px. The shell answers E_PENDING ("not ready yet") when another thread is just extracting
-/// the same icon (the dock asks for many at once, and a program's icon can be asked for at two sizes); the answer is there a moment
-/// later, so a few short waits are worth more than a missing icon.
-fn shell_icon(p: &Path, size: u32) -> anyhow::Result<Bgra> {
-    const E_PENDING: i32 = 0x8000_000Au32 as i32;
-    let mut tries = 0;
-    loop {
-        match crate::thumbs::get_image(p, size, Kind::Icon) {
-            Err(e) if tries < 8 && e.downcast_ref::<windows::core::Error>().is_some_and(|w| w.code().0 == E_PENDING) => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            other => return other,
+/// The biggest frame many programs have. Asked for more, the shell centres that frame in the bigger picture and draws a thin box
+/// around it.
+const SMALL_FRAME_PX: u32 = 48;
+
+/// How big the shell draws that frame inside the box, at the system's `dpi`: it scales it with the display for a program that knows the
+/// display's scaling, as ours does (72 px at 150 %). Pure.
+fn boxed_icon_px(dpi: u32) -> u32 {
+    (SMALL_FRAME_PX * dpi.max(96)).div_ceil(96)
+}
+
+/// Whether `img` is a small icon the shell centred in a bigger picture: a thin translucent line along the edges, nothing inside it,
+/// and the icon in the middle `icon` px ([`boxed_icon_px`]). Scaled down as a whole, such a picture leaves the icon far too small.
+/// (Measured on Windows 11 at 54, 96, 128 and 256 px: the line is 1 to 5 px wide, its alpha 13 to 77, its corners can be missing.) Pure.
+fn small_icon_in_a_box(img: &Bgra, icon: u32) -> bool {
+    let side = img.width;
+    if side != img.height || side <= icon || img.data.len() != (side * side * 4) as usize {
+        return false;
+    }
+    let line = side.div_ceil(SMALL_FRAME_PX);
+    let from = (side - icon) / 2;
+    let middle = from..side - from;
+    let (mut outermost, mut translucent) = (0u32, 0u32);
+    for (i, p) in img.data.as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = (i as u32 % side, i as u32 / side);
+        let edge = x.min(y).min(side - 1 - x).min(side - 1 - y);
+        if edge == 0 {
+            outermost += 1;
+            translucent += u32::from((1..128).contains(&p[3]));
+        } else if edge >= line && p[3] != 0 && !(middle.contains(&x) && middle.contains(&y)) {
+            return false;
         }
     }
+    translucent * 10 >= outermost * 9
+}
+
+/// The square of `side` px of `img` that starts `from` px from its left and from its top. Pure.
+fn cut(img: &Bgra, from: u32, side: u32) -> Bgra {
+    let rows = (from..from + side).flat_map(|y| {
+        let row = ((y * img.width + from) * 4) as usize;
+        &img.data[row..row + (side * 4) as usize]
+    });
+    Bgra { width: side, height: side, data: rows.copied().collect() }
+}
+
+/// The icon of `icon` px in the middle of `img`, without its box. Sometimes the shell puts a [`SMALL_FRAME_PX`] icon in the top left
+/// corner of that place instead, and then only the corner is cut out. That happens when its icon cache was just emptied and a program
+/// that does not know the display's scaling asked for the same icon first. Pure.
+fn out_of_its_box(img: &Bgra, icon: u32) -> Bgra {
+    let place = cut(img, (img.width - icon) / 2, icon);
+    let (mut first, mut last) = ((icon, icon), (0, 0));
+    for (i, p) in place.data.as_chunks::<4>().0.iter().enumerate() {
+        if p[3] != 0 {
+            let (x, y) = (i as u32 % icon, i as u32 / icon);
+            first = (first.0.min(x), first.1.min(y));
+            last = (last.0.max(x), last.1.max(y));
+        }
+    }
+    // (a small drawing in the middle of the place can end inside the corner too, so it has to be nearer the corner's centre)
+    let in_corner = |first: u32, last: u32| last < SMALL_FRAME_PX && first + last + 1 < (SMALL_FRAME_PX + icon) / 2;
+    if in_corner(first.0, last.0) && in_corner(first.1, last.1) { cut(&place, 0, SMALL_FRAME_PX) } else { place }
+}
+
+/// The shell's icon for `p` at about `size` px. A program without a frame that big gives its small one, without the box the shell draws
+/// around it (see [`small_icon_in_a_box`]): the caller scales it to the size it needs. It is cut out of the picture:
+/// asked again for 48 px, the shell gives a smaller icon in a corner more often (see [`out_of_its_box`]).
+fn shell_icon(p: &Path, size: u32) -> anyhow::Result<Bgra> {
+    let img = crate::thumbs::get_image(p, size, Kind::Icon)?;
+    // (the shell and this call both go by whether the program knows the display's scaling)
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+    let icon = boxed_icon_px(dpi);
+    Ok(if small_icon_in_a_box(&img, icon) { out_of_its_box(&img, icon) } else { img })
 }
 
 /// How long the shell may take for one icon before the dock gives up on this ask (it asks again later).
@@ -365,6 +421,132 @@ mod tests {
         assert_eq!(request_size(56), 64);
         assert_eq!(request_size(84), 96);
         assert_eq!(request_size(500), 256);
+    }
+
+    /// A `side` px picture with a line of `alpha` along its edges and an opaque square of `icon` px in the middle.
+    fn boxed(side: u32, alpha: u8, icon: u32) -> Bgra {
+        let mut b = solid(side, side, [0; 4]);
+        let from = (side - icon) / 2;
+        for (i, p) in b.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % side, i as u32 / side);
+            if x == 0 || y == 0 || x == side - 1 || y == side - 1 {
+                *p = [168, 168, 168, alpha];
+            } else if (from..from + icon).contains(&x) && (from..from + icon).contains(&y) {
+                *p = [66, 174, 0, 255];
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn a_small_icon_the_shell_put_in_a_box_is_recognised() {
+        for side in [54, 64, 96, 128, 256] {
+            assert!(small_icon_in_a_box(&boxed(side, 47, 48), 48), "a 48 px icon in a {side} px box");
+        }
+        let mut no_corners = boxed(256, 38, 48);
+        for (x, y) in [(0, 0), (255, 0), (0, 255), (255, 255)] {
+            no_corners.data[((y * 256 + x) * 4 + 3) as usize] = 0;
+        }
+        assert!(small_icon_in_a_box(&no_corners, 48), "the shell leaves the corners of the 256 px box out");
+    }
+
+    #[test]
+    fn an_icon_drawn_at_full_size_is_not_taken_for_a_boxed_one() {
+        assert!(!small_icon_in_a_box(&solid(256, 256, [66, 174, 0, 255]), 48), "an icon that fills the picture");
+        assert!(!small_icon_in_a_box(&boxed(256, 0, 48), 48), "a small drawing without a box is the icon's own look");
+        assert!(!small_icon_in_a_box(&boxed(256, 255, 48), 48), "an opaque border is part of the icon");
+        assert!(!small_icon_in_a_box(&boxed(256, 47, 200), 48), "a big drawing with a thin border");
+        assert!(!small_icon_in_a_box(&boxed(48, 47, 20), 48), "a picture no bigger than the icon has no box");
+        assert!(!small_icon_in_a_box(&Bgra { width: 256, height: 256, data: Vec::new() }, 48), "a picture without its pixels");
+    }
+
+    /// On a scaled display the icon in the box is bigger than 48 px, and Start still showed it tiny.
+    #[test]
+    fn a_boxed_icon_is_recognised_at_every_display_scaling() {
+        for (dpi, icon) in [(96, 48), (120, 60), (144, 72), (168, 84), (192, 96), (240, 120), (288, 144)] {
+            assert_eq!(boxed_icon_px(dpi), icon);
+            assert!(small_icon_in_a_box(&boxed(256, 38, icon), boxed_icon_px(dpi)), "a {icon} px icon at {dpi} dpi");
+            assert!(!small_icon_in_a_box(&boxed(256, 38, icon + 8), boxed_icon_px(dpi)), "a bigger drawing at {dpi} dpi");
+        }
+    }
+
+    #[test]
+    fn the_icon_is_cut_out_of_its_box_whole() {
+        for (side, icon) in [(256, 48), (256, 72), (128, 72), (96, 60)] {
+            let b = out_of_its_box(&boxed(side, 47, icon), icon);
+            assert_eq!((b.width, b.height, b.data.len()), (icon, icon, (icon * icon * 4) as usize));
+            assert!(b.data.as_chunks::<4>().0.iter().all(|p| *p == [66, 174, 0, 255]), "a {icon} px icon in a {side} px box");
+        }
+    }
+
+    /// A 256 px box with an opaque square that goes from `from` to `to` px, both ways, in the place of an icon of `icon` px.
+    fn boxed_drawing(icon: u32, from: u32, to: u32) -> Bgra {
+        let mut b = boxed(256, 47, 0);
+        let place = (256 - icon) / 2;
+        for y in place + from..place + to {
+            for x in place + from..place + to {
+                b.data[((y * 256 + x) * 4) as usize..][..4].copy_from_slice(&[66, 174, 0, 255]);
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn an_icon_left_in_the_corner_of_its_place_is_cut_out_there() {
+        for icon in [60, 72, 96, 144] {
+            let b = out_of_its_box(&boxed_drawing(icon, 0, 48), icon);
+            assert_eq!(b.width, 48, "a 48 px icon in the place of a {icon} px one");
+            assert!(b.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+            assert_eq!(out_of_its_box(&boxed_drawing(icon, 9, 39), icon).width, 48, "a small drawing in the 48 px icon");
+            assert_eq!(out_of_its_box(&boxed_drawing(icon, icon / 2 - 8, icon / 2 + 8), icon).width, icon, "a small drawing in the middle");
+            assert_eq!(out_of_its_box(&boxed_drawing(icon, 0, 49), icon).width, icon, "a drawing that goes past the corner");
+        }
+        assert_eq!(out_of_its_box(&boxed_drawing(48, 0, 30), 48).width, 48, "without scaling there is one size only");
+        assert_eq!(out_of_its_box(&boxed_drawing(72, 0, 0), 72).width, 72, "an empty picture");
+    }
+
+    /// The shell itself: an icon file with only a 48 px frame, asked for at a size above it.
+    #[test]
+    fn an_icon_without_a_big_frame_fills_the_size_it_is_drawn_at() {
+        let ico = std::env::temp_dir().join(format!("rustyfiles-only-48-px-{}.ico", std::process::id()));
+        image::RgbaImage::from_pixel(48, 48, image::Rgba([0, 174, 66, 255])).save(&ico).unwrap();
+        let b = icon_bgra(&IconSource::Shell(ico.to_string_lossy().into_owned()), 54);
+        let _ = std::fs::remove_file(&ico);
+        let b = b.unwrap();
+        for (x, y) in [(2, 27), (51, 27), (27, 2), (27, 51), (27, 27)] {
+            assert_eq!(at(&b, x, y)[3], 255, "the icon reaches {x},{y}");
+        }
+    }
+
+    /// The same in a program that knows the display's scaling, as ours does. In a process of its own: the shell keeps the size of its
+    /// icons for the whole process, so the tests beside this one would get theirs bigger too.
+    #[test]
+    fn an_icon_without_a_big_frame_fills_its_size_on_a_scaled_display() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dock::icons::tests::scaled_display_child", "--nocapture"])
+            .env("RUSTYFILES_ICON_SCALED_TEST", "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+    }
+
+    #[test]
+    fn scaled_display_child() {
+        use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+        if std::env::var_os("RUSTYFILES_ICON_SCALED_TEST").is_none() {
+            return;
+        }
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.unwrap();
+        let ico = std::env::temp_dir().join(format!("rustyfiles-only-48-px-scaled-{}.ico", std::process::id()));
+        image::RgbaImage::from_pixel(48, 48, image::Rgba([0, 174, 66, 255])).save(&ico).unwrap();
+        // (the loader Start uses: it asks the shell for 256 px, and at 64 px there is no box)
+        let b = crate::dock::iconload::load_one(&[IconSource::Shell(ico.to_string_lossy().into_owned())], 54);
+        let _ = std::fs::remove_file(&ico);
+        let b = b.unwrap();
+        for (x, y) in [(2, 27), (51, 27), (27, 2), (27, 51), (27, 27)] {
+            // (the shell's own scaling can leave 254; the line of the box has 77 at most)
+            assert!(at(&b, x, y)[3] > 250, "the icon reaches {x},{y}");
+        }
     }
 
     #[test]

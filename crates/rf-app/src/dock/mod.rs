@@ -129,6 +129,11 @@ use gpui::App;
 /// The command-line argument that makes this process the dock.
 pub const ARG: &str = "--dock";
 
+/// `glass::watch_slow_card` changed its mind about the graphics card (nothing to do in a process without the Dock).
+pub fn slow_card_changed(cx: &mut App) {
+    host::sync_slow_card(cx);
+}
+
 /// Whether the dock's host ended for a `restart` message (`rustyfiles --shell-restart`): `lib.rs` starts it again.
 pub fn restart_requested() -> bool {
     host::restart_requested()

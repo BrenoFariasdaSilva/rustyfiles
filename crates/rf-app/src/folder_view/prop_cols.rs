@@ -307,6 +307,29 @@ impl FolderView {
         self.props_visible(cx).iter().map(|(_, c)| f32::from(c.width)).sum()
     }
 
+    /// The header of the built-in Duration column. It sorts as the added property columns do: its values are that property's. (Its
+    /// title did nothing on a click while the "Length" column added beside it sorted: Discord, 2027-01-01.)
+    pub(super) fn duration_header(&self, width: f32, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let name: Arc<str> = Arc::from(DURATION_PROP);
+        let sorted = self.props.sort.as_ref().filter(|s| *s.name == *name).map(|s| s.dir);
+        let arrow = if sorted == Some(SortDir::Desc) { L::ChevronDown } else { L::ChevronUp };
+        rf_ui::a11y::toggle_button(h_flex().id("h-duration"), t!("Süre"), sorted.is_some())
+            .relative()
+            .h_full()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .w(px(width))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .text_color(if sorted.is_some() { p.text } else { p.text_secondary })
+            .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(t!("Süre")))
+            .when(sorted.is_some(), |d| d.child(Icon::new(arrow).size(icon::XS).text_color(p.text_secondary)))
+            .on_click(cx.listener(move |this, _, _, cx| this.props_header_click(&name, cx)))
+    }
+
     /// The header cells of the property columns: a label, an arrow when the list is sorted by it, a handle on the RIGHT edge that
     /// sizes the column and moves the ones after it (as the other columns' do, issue 135), a click to sort.
     pub(super) fn props_header_cells(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -321,8 +344,7 @@ impl FolderView {
             let arrow = if sorted == Some(SortDir::Desc) { L::ChevronDown } else { L::ChevronUp };
             let n2 = name.clone();
             out.push(
-                h_flex()
-                    .id(("h-prop", ix))
+                rf_ui::a11y::toggle_button(h_flex().id(("h-prop", ix)), label_of(&col.name), sorted.is_some())
                     .relative()
                     .h_full()
                     .px_2()
@@ -1034,7 +1056,8 @@ impl FolderView {
         // (a sort from the Sort menu has no column to lose; one from a header only while its column can be shown, in Details)
         let column_sort = self.props.sort.as_ref().filter(|s| s.by_column && self.view_mode == ViewMode::Details).map(|s| &*s.name);
         // (a group comes from the Group menu, which offers the folder's own properties too: no column to lose either)
-        prune_needed(column_sort, None, |n| chosen.contains(n))
+        let duration = self.col_prefs(cx).duration;
+        prune_needed(column_sort, None, |n| has_column(&chosen, duration, n))
     }
 
     /// A chosen column was removed while the list was sorted or grouped by it. Does nothing (no rebuild,
@@ -1043,10 +1066,8 @@ impl FolderView {
         if !self.props_stale(cx) {
             return;
         }
-        let chosen = self.props_chosen(cx);
-        if self.props.sort.as_ref().is_some_and(|s| s.by_column && self.view_mode == ViewMode::Details && !chosen.contains(&s.name)) {
-            self.props_drop_sort();
-        }
+        // (only a sort can be stale, see `props_stale`)
+        self.props_drop_sort();
         self.rebuild_visible();
         cx.notify();
     }
@@ -1270,6 +1291,11 @@ fn prune_needed(sort: Option<&str>, group: Option<&str>, is_chosen: impl Fn(&str
     sort.is_some_and(|n| !is_chosen(n)) || group.is_some_and(|n| !is_chosen(n))
 }
 
+/// Whether a column shows the property `name`: one of the added ones, or the built-in Duration column.
+fn has_column(chosen: &ChosenColumns, duration_shown: bool, name: &str) -> bool {
+    chosen.contains(name) || (duration_shown && name == DURATION_PROP)
+}
+
 /// A hash of the files on the rows `first..=last` in their order: when another file is on a row (a
 /// sort, a filter or a fold changed the list) the plan of what to read has to be made again.
 fn visible_hash(visible: &[u32], first: usize, last: usize) -> u64 {
@@ -1321,7 +1347,7 @@ mod tests {
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::{
         BACKOFF_CAP, Backoff, JobHandle, PropState, duration_clock, follows_property_sort, plain_local_path,
-        prune_needed, spec_of_property_sort, visible_hash,
+        has_column, prune_needed, spec_of_property_sort, visible_hash,
     };
     // Only the Windows batch reader uses FakeSource and its test fixtures (#5071).
     #[cfg(windows)]
@@ -1444,6 +1470,16 @@ mod tests {
         assert!(prune_needed(Some("System.Media.Duration"), Some("System.Music.Artist"), chosen));
         // nothing chosen at all
         assert!(prune_needed(Some("System.Media.Duration"), None, |_| false));
+    }
+
+    #[test]
+    fn a_sort_by_the_built_in_duration_column_stays_while_that_column_is_shown() {
+        use rf_core::propcols::ChosenColumns;
+        let (none, duration) = (ChosenColumns::default(), ChosenColumns::from_setting(&["System.Media.Duration:140".to_string()]));
+        assert!(has_column(&none, true, "System.Media.Duration"));
+        assert!(!has_column(&none, false, "System.Media.Duration"), "the column was hidden");
+        assert!(has_column(&duration, false, "System.Media.Duration"), "added with the other properties");
+        assert!(!has_column(&none, true, "System.Music.Artist"));
     }
 
     #[test]

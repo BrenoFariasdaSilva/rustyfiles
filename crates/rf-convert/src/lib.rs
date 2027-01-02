@@ -34,12 +34,12 @@ pub use picture_more::{Deep, Frame, Metadata, encode_animation, encode_deep, hol
 pub use table::{TableFormat, TableOptions, convert_table_file, table_targets};
 pub use audio::{AudioFormat, AudioOptions, audio_own_format, audio_targets, is_audio};
 pub use doc::{
-    Block, Converted, DocFormat, Document, convert_document_file, convert_document_file_with_template, document_targets, is_document_source, natural_cmp, read_document,
+    Block, Converted, DocFormat, Document, Level, convert_document_file, convert_document_file_with_template, document_targets, is_document_source, natural_cmp, read_document,
     write_document, write_document_with_template,
 };
 pub use equation::equation_text;
 pub use pdf::PicturePdf;
-pub use text::{TextFormat, convert_text_file, text_targets};
+pub use text::{TextFormat, convert_text_file, decode_entities, heading_signs, level_tag, text_targets};
 pub use video::{Encoders, VideoJob, VideoOptions, VideoQuality, VideoTarget, is_video, video_targets};
 
 use std::io::{Cursor, Write};
@@ -158,6 +158,22 @@ pub fn is_camera_raw(ext: &str) -> bool {
 /// The extension of `path` as the functions here want it: lower case, no dot; empty when there is none.
 pub fn ext_of(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+}
+
+/// The distinct extensions of `paths`, in first-seen order, as [`ext_of`] writes them.
+/// Which targets a selection gets depends only on which extensions are present and
+/// whether they are all one format, so the menu asks this once instead of collecting
+/// every file's extension for every kind it tries. A path whose extension is already
+/// known allocates nothing.
+pub fn distinct_exts<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Vec<String> {
+    let mut exts: Vec<String> = Vec::new();
+    for path in paths {
+        let ext = path.as_ref().extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !exts.iter().any(|known| known.eq_ignore_ascii_case(ext)) {
+            exts.push(ext.to_ascii_lowercase());
+        }
+    }
+    exts
 }
 
 /// The targets to offer for a selection of files with these extensions (lower case, no dot). Nothing when the selection is empty

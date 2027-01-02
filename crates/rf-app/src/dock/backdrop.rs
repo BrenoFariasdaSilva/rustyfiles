@@ -42,6 +42,21 @@ fn shadow_on() -> bool {
 /// Where an island's glass is until it is told: nowhere (it draws nothing), never the whole window for a moment.
 pub const NO_SHAPE: [f32; 4] = [0.0; 4];
 
+/// Maximum time a Dock island stays cloaked waiting for its first HyperGlass frame before revealing with its fallback fill (#3394).
+pub const REVEAL_WAIT_MS: u64 = 300;
+
+/// Whether a Dock island should be cloaked before showing while HyperGlass attaches (#3394).
+/// Hidden, solid/plain, 0%-opacity, or glass-unavailable islands are never cloaked.
+pub fn should_cloak_on_start(show: bool, plain: bool, opacity_zero: bool, glass_available: bool) -> bool {
+    show && !plain && !opacity_zero && glass_available
+}
+
+/// Whether an opening-cloaked Dock island should now uncloak (#3394): once glass is running, on failure,
+/// if switched to plain/0%-opacity/unavailable, or after `REVEAL_WAIT_MS` so it can never get stuck invisible.
+pub fn should_reveal(phase: Phase, plain: bool, opacity_zero: bool, glass_available: bool, started_ms: u64, now_ms: u64) -> bool {
+    plain || opacity_zero || !glass_available || !matches!(phase, Phase::Starting) || now_ms.saturating_sub(started_ms) >= REVEAL_WAIT_MS
+}
+
 /// One island's glass. Shared (`Rc<RefCell<..>>`) between the island's view, which reads `fallback()` while it paints, and the host,
 /// which starts it, watches it and stops it.
 pub struct IslandGlass {
@@ -74,6 +89,8 @@ pub struct IslandGlass {
     /// Tone override while a capture-excluded frosted backdrop (`Style::Blur`) covers this island (`Some(dark)` locks to the
     /// bar's theme; `None` restores adaptive `backdrop_luma` polling, issue 1065).
     backdrop_dark: Option<bool>,
+    /// Monotonic timestamp (`now_ms`) when this island was cloaked before showing so HyperGlass can attach without a plain flash (#3394).
+    opening_cloaked_at: Option<u64>,
 }
 
 /// Settings › Dock: the glass's tone follows what is behind it (`Settings::dock_adaptive_tone`, off by default). Set by the host when
@@ -90,7 +107,31 @@ fn adaptive() -> bool {
 
 impl IslandGlass {
     pub fn new() -> IslandGlass {
-        IslandGlass { hwnd: 0, machine: Machine::default(), tone: Tone::new(true), scale: 1.0, shape: NO_SHAPE, sent_dark: true, sent_radius: rf_win::dock::layout::DEFAULT_RADIUS, attached: false, hidden: false, plain: super::look::plain(), opacity_zero: super::look::opacity() == Some(0), merged: false, effects: GlassEffects::default(), backdrop_dark: None }
+        IslandGlass { hwnd: 0, machine: Machine::default(), tone: Tone::new(true), scale: 1.0, shape: NO_SHAPE, sent_dark: true, sent_radius: rf_win::dock::layout::DEFAULT_RADIUS, attached: false, hidden: false, plain: super::look::plain(), opacity_zero: super::look::opacity() == Some(0), merged: false, effects: GlassEffects::default(), backdrop_dark: None, opening_cloaked_at: None }
+    }
+
+    /// Cloaks the island and marks it as opening in `rf-glass` before `ShowWindow` so its plain fallback fill never
+    /// paints on screen or into Desktop Duplication before HyperGlass attaches (#3394).
+    pub fn begin_opening_cloak(&mut self, hwnd: isize, show: bool, now_ms: u64) -> bool {
+        if hwnd == 0 || !should_cloak_on_start(show, self.plain, self.opacity_zero, crate::settings::glass_available()) {
+            return false;
+        }
+        if self.hwnd != 0 && self.hwnd != hwnd {
+            self.end_opening_cloak();
+        }
+        self.hwnd = hwnd;
+        rf_win::glass::set_opening(hwnd, true);
+        rf_win::window::set_cloaked(hwnd, true);
+        self.opening_cloaked_at = Some(now_ms);
+        true
+    }
+
+    /// Clears the opening mark and uncloaks the island if it was cloaked on startup. Safe to call repeatedly (#3394).
+    pub fn end_opening_cloak(&mut self) {
+        if self.opening_cloaked_at.take().is_some() && self.hwnd != 0 {
+            rf_win::glass::set_opening(self.hwnd, false);
+            rf_win::window::set_cloaked(self.hwnd, false);
+        }
     }
 
     /// Puts the glass away (`true`) or back: the engine is told at once, and only when something differs. The remembered shape is
@@ -133,6 +174,9 @@ impl IslandGlass {
             return;
         }
         self.opacity_zero = zero;
+        if zero {
+            self.end_opening_cloak();
+        }
         if self.attached {
             rf_win::glass::set_options(self.hwnd, self.engine_options());
         }
@@ -225,7 +269,7 @@ impl IslandGlass {
     }
 
     pub fn settled(&self) -> bool {
-        self.plain || self.opacity_zero || self.machine.settled()
+        self.opening_cloaked_at.is_none() && (self.plain || self.opacity_zero || self.machine.settled())
     }
 
     /// The colours the island paints with at `now_ms`: the system's while the glass is not running, otherwise those that suit what
@@ -316,6 +360,9 @@ impl IslandGlass {
 
     /// Gives the window its glass. A window that cannot get one is not an error: the island paints its own fill.
     pub fn start(&mut self, hwnd: isize, dark: bool, scale: f32, now_ms: u64) {
+        if self.hwnd != 0 && self.hwnd != hwnd {
+            self.end_opening_cloak();
+        }
         self.hwnd = hwnd;
         self.tone = Tone::new(dark);
         if let Some(forced) = self.backdrop_dark {
@@ -324,6 +371,11 @@ impl IslandGlass {
         self.scale = scale;
         self.machine = Machine::default();
         self.attach(now_ms);
+        if let Some(started_ms) = self.opening_cloaked_at
+            && should_reveal(self.machine.phase, self.plain, self.opacity_zero, crate::settings::glass_available(), started_ms, now_ms)
+        {
+            self.end_opening_cloak();
+        }
     }
 
     fn attach(&mut self, now_ms: u64) {
@@ -383,6 +435,7 @@ impl IslandGlass {
     /// One look at the engine. True when the island's picture has to change (its fill appeared or went).
     pub fn tick(&mut self, now_ms: u64) -> bool {
         if self.plain {
+            self.end_opening_cloak();
             return false;
         }
         let before = self.machine.fallback();
@@ -400,6 +453,11 @@ impl IslandGlass {
                 log::info!("dock glass: trying again");
                 self.attach(now_ms);
             }
+        }
+        if let Some(started_ms) = self.opening_cloaked_at
+            && should_reveal(self.machine.phase, self.plain, self.opacity_zero, crate::settings::glass_available(), started_ms, now_ms)
+        {
+            self.end_opening_cloak();
         }
         before != self.machine.fallback()
     }
@@ -424,6 +482,7 @@ impl IslandGlass {
 
     /// Takes the glass off the window (the capture exclusion goes with it). Safe to call twice, and without glass.
     pub fn release(&mut self) {
+        self.end_opening_cloak();
         if self.attached {
             rf_win::glass::detach(self.hwnd);
             self.attached = false;
@@ -653,5 +712,49 @@ mod tests {
         assert!(!g.tick(10_000));
         assert_eq!(g.machine.retries, 0);
         assert!(matches!(g.machine.phase, Phase::Failed { .. }));
+    }
+
+    #[test]
+    fn opening_cloak_and_reveal_decisions_respect_visibility_mode_and_timeout() {
+        // Only shown islands that actually want HyperGlass are cloaked on start (#3394).
+        assert!(should_cloak_on_start(true, false, false, true));
+        assert!(!should_cloak_on_start(false, false, false, true), "hidden island must never be cloaked");
+        assert!(!should_cloak_on_start(true, true, false, true), "plain/solid island must never be cloaked");
+        assert!(!should_cloak_on_start(true, false, true, true), "0% opacity island must never be cloaked");
+        assert!(!should_cloak_on_start(true, false, false, false), "unavailable glass must never be cloaked");
+
+        // While Starting and under REVEAL_WAIT_MS, stay cloaked.
+        assert!(!should_reveal(Phase::Starting, false, false, true, 1_000, 1_000));
+        assert!(!should_reveal(Phase::Starting, false, false, true, 1_000, 1_000 + REVEAL_WAIT_MS - 1));
+
+        // Reveal on Running, Failed, plain, opacity_zero, !glass_available, or timeout.
+        assert!(should_reveal(Phase::Running, false, false, true, 1_000, 1_016));
+        assert!(should_reveal(Phase::Failed { at_ms: 1_000 }, false, false, true, 1_000, 1_000));
+        assert!(should_reveal(Phase::Starting, true, false, true, 1_000, 1_000));
+        assert!(should_reveal(Phase::Starting, false, true, true, 1_000, 1_000));
+        assert!(should_reveal(Phase::Starting, false, false, false, 1_000, 1_000));
+        assert!(should_reveal(Phase::Starting, false, false, true, 1_000, 1_000 + REVEAL_WAIT_MS));
+    }
+
+    #[test]
+    fn monotonic_clock_prevents_zero_timestamp_retry_collapse() {
+        // Starting with a real monotonic timestamp (not hardcoded 0) keeps the first retry wait intact (#3394).
+        let t0 = now_ms().max(10_000);
+        let mut g = IslandGlass::new();
+        g.set_plain(false);
+        g.set_opacity_zero(false);
+        g.start(0, true, 1.0, t0);
+        assert_eq!(g.machine.phase, Phase::Failed { at_ms: t0 });
+        assert_eq!(g.machine.retries, 0);
+
+        // Ticking 100 ms later must NOT immediately collapse into a retry (as now_ms=0 would when real clock > 5000).
+        assert!(!g.tick(t0 + 100));
+        assert_eq!(g.machine.retries, 0);
+
+        // After RETRY_AFTER_MS[0] on the same clock, retry fires.
+        let retry_at = t0 + crate::glass_watch::RETRY_AFTER_MS[0];
+        assert!(!g.tick(retry_at));
+        assert_eq!(g.machine.retries, 1);
+        assert_eq!(g.machine.phase, Phase::Failed { at_ms: retry_at });
     }
 }

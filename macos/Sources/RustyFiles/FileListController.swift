@@ -64,7 +64,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     private var scopeGeneration = 0
     private var resolvedLayoutTarget: LayoutScope.Target?
     private var scopedMode: ViewMode?
-    private var pendingStyle: ViewMode?
+    private var pendingStyle: LayoutScope.Pending?
     private(set) var viewMode: ViewMode = AppSettings.defaultView {
         // the tag dots are read for the Details view only
         didSet { if viewMode == .details, oldValue != .details, let url { loadColumnData(url, same: true) } }
@@ -665,23 +665,26 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         pendingStyle = nil
         guard ordinary, url.isFileURL, !TrashBin.contains(url) else { return }
         scopeURL = url
+        let pending = LayoutScope.Pending()
+        pendingStyle = pending
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let target = LayoutScope.Target.resolve(url)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.scopeGeneration == generation, self.url == url else { return }
-                self.resolvedLayoutTarget = target
-                if let style = self.pendingStyle, !AppSettings.syncLayout {
-                    self.recordScope(.folder, mode: style)
-                } else {
-                    self.refreshScope()
+                // Save the shortcut for its original folder even if the tab has moved on.
+                if let target, !AppSettings.syncLayout, let rule = pending.rule(at: target), let rules = AppSettings.layoutRules {
+                    AppSettings.saveLayoutRules(rule.replacing(in: rules))
                 }
+                guard let self, self.scopeGeneration == generation, self.url == url else { return }
+                self.pendingStyle = nil
+                self.resolvedLayoutTarget = target
+                self.refreshScope()
             }
         }
     }
 
     private func refreshScope() {
         if AppSettings.syncLayout {
-            pendingStyle = nil
+            pendingStyle?.choice = nil
             if scopedMode != nil {
                 scopedMode = nil
                 displayMode(AppSettings.defaultView)
@@ -764,7 +767,7 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             recordScope(.folder, mode: mode)
             displayMode(mode)
         } else {
-            if scopeURL != nil && scopeURL == url { pendingStyle = mode }
+            if scopeURL != nil && scopeURL == url { pendingStyle?.choice = (mode, Date()) }
             displayMode(mode)
             rememberLayout()
         }
@@ -1016,6 +1019,15 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         switch key {
         case "sortKey", "descending":
             sort(by: AppSettings.sortKey, ascending: !AppSettings.descending)
+        case "rememberedSort":
+            // a sort chosen in another pane or window: this list follows when its folder opens with it too
+            guard let url, url.isFileURL, archive == nil else { return }
+            let was = (sortKey, ascending)
+            prepareLayout(for: url)
+            guard was != (sortKey, ascending) else { return }
+            header.sortKey = sortKey
+            header.ascending = ascending
+            rearrange()
         case "foldersFirst":
             foldersFirst = AppSettings.foldersFirst
             rearrange()
@@ -1300,6 +1312,8 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
             UserDefaults.standard.set(sortKey.rawValue, forKey: "sortKey")
             UserDefaults.standard.set(!ascending, forKey: "descending")
         }
+        // the lists already open took the sort when they opened: the other pane and the other windows follow now
+        NotificationCenter.default.post(name: .rfSettingsChanged, object: nil, userInfo: ["key": "rememberedSort"])
     }
 
     /// Group by, from the Sort button or the folder's menu (ctx_menu.rs `group_items`): this

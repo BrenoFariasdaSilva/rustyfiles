@@ -92,8 +92,13 @@ fn watch_dir_mode(
                 Ev::Rescan => ch.rescan = true,
                 Ev::Paths(ps) => {
                     for p in ps {
+                        // Once the folder will be listed again the names are thrown away, and a
+                        // rescan is never taken back in a burst, so the rest need no working out.
+                        if ch.rescan {
+                            break;
+                        }
                         match name_of(&p) {
-                            Some(n) if !ch.rescan => {
+                            Some(n) => {
                                 if seen.insert(n.clone()) {
                                     ch.names.push(n);
                                 }
@@ -101,7 +106,6 @@ fn watch_dir_mode(
                                     ch.rescan = true;
                                 }
                             }
-                            Some(_) => {}
                             None => ch.rescan = true,
                         }
                     }

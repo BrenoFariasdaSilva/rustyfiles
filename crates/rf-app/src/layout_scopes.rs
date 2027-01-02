@@ -1,5 +1,6 @@
 //! Explicit style choices are ordered independently of sort and column saves.
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Target {
@@ -60,9 +61,12 @@ impl Pending {
         self.0.set(Some((view, order())));
     }
 
+    pub fn take(&self) -> Option<(u8, u64)> {
+        self.0.take()
+    }
+
     pub fn finish(&self, target: &Target) -> Option<Edit> {
-        let (view, stamp) = self.0.take()?;
-        Some(Edit::Set(Rule { scope: Scope::Folder, target: target.clone(), view, stamp }))
+        Some(Edit::shortcut(target.clone(), self.take()?))
     }
 
     pub fn current(&self, other: &Self) -> bool {
@@ -72,7 +76,7 @@ impl Pending {
 
 // Timestamp the input, not the completion of a volume lookup. Break clock ties
 // locally so two shortcuts in the same clock tick still have a definite order.
-fn order() -> u64 {
+pub fn order() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
@@ -81,9 +85,17 @@ fn order() -> u64 {
 }
 
 #[derive(Clone)]
-pub enum Edit { Set(Rule), Remove(Rule) }
+pub enum Edit {
+    Set(Rule),
+    Remove(Rule),
+    Move(HashMap<Target, Target>, u64),
+}
 
 impl Edit {
+    pub fn shortcut(target: Target, (view, stamp): (u8, u64)) -> Self {
+        Self::Set(Rule { scope: Scope::Folder, target, view, stamp })
+    }
+
     pub fn set(here: &Target, scope: Scope, view: u8) -> Self {
         let mut target = here.clone();
         if matches!(scope, Scope::Drive | Scope::All) { target.path.clear(); }
@@ -119,6 +131,39 @@ impl Rules {
 
     pub fn edit(&mut self, edit: &Edit) {
         let incoming = match edit {
+            Edit::Move(pairs, before) => {
+                // Translate each original name once so swaps work. A choice made
+                // while the volumes were being looked up already uses the new name.
+                let mut moved = HashMap::new();
+                for (i, rule) in self.0.iter_mut().enumerate() {
+                    if rule.stamp >= *before || !matches!(rule.scope, Scope::Folder | Scope::Tree) { continue }
+                    let mut at = rule.target.clone();
+                    while !at.path.is_empty() {
+                        if let Some(to) = pairs.get(&at) {
+                            let mut next = to.clone();
+                            next.path.push_str(&rule.target.path[at.path.len()..]);
+                            rule.target = next;
+                            moved.insert((rule.scope, rule.target.clone()), i);
+                            break;
+                        }
+                        let parent = at.path[..at.path.len() - 1].rfind('\\').map_or(0, |i| i + 1);
+                        at.path.truncate(parent);
+                    }
+                }
+                if moved.is_empty() { return }
+                // A saved choice at a reused destination gives way to the moved folder,
+                // unless the user chose it after the move.
+                for (i, rule) in self.0.iter().enumerate().rev().take_while(|(_, r)| r.stamp >= *before) {
+                    if let Some(winner) = moved.get_mut(&(rule.scope, rule.target.clone())) { *winner = i; }
+                }
+                let mut i = 0;
+                self.0.retain(|rule| {
+                    let keep = moved.get(&(rule.scope, rule.target.clone())).is_none_or(|winner| *winner == i);
+                    i += 1;
+                    keep
+                });
+                return;
+            }
             Edit::Remove(rule) => {
                 self.0.retain(|r| r != rule);
                 return;

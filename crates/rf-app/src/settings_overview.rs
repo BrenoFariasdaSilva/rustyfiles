@@ -150,8 +150,7 @@ fn go(sub: Sub, mark: Option<String>, window: &mut Window, cx: &mut App) {
 /// The chevron that goes to a setting's home, with the home's path as its tip.
 pub(crate) fn go_button(p: &Palette, id: (&'static str, usize), sub: Sub, mark: Option<String>) -> AnyElement {
     let pp = *p;
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), path_text(sub))
         .flex_shrink_0()
         .p_1()
         .rounded(theme::RADIUS_SM)
@@ -208,7 +207,11 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         .enumerate()
         .filter_map(|(i, (t, (sub, title, mark)))| {
             // (a home this system leaves out: the Dock's tiles on Linux)
-            if !crate::settings_nav::on_this_system(sub) {
+            if !crate::settings_nav::on_this_system(sub) || (t.id == "beta_updates" && rf_win::portable::is_scoop()) {
+                return None;
+            }
+            // (nothing looks for updates on Linux yet, so there is no channel to pick: issue 9040)
+            if cfg!(target_os = "linux") && t.id == "beta_updates" {
                 return None;
             }
             let (value, control) = value_and_control(t.id, p, s, cx);
@@ -257,8 +260,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         // (the Changed view, design 4.6, M29: grouped by page, each with its own reset; the reset-all stays on Backup and reset)
         let title = t!("Varsayılandan farklı ayarlar: {n}").replace("{n}", &changed.to_string());
         let pp = *p;
-        let open = div()
-            .id(("ov-changed", 0usize))
+        let open = rf_ui::a11y::button(div().id(("ov-changed", 0usize)), title.clone())
             .flex_shrink_0()
             .p_1()
             .rounded(theme::RADIUS_SM)
@@ -324,8 +326,7 @@ fn feature_chip(p: &Palette, s: &Settings, i: usize, id: &'static str, name: &'s
     let (on, usable) = feature_state(id, s, cx);
     let pp = *p;
     let label: SharedString = format!("{}: {}", crate::i18n::t(name), on_off(on)).into();
-    h_flex()
-        .id(("ov-feature", i))
+    rf_ui::a11y::toggle_button(h_flex().id(("ov-feature", i)), label.clone(), on)
         .h(px(32.))
         .px_3()
         .gap_2()

@@ -643,15 +643,20 @@ fn turn(item: Item, on: bool, cx: &mut App) {
                 s.desktop_only = false;
             }
         }),
-        Item::Glass => settings::update(cx, |s| {
-            s.backdrop = if on {
-                BackdropPref::Glass
-            } else if settings::materials_available() {
-                BackdropPref::Mica
-            } else {
-                BackdropPref::Solid
+        Item::Glass => {
+            settings::update(cx, |s| {
+                s.backdrop = if on {
+                    BackdropPref::Glass
+                } else if settings::materials_available() {
+                    BackdropPref::Mica
+                } else {
+                    BackdropPref::Solid
+                }
+            });
+            if on {
+                crate::glass::chosen(cx);
             }
-        }),
+        }
         Item::Archives => {
             std::thread::spawn(open_default_apps);
             settings::update(cx, |s| {
@@ -777,8 +782,7 @@ pub(crate) fn invitation(p: &Palette, now_ms: i64, cx: &mut App) -> Option<AnyEl
                 .child(Icon::new(icon).size(px(16.)).text_color(p.accent))
                 .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
                 .child(
-                    div()
-                        .id(("invitation-close", card as usize))
+                    rf_ui::a11y::button(div().id(("invitation-close", card as usize)), t!("Sonra"))
                         .p_1()
                         .rounded(theme::RADIUS_SM)
                         .cursor_pointer()
@@ -846,8 +850,7 @@ pub fn quick_setup(p: &Palette, width: f32, cx: &App) -> AnyElement {
                 .child(div().text_xs().text_color(p.text_tertiary).child(format!("{done} / {}", items.len())))
                 .child(div().flex_1())
                 .child(
-                    div()
-                        .id("qs-close")
+                    rf_ui::a11y::button(div().id("qs-close"), t!("Kapat; Ayarlar › Yardım ve ipuçları'ndan yeniden açılır"))
                         .p_1()
                         .rounded(theme::RADIUS_SM)
                         .cursor_pointer()
@@ -932,8 +935,7 @@ pub fn strip(p: &Palette, busy: bool, cx: &mut App) -> Option<AnyElement> {
     let tip = due(s, &facts)?;
     let (icon, text, yes) = tip.texts();
     let answer = move |id: &'static str, label: &'static str, take: bool| {
-        div()
-            .id(id)
+        rf_ui::a11y::button(div().id(id), label)
             .px_2()
             .py_0p5()
             .flex_shrink_0()

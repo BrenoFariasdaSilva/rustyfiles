@@ -201,6 +201,10 @@ impl QuickSearch {
             }
             _ => return,
         }
+        // (these open the result too, as Enter does)
+        if matches!(action, Admin | OpenWith | Terminal) {
+            return self.close_or_keep(cx);
+        }
         close_later(cx);
     }
 }

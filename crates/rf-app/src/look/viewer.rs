@@ -37,10 +37,24 @@ impl Probe {
         let mut head = Vec::new();
         if meta.as_ref().is_some_and(|m| m.is_file()) {
             if let Ok(f) = std::fs::File::open(path) {
-                let _ = f.take(HEAD_LEN as u64).read_to_end(&mut head);
+                // (whether an Illustrator file has its artwork in it is told by its page, which comes after a long header)
+                let most = if Probe::ext_of(path) == "ai" { rf_win::design::XMP_SCAN } else { HEAD_LEN };
+                let _ = f.take(most as u64).read_to_end(&mut head);
             }
         }
         Probe { path: path.to_path_buf(), ext: Probe::ext_of(path), head, is_dir, exists: meta.is_some() }
+    }
+
+    /// What the preview of `path` shows: the file itself, or for a shortcut to a document the document (issue 8864: a shortcut to a text
+    /// file had no preview).
+    pub fn shown(path: &Path) -> Probe {
+        if let Some(target) = shortcut_target(path) {
+            let probe = Probe::read(&target);
+            if probe.is_file() {
+                return probe;
+            }
+        }
+        Probe::read(path)
     }
 
     /// Normal, var olan bir dosya (klasör ya da sanal öğe değil).
@@ -49,15 +63,33 @@ impl Probe {
     }
 }
 
-/// Whether the first bytes look like text: no run of two NULs, and at most 5 % control bytes
-/// (tab, line breaks, form feed and escape don't count). UTF-16 (with a BOM, or with every other
-/// byte zero) is text even though half its bytes are NUL.
+/// The document a shortcut points at, as the shortcut says it: the target itself is not touched (it may be on a drive that sleeps).
+/// None for everything else, a shortcut to a program included, which shows itself.
+pub fn shortcut_target(path: &Path) -> Option<PathBuf> {
+    const PROGRAMS: [&str; 7] = ["exe", "com", "bat", "cmd", "msi", "ps1", "lnk"];
+    if Probe::ext_of(path) != "lnk" {
+        return None;
+    }
+    let target = rf_win::shortcut::resolve(path).ok()?.target;
+    let ext = Probe::ext_of(&target);
+    (!ext.is_empty() && !PROGRAMS.contains(&ext.as_str())).then_some(target)
+}
+
+/// Whether the preview of `path` has to be opened off the UI thread: it, or the document it is a shortcut to, is in a slow place.
+pub fn opens_slowly(path: &Path) -> bool {
+    rf_win::drives::slow_to_read(path) || shortcut_target(path).is_some_and(|t| rf_win::drives::slow_to_read(&t))
+}
+
+/// Whether the first bytes look like text. With a UTF-16 BOM, two zero bytes count as a NUL
+/// only in the same code unit. In "A一" in UTF-16 LE they belong to different letters.
+/// Otherwise, reject consecutive zeros and allow at most 5 % control bytes (tab, line breaks,
+/// form feed and escape don't count), except for UTF-16 with every other byte zero.
 pub fn looks_like_text(head: &[u8]) -> bool {
+    if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
+        return !head.chunks_exact(2).any(|unit| unit == [0, 0]);
+    }
     if head.windows(2).any(|w| w == [0, 0]) {
         return false;
-    }
-    if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
-        return true;
     }
     let n = head.len();
     if n >= 8 {
@@ -204,6 +236,24 @@ mod tests {
         assert!(looks_like_text(b"col1\tcol2\r\nx\ty\r\n\x1b[31mred\x1b[0m"));
     }
 
+    #[test]
+    fn utf16_le_is_text_when_two_zero_bytes_meet_between_letters() {
+        let head: Vec<_> = "\u{feff}A一".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(looks_like_text(&head));
+    }
+
+    #[test]
+    fn utf16_be_is_text_when_two_zero_bytes_meet_between_letters() {
+        let head: Vec<_> = "\u{feff}一A".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert!(looks_like_text(&head));
+    }
+
+    #[test]
+    fn a_utf16_bom_does_not_hide_a_null_character() {
+        assert!(!looks_like_text(&[0xFF, 0xFE, b'A', 0, 0, 0]));
+        assert!(!looks_like_text(&[0xFE, 0xFF, 0, b'A', 0, 0]));
+    }
+
     #[cfg(windows)]
     #[test]
     fn f3d_is_asked_only_when_it_is_turned_on() {
@@ -247,6 +297,8 @@ mod tests {
         assert_eq!(pick(&probe("setup.exe", b"MZ\x90\0\x03\0\0\0")).name(), "info");
         assert_eq!(pick(&probe("notlar.unknownext", b"metin")).name(), "text");
         assert_eq!(pick(&probe("klip.mp4", b"\0\0\0\x18ftypmp42")).name(), "video");
+        // a `.mod` is a camcorder's video only by its content: Go's is text (#8351)
+        assert_eq!(pick(&probe("go.mod", b"module example.com/a\n\ngo 1.24\n")).name(), "text");
         // more table and Markdown extensions, notebooks, font collections
         assert_eq!(pick(&probe("veri.psv", b"a|b\n1|2\n")).name(), "csv");
         assert_eq!(pick(&probe("analiz.qmd", b"# Title\n")).name(), "markdown");
@@ -287,5 +339,30 @@ mod tests {
     #[test]
     fn folder_goes_to_info() {
         assert_eq!(pick(&Probe::read(&std::env::temp_dir())).name(), "info");
+    }
+
+    /// Issue 8864: the shortcut of a text file shows the text, the one of a program or of a folder shows itself.
+    #[cfg(windows)]
+    #[test]
+    fn a_shortcut_to_a_document_shows_the_document() {
+        let dir = std::env::temp_dir().join(format!("rf-look-lnk-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        for name in ["note.txt", "tool.exe", "gone.txt"] {
+            std::fs::write(dir.join(name), "hello").unwrap();
+        }
+        let link = |to: &str| {
+            let l = dir.join(format!("{to} link.lnk"));
+            rf_win::shortcut::create(&l, &dir.join(to)).unwrap();
+            l
+        };
+        let (note, tool, folder, gone) = (link("note.txt"), link("tool.exe"), link("folder"), link("gone.txt"));
+        std::fs::remove_file(dir.join("gone.txt")).unwrap();
+        let shown = Probe::shown(&note);
+        assert_eq!((shown.ext.as_str(), shown.head.as_slice()), ("txt", b"hello".as_slice()));
+        assert_eq!(pick(&shown).name(), pick(&Probe::read(&dir.join("note.txt"))).name());
+        for other in [&tool, &folder, &gone] {
+            assert_eq!(Probe::shown(other).path, *other);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

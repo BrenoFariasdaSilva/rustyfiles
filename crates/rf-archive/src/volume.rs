@@ -99,6 +99,9 @@ pub struct VolumeReader {
     starts: Vec<u64>,
     total: u64,
     pos: u64,
+    /// The part last read from, and where its file is left, so reading on from there needs no search or seek.
+    cur: usize,
+    cursor: u64,
 }
 
 impl VolumeReader {
@@ -113,7 +116,7 @@ impl VolumeReader {
             total += len;
             parts.push((f, len));
         }
-        Ok(VolumeReader { parts, starts, total, pos: 0 })
+        Ok(VolumeReader { parts, starts, total, pos: 0, cur: 0, cursor: 0 })
     }
 }
 
@@ -122,16 +125,35 @@ impl Read for VolumeReader {
         if buf.is_empty() || self.pos >= self.total {
             return Ok(0);
         }
-        // Part containing `pos` (the last start <= pos; empty parts are skipped naturally).
-        let idx = self.starts.partition_point(|&s| s <= self.pos) - 1;
+        // Reading on from where the last read stopped stays in that part, whose file is already
+        // in place, or moves to the next part at a boundary (empty parts skipped). Anything else
+        // means a seek landed elsewhere: the part containing `pos` is the last start <= pos.
+        let (idx, off, seek) = if self.pos == self.starts[self.cur] + self.cursor {
+            let (mut idx, mut off, mut seek) = (self.cur, self.cursor, false);
+            while off >= self.parts[idx].1 {
+                idx += 1;
+                off = 0;
+                seek = true;
+            }
+            (idx, off, seek)
+        } else {
+            let idx = self.starts.partition_point(|&s| s <= self.pos) - 1;
+            (idx, self.pos - self.starts[idx], true)
+        };
         let (file, len) = &mut self.parts[idx];
-        let off = self.pos - self.starts[idx];
         let want = buf.len().min((*len - off) as usize);
         if want == 0 {
             return Ok(0);
         }
-        file.seek(SeekFrom::Start(off))?;
+        if seek {
+            file.seek(SeekFrom::Start(off))?;
+            // (noted before the read: if that fails, the file is here and no longer where the last read left it)
+            self.cur = idx;
+            self.cursor = off;
+        }
         let n = file.read(&mut buf[..want])?;
+        self.cur = idx;
+        self.cursor = off + n as u64;
         self.pos += n as u64;
         Ok(n)
     }
@@ -278,6 +300,10 @@ impl VolumeWriter {
         };
         let mut renamed = 0;
         let mut rename_all = || -> io::Result<()> {
+            // another file put at a part's name since is not ours to name: the archive would be made of it
+            if let Some((i, _)) = self.parts.iter().enumerate().find(|(i, p)| !is_file(&names[*i].0, p.id)) {
+                return Err(io::Error::other(cannot_save(&names[i].0)));
+            }
             // Check the whole set before moving any part. Even a single part can find its name taken since the start (#2241).
             if names.len() > 1 {
                 if let Some((_, taken)) = names.iter().find(|(_, to)| fs::symlink_metadata(to).is_ok()) {
@@ -292,7 +318,10 @@ impl VolumeWriter {
         };
         if let Err(e) = rename_all() {
             for (i, (from, to)) in names.iter().enumerate() {
-                let _ = fs::remove_file(if i < renamed { to } else { from });
+                let at = if i < renamed { to } else { from };
+                if is_file(at, self.parts[i].id) {
+                    let _ = fs::remove_file(at);
+                }
             }
             return Err(e);
         }
@@ -305,7 +334,10 @@ impl VolumeWriter {
             p.file = None;
         }
         for i in 0..self.parts.len() {
-            let _ = fs::remove_file(part_name(&self.path, i, true));
+            let at = part_name(&self.path, i, true);
+            if is_file(&at, self.parts[i].id) {
+                let _ = fs::remove_file(at);
+            }
         }
     }
 }
@@ -373,6 +405,11 @@ fn cannot_save(path: &Path) -> String {
 
 fn at_path(e: io::Error, path: &Path) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", cannot_save(path)))
+}
+
+/// Whether the file at `path` is still the one that had `id` ([`file_id`]). One that cannot be opened is not taken for it.
+pub(super) fn is_file(path: &Path, id: (u64, u64)) -> bool {
+    File::open(path).and_then(|f| file_id(&f)).is_ok_and(|now| now == id)
 }
 
 /// What tells a file from any other: its device and inode, on Windows its volume and its index there.
@@ -459,6 +496,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Read straight through in small pieces, then by jumps: the bytes are the parts joined, empty part and short last part included.
+    #[test]
+    fn reading_the_parts_straight_through_and_by_jumps() {
+        let dir = tmp("reader");
+        let want: Vec<u8> = (0..13u8).collect();
+        let paths: Vec<PathBuf> = [5usize, 0, 5, 3].iter().enumerate().map(|(i, n)| dir.join(format!("a.7z.{:03}", i + 1))).collect();
+        let mut at = 0;
+        for (path, n) in paths.iter().zip([5usize, 0, 5, 3]) {
+            fs::write(path, &want[at..at + n]).unwrap();
+            at += n;
+        }
+        let mut r = VolumeReader::open(&paths).unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 2];
+        loop {
+            let n = r.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, want);
+        // jumps: into the middle, back to the start, onto a part boundary, and by a step from there
+        for (from, take) in [(SeekFrom::Start(7), 4usize), (SeekFrom::Start(0), 3), (SeekFrom::Start(5), 5), (SeekFrom::Current(-2), 2), (SeekFrom::End(-1), 1)] {
+            let at = r.seek(from).unwrap() as usize;
+            let mut buf = [0u8; 8];
+            r.read_exact(&mut buf[..take]).unwrap();
+            assert_eq!(&buf[..take], &want[at..at + take], "at {at}");
+        }
+        // the short last part gives what is left, then nothing, however big the buffer
+        r.seek(SeekFrom::Start(11)).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(r.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], &want[11..]);
+        assert_eq!(r.read(&mut buf).unwrap(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_set_is_whole_from_a_part_with_more_digits() {
         let d = std::env::temp_dir().join(format!("rf-volume-digits-{}", std::process::id()));
@@ -499,9 +574,25 @@ mod tests {
         w.seek(SeekFrom::Start(0)).unwrap();
         let e = w.write_all(b"PK").unwrap_err();
         assert!(e.to_string().contains("a.zip.001.rustyfiles.part"), "{e}");
-        assert_eq!(fs::read(&first).unwrap(), b"not the archive's");
         w.discard();
-        assert!(names_in(&dir).is_empty());
+        assert_eq!(names_in(&dir), ["a.zip.001.rustyfiles.part"], "the archive's own parts go, the other file stays");
+        assert_eq!(fs::read(&first).unwrap(), b"not the archive's");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The same when the parts are all written: the other file does not become a part of the archive.
+    #[test]
+    fn a_part_replaced_before_the_end_is_not_named() {
+        let dir = tmp("swap-end");
+        let path = dir.join("a.zip");
+        let mut w = VolumeWriter::with_open_max(&path, 10, 1).unwrap();
+        w.write_all(&[1; 25]).unwrap();
+        let first = dir.join("a.zip.001.rustyfiles.part");
+        fs::write(dir.join("other"), b"not the archive's").unwrap();
+        fs::rename(dir.join("other"), &first).unwrap();
+        assert!(w.finish().is_err());
+        assert_eq!(names_in(&dir), ["a.zip.001.rustyfiles.part"]);
+        assert_eq!(fs::read(&first).unwrap(), b"not the archive's");
         let _ = fs::remove_dir_all(&dir);
     }
 

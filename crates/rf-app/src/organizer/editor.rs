@@ -140,6 +140,8 @@ pub struct EditorView {
     /// needs the window).
     pending_dest: Option<String>,
     protected: ProtectedPaths,
+    /// The protected places' real paths, resolved once when the editor opens (the render checks every frame).
+    real_protected: ProtectedPaths,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -187,6 +189,8 @@ impl EditorView {
         }
         name.update(cx, |s, cx| s.focus(window, cx));
         let focus = cx.focus_handle();
+        let protected = super::protected();
+        let real_protected = super::real_places(&protected);
         let mut me = Self {
             id: rule.id,
             enabled: rule.enabled,
@@ -201,7 +205,8 @@ impl EditorView {
             error: None,
             samples: Vec::new(),
             pending_dest: None,
-            protected: super::protected(),
+            protected,
+            real_protected,
             focus,
             _subs: subs,
             _tasks: Vec::new(),
@@ -309,7 +314,7 @@ impl EditorView {
             auto: self.auto,
         };
         rule.validate().map_err(|p| problem_text(&p))?;
-        if let Some(why) = super::refusal(&self.protected, &rule.folder, rule.subfolders) {
+        if let Some(why) = super::refusal_with_real(&self.protected, &self.real_protected, &rule.folder, rule.subfolders) {
             return Err(crate::i18n::td(why.text()));
         }
         // a fixed destination in a protected place (Windows, Program Files, AppData ...)
@@ -472,8 +477,7 @@ fn first_files(dir: &std::path::Path) -> Vec<FileFact> {
 // ---------------------------------------------------------------- drawing
 
 fn chip(id: impl Into<ElementId>, label: SharedString, on: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::toggle_button(div().id(id), label.clone(), on)
         .px_3()
         .min_h(px(28.))
         .flex()
@@ -488,8 +492,7 @@ fn chip(id: impl Into<ElementId>, label: SharedString, on: bool, p: &Palette) ->
 }
 
 fn checkbox(id: &'static str, label: SharedString, on: bool, p: &Palette) -> Stateful<Div> {
-    h_flex()
-        .id(id)
+    rf_ui::a11y::checkbox(h_flex().id(id), label.clone(), on)
         .gap_2()
         .items_center()
         .min_h(px(28.))
@@ -513,8 +516,7 @@ fn checkbox(id: &'static str, label: SharedString, on: bool, p: &Palette) -> Sta
 }
 
 fn button(id: &'static str, label: &'static str, primary: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), label)
         .h(px(32.))
         .px_4()
         .flex()
@@ -548,7 +550,7 @@ impl Render for EditorView {
         }
 
         // --- folder
-        let refusal = self.folder.as_ref().and_then(|f| super::refusal(&self.protected, f, self.subfolders));
+        let refusal = self.folder.as_ref().and_then(|f| super::refusal_with_real(&self.protected, &self.real_protected, f, self.subfolders));
         let folder_row = h_flex()
             .gap_2()
             .items_center()
@@ -708,8 +710,7 @@ impl Render for EditorView {
             cond_rows = cond_rows.child(
                 line
                     .child(
-                        div()
-                            .id(("ed-del", i))
+                        rf_ui::a11y::button(div().id(("ed-del", i)), t!("Koşulu kaldır"))
                             .size(px(32.))
                             .flex_shrink_0()
                             .flex()
@@ -778,8 +779,7 @@ impl Render for EditorView {
                 let token = format!("{{{v}}}");
                 let t2 = token.clone();
                 r = r.child(
-                    div()
-                        .id(("ed-var", vi))
+                    rf_ui::a11y::button(div().id(("ed-var", vi)), token.clone())
                         .px_2()
                         .min_h(px(26.))
                         .flex()
@@ -909,6 +909,8 @@ impl Render for EditorView {
             .items_center()
             .justify_center()
             .bg(hsla(0., 0., 0., 0.35))
+            // (not only the left button: the wheel, a right or middle click and Back reached the folder behind, issue 6794)
+            .occlude()
             .track_focus(&self.focus)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {

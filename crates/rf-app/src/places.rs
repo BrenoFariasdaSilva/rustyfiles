@@ -47,11 +47,17 @@ pub fn set_drive_place_icon(path: std::path::PathBuf, key: &'static str, cx: &mu
 /// The names pinned folders are shown with: a name two or more of them share gets its parent folder after it ("work (Clients)",
 /// "work (Projects)"), so that each says where it is (a Discord report: two pins named "work" could not be told apart).
 pub fn pin_labels(pins: &[(String, &std::path::Path)]) -> Vec<String> {
+    // how many pins share each title, counted once: asking per pin made building the sidebar
+    // quadratic in the pins, and the parent name was worked out for pins that never show it
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (title, _) in pins {
+        *counts.entry(title).or_default() += 1;
+    }
     pins.iter()
         .map(|(title, path)| {
-            let shared = pins.iter().filter(|(t, _)| t == title).count() > 1;
-            let parent = path.parent().and_then(|p| rf_core::history::address_name(p).or_else(|| Some(p.file_name()?.to_string_lossy().into_owned())));
-            match parent.filter(|_| shared) {
+            let shared = counts.get(title.as_str()).is_some_and(|n| *n > 1);
+            let parent = shared.then(|| path.parent()).flatten().and_then(|p| rf_core::history::address_name(p).or_else(|| Some(p.file_name()?.to_string_lossy().into_owned())));
+            match parent {
                 Some(parent) => format!("{title} ({parent})"),
                 None => title.clone(),
             }
@@ -327,6 +333,20 @@ pub struct Recent {
     pub size: Option<u64>,
     /// When the file was created, when Windows keeps that stamp (Home's Recent can filter by it).
     pub created_ms: Option<i64>,
+    /// Linux: an execute bit is set (issue 4512), read with the size from the same metadata.
+    pub executable: bool,
+}
+
+/// Whether a file's metadata has an execute bit (issue 4512); Windows has no such bit.
+#[cfg(target_os = "linux")]
+fn meta_executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    rf_win::security::is_executable(meta.permissions().mode())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn meta_executable(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Adds `path` to the sidebar's Drives section, or takes it out when it is there (issue 408).
@@ -434,6 +454,10 @@ fn newest_downloads(mut out: Vec<Recent>, limit: usize, filter: &RecentFilter) -
 
 /// How many entries of one folder are looked at, at most (a Downloads folder of thousands of files must not slow Home down).
 const DOWNLOADS_LOOKED_AT: usize = 2000;
+/// How many entries the folders one level down may hold between them before Home stops looking:
+/// one shared budget, where each folder once had a cap of its own and two thousand changed
+/// folders could ask about four million files between them.
+const DOWNLOADS_FOLDER_BUDGET: usize = 20_000;
 
 /// The files made in `dir` since `since` (ms), and in its folders ONE level down whose contents changed since then.
 ///
@@ -445,21 +469,37 @@ fn arrived_in(dir: &std::path::Path, since: i64) -> Vec<Recent> {
     let Ok(rd) = std::fs::read_dir(dir) else { return out };
     let mut folders = Vec::new();
     for e in rd.flatten().take(DOWNLOADS_LOOKED_AT) {
-        let Ok(meta) = e.metadata() else { continue };
-        if meta.is_dir() {
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() {
             // (a link or a junction is not followed: it can lead anywhere)
-            if !meta.file_type().is_symlink() && meta.modified().is_ok_and(|t| ms_of(t) >= since) {
+            if !kind.is_symlink() && e.metadata().is_ok_and(|m| m.modified().is_ok_and(|t| ms_of(t) >= since)) {
                 folders.push(e.path());
             }
             continue;
         }
+        // a download still being written is turned away by its name, before its metadata is asked for
+        if still_downloading(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else { continue };
         if let Some(r) = arrived_file(&e, &meta, since) {
             out.push(r);
         }
     }
+    // one budget for all the folders together: the cap is there so a big Downloads folder does
+    // not slow Home down, and a cap per folder let two thousand changed folders ask about
+    // four million files between them
+    let mut looked_at = 0;
     for folder in folders {
+        if looked_at >= DOWNLOADS_FOLDER_BUDGET {
+            break;
+        }
         let Ok(rd) = std::fs::read_dir(&folder) else { continue };
-        for e in rd.flatten().take(DOWNLOADS_LOOKED_AT) {
+        for e in rd.flatten().take(DOWNLOADS_FOLDER_BUDGET - looked_at) {
+            looked_at += 1;
+            if still_downloading(&e.file_name().to_string_lossy()) {
+                continue;
+            }
             let Ok(meta) = e.metadata() else { continue };
             if !meta.is_dir()
                 && let Some(r) = arrived_file(&e, &meta, since)
@@ -485,6 +525,7 @@ fn arrived_file(e: &std::fs::DirEntry, meta: &std::fs::Metadata, since: i64) -> 
         is_dir: false,
         size: Some(meta.len()),
         created_ms: meta.created().ok().map(ms_of),
+        executable: meta_executable(meta),
     })
 }
 
@@ -509,6 +550,11 @@ mod arrived_tests {
         assert!(changed(&["a.pdf.crdownload", "a.pdf"], false), "it got its real name");
         assert!(changed(&["Telegram Desktop"], false), "a folder inside Downloads");
         assert!(changed(&[], true), "the names could not be told");
+    }
+
+    #[test]
+    fn a_file_that_is_still_coming_is_looked_for_less_and_less_often() {
+        assert_eq!([0, 1, 2, 4, 5, 90].map(|n| super::next_look(n).as_secs()), [3, 6, 12, 48, 60, 60]);
     }
 
     #[test]
@@ -564,15 +610,27 @@ pub fn note_arrivals(items: &[PathBuf]) {
     }
     let now = ms_of(std::time::SystemTime::now());
     let text = with_arrivals(|list| {
-        list.retain(|(p, _)| !items.contains(p));
-        list.extend(items.iter().map(|p| (p.clone(), now)));
-        list.sort_by(|a, b| b.1.cmp(&a.1));
-        list.truncate(ARRIVALS_KEPT);
+        noted_arrivals(list, items, now);
         serde_json::to_string(list).ok()
     });
     if let (Some(t), Some(p)) = (text, arrivals_file()) {
         let _ = std::fs::write(p, t);
     }
+}
+
+/// [`note_arrivals`] on the list itself. Only the first [`ARRIVALS_KEPT`] incoming items can still be there after the
+/// cut: they all get the same time and the sort is stable, so the ones after them sort behind them. The kept items are
+/// still checked against every incoming item, as one that landed again is noted at its new time even when that copy of
+/// it falls past the cut. Pure.
+fn noted_arrivals(list: &mut Vec<(PathBuf, i64)>, items: &[PathBuf], now: i64) {
+    let incoming: std::collections::HashSet<&PathBuf> = items.iter().collect();
+    list.retain(|(p, _)| !incoming.contains(p));
+    // (a loaded list that is longer than the cut, or out of order, is put right the same way as before)
+    list.sort_by(|a, b| b.1.cmp(&a.1));
+    list.truncate(ARRIVALS_KEPT);
+    list.extend(items.iter().take(ARRIVALS_KEPT).map(|p| (p.clone(), now)));
+    list.sort_by(|a, b| b.1.cmp(&a.1));
+    list.truncate(ARRIVALS_KEPT);
 }
 
 /// The downloads and noted arrivals at or under `sources`, each with the time Home's recent list gives it: what a move of them has to
@@ -641,6 +699,25 @@ mod moved_arrivals_tests {
     }
 
     #[test]
+    fn a_big_copy_notes_only_what_home_can_show() {
+        // same-time kept items first, then the new items in copy order; a kept item that landed
+        // again past the cut is still dropped from its old place
+        let mut list = vec![(p("C:/copy/late.txt"), 30), (p("C:/kept/same.txt"), 30), (p("C:/kept/old.txt"), 10)];
+        let items: Vec<PathBuf> = (0..100).map(|i| p(&format!("C:/copy/{i}.txt"))).chain([p("C:/copy/late.txt")]).collect();
+        super::noted_arrivals(&mut list, &items, 30);
+        assert_eq!(list.len(), super::ARRIVALS_KEPT);
+        assert_eq!(list[0], (p("C:/kept/same.txt"), 30));
+        assert_eq!(list[1], (p("C:/copy/0.txt"), 30));
+        assert!(!list.iter().any(|(path, _)| path == &p("C:/copy/late.txt")));
+        // an over-long loaded list is cut the same way, newest first
+        let mut list: Vec<(PathBuf, i64)> = (0..100).map(|i| (p(&format!("C:/old/{i}.txt")), i)).collect();
+        super::noted_arrivals(&mut list, &[p("C:/copy/new.txt")], 1000);
+        assert_eq!(list.len(), super::ARRIVALS_KEPT);
+        assert_eq!(list[0], (p("C:/copy/new.txt"), 1000));
+        assert_eq!(list[1], (p("C:/old/99.txt"), 99));
+    }
+
+    #[test]
     fn an_old_file_moved_along_with_a_download_is_not_noted() {
         let mut list = Vec::new();
         let moves = [(p("C:/dl/a.pdf"), p("C:/work/a.pdf")), (p("C:/dl/old.pdf"), p("C:/work/old.pdf"))];
@@ -665,6 +742,7 @@ fn arrivals() -> Vec<Recent> {
                 is_dir: meta.is_dir(),
                 size: (!meta.is_dir()).then(|| meta.len()),
                 created_ms: meta.created().ok().map(ms_of),
+                executable: meta_executable(&meta),
             })
         })
         .collect()
@@ -720,29 +798,62 @@ mod link_cache_tests {
     }
 }
 
+/// Whether the last reading met a new shortcut whose file is not there yet: a Save dialog notes the file before the program has written
+/// it (a download, an export), and nothing in the Recent folder changes when the file comes. [`Places::watch_recent`] looks again then.
+static RECENT_AWAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long after its shortcut a file is still looked for.
+const AWAITED_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The pause before Home's list is read again for a file that is not there yet: 3 s, twice as long each time, a minute at most.
+fn next_look(tries: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((3u64 << tries.min(5)).min(60))
+}
+
 /// Windows' own "recent items" (%APPDATA%\Microsoft\Windows\Recent\*.lnk), newest first.
 fn windows_recent(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
     let Some(dir) = dirs::data_dir().map(|d| d.join("Microsoft").join("Windows").join("Recent")) else {
         return Vec::new();
     };
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let mut links: Vec<(std::time::SystemTime, PathBuf)> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    links.sort_by(|a, b| b.0.cmp(&a.0));
-    links.truncate(limit * 3);
+    // only the newest few are kept, however many shortcuts the folder holds: a bounded
+    // heap of the newest `limit * 3`, ties keeping the order the folder was read in,
+    // which is the order the old stable sort and truncate kept
+    let keep = limit * 3;
+    let mut newest: std::collections::BinaryHeap<std::cmp::Reverse<(std::time::SystemTime, std::cmp::Reverse<usize>, PathBuf)>> =
+        std::collections::BinaryHeap::new();
+    for (at, e) in rd.filter_map(|e| e.ok()).enumerate() {
+        if !std::path::Path::new(&e.file_name()).extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+            continue;
+        }
+        let Some(t) = e.metadata().ok().and_then(|m| m.modified().ok()) else { continue };
+        if keep == 0 {
+            continue;
+        }
+        if newest.len() < keep {
+            newest.push(std::cmp::Reverse((t, std::cmp::Reverse(at), e.path())));
+        } else if newest.peek().is_some_and(|worst| t > worst.0.0) {
+            newest.pop();
+            newest.push(std::cmp::Reverse((t, std::cmp::Reverse(at), e.path())));
+        }
+    }
+    let mut kept: Vec<(std::time::SystemTime, usize, PathBuf)> = newest.into_iter().map(|r| (r.0.0, r.0.1.0, r.0.2)).collect();
+    kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let links: Vec<(std::time::SystemTime, PathBuf)> = kept.into_iter().map(|(t, _, p)| (t, p)).collect();
     let mut cache = LINK_TARGETS.lock().unwrap_or_else(|p| p.into_inner());
     // (only the links of this reading stay: the folder's old ones are gone)
-    cache.retain(|k, _| links.iter().any(|(_, l)| l == k));
+    let kept_links: std::collections::HashSet<&PathBuf> = links.iter().map(|(_, l)| l).collect();
+    cache.retain(|k, _| kept_links.contains(k));
     let mut out: Vec<Recent> = Vec::new();
+    let mut awaited = false;
     for (t, link) in links {
         let Some(target) = cached_target(&mut cache, &link, t, |l| rf_win::shortcut::resolve(l).ok().map(|i| i.target)) else { continue };
         if target.as_os_str().is_empty() || !recent_probe_allowed(&target) || out.iter().any(|r| r.target == target) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&target) else { continue };
+        let Ok(meta) = std::fs::metadata(&target) else {
+            awaited |= t.elapsed().is_ok_and(|age| age < AWAITED_FOR);
+            continue;
+        };
         if filter.excludes(&target, meta.is_dir()) {
             continue;
         }
@@ -755,11 +866,13 @@ fn windows_recent(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
             is_dir: meta.is_dir(),
             size: (!meta.is_dir()).then(|| meta.len()),
             created_ms: meta.created().ok().map(ms_of),
+            executable: meta_executable(&meta),
         });
         if out.len() >= limit {
             break;
         }
     }
+    RECENT_AWAITED.store(awaited, std::sync::atomic::Ordering::Relaxed);
     out
 }
 
@@ -783,6 +896,7 @@ fn desktop_recent(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
             is_dir: meta.is_dir(),
             size: (!meta.is_dir()).then(|| meta.len()),
             created_ms: meta.created().ok().map(ms_of),
+            executable: meta_executable(&meta),
         });
         if out.len() >= limit {
             break;
@@ -796,7 +910,7 @@ fn same_recent(a: &[Recent], b: &[Recent]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
-            .all(|(x, y)| x.target == y.target && x.used_ms == y.used_ms && x.is_dir == y.is_dir && x.size == y.size && x.created_ms == y.created_ms)
+            .all(|(x, y)| x.target == y.target && x.used_ms == y.used_ms && x.is_dir == y.is_dir && x.size == y.size && x.created_ms == y.created_ms && x.executable == y.executable)
 }
 
 /// Whether two paths name the same folder, whatever the letters' case and a trailing separator. Pure.
@@ -1136,7 +1250,9 @@ impl Places {
             if !alive {
                 break;
             }
-            cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+            // (one on the cable that was missing is looked for again at once: it has most likely been unplugged)
+            let wait = if misses.keys().any(|name| on_cable(name)) { 1 } else { 5 };
+            cx.background_executor().timer(std::time::Duration::from_secs(wait)).await;
         })
         .detach();
         // The drives' free space moves without a drive coming or going (an install, a delete, a download), and nothing else reads
@@ -1259,7 +1375,21 @@ impl Places {
         }
         self._recent_task = Some(cx.spawn(async move |this, cx| {
             use futures::StreamExt;
-            while rx.next().await.is_some() {
+            let mut tries = 0u32;
+            loop {
+                if RECENT_AWAITED.load(std::sync::atomic::Ordering::Relaxed) {
+                    let pause = cx.background_executor().timer(next_look(tries));
+                    match futures::future::select(rx.next(), std::pin::pin!(pause)).await {
+                        futures::future::Either::Left((None, _)) => break,
+                        futures::future::Either::Left(_) => tries = 0,
+                        futures::future::Either::Right(_) => tries += 1,
+                    }
+                } else {
+                    tries = 0;
+                    if rx.next().await.is_none() {
+                        break;
+                    }
+                }
                 // (several changes that came during the last reading are one more reading, not one each)
                 while rx.try_recv().is_ok() {}
                 let began = std::time::Instant::now();
@@ -1368,6 +1498,7 @@ impl Places {
             // (SHGetKnownFolderPath: a folder moved to another drive or into a sync folder is found where it is now)
             let user_folders: Vec<(KnownFolder, Pinned)> =
                 known.iter().map(|(k, path)| (*k, Pinned { title: k.title().to_string(), path: path.clone(), icon: known_icon(*k), shell_icon: None })).collect();
+            let home = KnownFolder::Profile.path();
             let pinned = match user_pins {
                 None => known
                     .into_iter()
@@ -1379,8 +1510,9 @@ impl Places {
                         Some((k, _)) => Pinned { title: k.title().to_string(), path, icon: known_icon(*k), shell_icon: None },
                         None => Pinned {
                             title: rf_core::history::pin_name(&path),
+                            // (the user's own folder, C:\Users\name: issue 8748)
+                            icon: if home.as_ref() == Some(&path) { L::User } else { L::Folder },
                             path,
-                            icon: L::Folder,
                             shell_icon: None,
                         },
                     })
@@ -1878,11 +2010,42 @@ pub fn pins_to_move(cx: &App, sources: &[PathBuf]) -> Vec<PathBuf> {
 pub fn pins_follow_batch(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
     crate::layouts::follow(cx, pairs);
     crate::bookmarks::follow(cx, pairs);
-    let mut after = cx.global::<crate::settings::Settings>().clone();
-    if follow_together(&mut after, pairs) {
-        crate::settings::update(cx, move |s| *s = after);
+    // A batch that touches nothing the settings track skips the clone of all of them and the
+    // scan of every tracked list for every pair in it.
+    if batch_can_follow(cx.global::<crate::settings::Settings>(), pairs) {
+        let mut after = cx.global::<crate::settings::Settings>().clone();
+        if follow_together(&mut after, pairs) {
+            crate::settings::update(cx, move |s| *s = after);
+        }
     }
     crate::organizer::follow(cx, pairs);
+}
+
+/// Whether any pair of the batch could move something [`follow_in`] tracks: its old path is one of the tracked
+/// folders, or a folder above one. The tracked folders are the same fields `follow_in` touches, gathered once with
+/// their parents, instead of scanning them all again for every pair. A renamed network folder can also be tracked
+/// under another spelling of its address, which only the full scan sorts out, so it always counts.
+fn batch_can_follow(s: &crate::settings::Settings, pairs: &[(PathBuf, PathBuf)]) -> bool {
+    if pairs.iter().any(|(from, _)| crate::workspace::network_pin::address(from).is_some()) {
+        return true;
+    }
+    let mut tracked: Vec<PathBuf> = Vec::new();
+    tracked.extend(s.pinned.iter().flatten().cloned());
+    tracked.extend(s.pinned_names.iter().map(|(path, _)| path.clone()));
+    tracked.extend(s.sidebar_groups.iter().flat_map(|g| g.folders.iter().cloned()));
+    tracked.extend(s.projects.iter().flat_map(|project| project.pinned.iter().cloned()));
+    tracked.extend(s.projects.iter().flat_map(|project| project.groups.iter().flat_map(|g| g.folders.iter().cloned())));
+    tracked.extend(s.projects_outside_pinned.iter().flatten().cloned());
+    tracked.extend(s.projects_outside_groups.iter().flat_map(|g| g.folders.iter().cloned()));
+    tracked.extend(s.drive_places.iter().cloned());
+    tracked.extend(s.drive_place_icons.iter().map(|(path, _)| path.clone()));
+    tracked.extend(s.folder_aliases.values().cloned());
+    tracked.extend(s.background_image.iter().cloned());
+    tracked.extend(s.dialog_folders.values().map(PathBuf::from));
+    tracked.extend(s.dialog_last_folders.values().map(PathBuf::from));
+    let at_or_above: std::collections::HashSet<PathBuf> =
+        tracked.iter().flat_map(|path| path.ancestors().map(|at| at.to_path_buf())).collect();
+    pairs.iter().any(|(from, _)| at_or_above.contains(from))
 }
 
 /// [`follow_in`] for the items of one batch, which may take each other's names (two that swap, numbers that shift by one): each goes
@@ -2037,7 +2200,7 @@ mod recent_merge_tests {
     use std::path::PathBuf;
 
     fn r(p: &str, at: i64) -> Recent {
-        Recent { name: p.into(), target: PathBuf::from(p), used_ms: at, is_dir: false, size: None, created_ms: None }
+        Recent { name: p.into(), target: PathBuf::from(p), used_ms: at, is_dir: false, size: None, created_ms: None, executable: false }
     }
 
     #[test]
@@ -2259,6 +2422,33 @@ mod pins_follow_tests {
     }
 
     #[test]
+    fn a_batch_that_touches_nothing_tracked_skips_the_pin_scan() {
+        let p = |name: &str| Path::new("top").join(name);
+        let group = |folders| rf_settings::SidebarGroup { name: "g".into(), folders, folded: false };
+        let project = rf_settings::Project { pinned: vec![p("project")], groups: vec![group(vec![p("project-group")])], ..Default::default() };
+        let s = crate::settings::Settings {
+            pinned: Some(vec![p("pin").join("inner")]),
+            pinned_names: vec![(p("named"), "Mine".into())],
+            sidebar_groups: vec![group(vec![p("group")])],
+            projects: vec![project],
+            projects_outside_pinned: Some(vec![p("outside")]),
+            projects_outside_groups: vec![group(vec![p("outside-group")])],
+            drive_places: vec![p("drive")],
+            drive_place_icons: vec![(p("drive-icon"), "phone".into())],
+            folder_aliases: [("alias".to_string(), p("aliased"))].into(),
+            background_image: Some(p("background.png")),
+            dialog_folders: [("a.exe".to_string(), p("dialog").display().to_string())].into(),
+            dialog_last_folders: [("a.exe".to_string(), p("dialog-last").display().to_string())].into(),
+            ..Default::default()
+        };
+        assert!(!super::batch_can_follow(&s, &[(p("elsewhere"), p("moved"))]), "nothing tracked is under it");
+        assert!(!super::batch_can_follow(&s, &[(p("pin").join("inner").join("deeper"), p("moved"))]), "below a pin is not the pin");
+        for from in ["pin", "named", "group", "project", "project-group", "outside", "outside-group", "drive", "drive-icon", "aliased", "background.png", "dialog", "dialog-last"] {
+            assert!(super::batch_can_follow(&s, &[(p(from), p("moved"))]), "{from} is tracked");
+        }
+    }
+
+    #[test]
     fn only_folders_that_left_the_bin_count_as_restored() {
         let top = std::env::temp_dir().join(format!("rf-back-from-bin-{}", std::process::id()));
         let bin = top.join("bin");
@@ -2314,6 +2504,13 @@ mod pins_follow_tests {
 
 /// How many looks in a row (5 s apart) a device may be missing from This PC before it leaves the sidebar.
 const DEVICE_MISSES: u8 = 4;
+/// The same for one on a USB cable, which does not come and go by itself: it stayed for 15 to 20 s after it was unplugged (issue 8661).
+const CABLE_MISSES: u8 = 2;
+
+/// Whether a device's name under This PC is that of one plugged in over USB (`::{This PC}\\\?\usb#vid_...`).
+fn on_cable(parsing: &str) -> bool {
+    parsing.to_ascii_lowercase().contains(r"\\?\usb#")
+}
 
 /// Phones have no drive letter. The shell binds their drop handler by parsing name (issue 7191).
 pub(crate) fn send_to_devices(devices: &[rf_win::shellfolder::ShellChild]) -> impl Iterator<Item = (PathBuf, String, L)> + '_ {
@@ -2340,7 +2537,7 @@ fn steady_devices(
         }
         let n = misses.entry(d.parsing.clone()).or_insert(0);
         *n += 1;
-        if *n < limit {
+        if *n < if on_cable(&d.parsing) { limit.min(CABLE_MISSES) } else { limit } {
             out.push(d.clone());
         } else {
             misses.remove(&d.parsing);
@@ -2408,6 +2605,20 @@ mod steady_device_tests {
         // the third look in a row without it: gone
         shown = steady_devices(&shown, vec![dev("phone")], &mut misses, 3);
         assert_eq!(shown.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["phone"]);
+    }
+
+    /// Issue 8661: an unplugged phone stayed on Home for 15 to 20 s.
+    #[test]
+    fn a_device_on_the_cable_leaves_sooner_than_one_on_the_network() {
+        let (mut phone, mut receiver) = (dev("phone"), dev("receiver"));
+        phone.parsing = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\USB#VID_04E8#{6AC27878}".into();
+        receiver.parsing = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\uuid:1234".into();
+        let mut misses = Default::default();
+        let both = vec![phone, receiver];
+        let once = steady_devices(&both, vec![], &mut misses, super::DEVICE_MISSES);
+        assert_eq!(once.len(), 2, "one look may miss it");
+        let twice = steady_devices(&once, vec![], &mut misses, super::DEVICE_MISSES);
+        assert_eq!(twice.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["receiver"]);
     }
 
     #[test]
@@ -2562,7 +2773,7 @@ mod drive_name_tests {
     #[test]
     fn deleted_files_and_children_of_deleted_folders_leave_recent_items() {
         use std::path::PathBuf;
-        let rec = |p: &str| super::Recent { name: p.into(), target: PathBuf::from(p), is_dir: false, used_ms: 0, size: None, created_ms: None };
+        let rec = |p: &str| super::Recent { name: p.into(), target: PathBuf::from(p), is_dir: false, used_ms: 0, size: None, created_ms: None, executable: false };
         let mut recent = vec![
             rec(r"C:\Work\a.txt"),
             rec(r"C:\Work\Folder\inside.pdf"),

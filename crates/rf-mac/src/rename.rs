@@ -64,7 +64,7 @@ pub fn rename_preview(items: Vec<RenameInput>, mode: RenameMode, include_ext: bo
         }),
         RenameMode::PrefixSuffix { prefix, suffix } => Mode::PrefixSuffix { prefix, suffix },
     };
-    let spec = RenameSpec { mode, include_ext, existing };
+    let spec = RenameSpec { mode, include_ext, existing: RenameSpec::existing_set(existing) };
     rename::compute(&items, &spec)
         .into_iter()
         .zip(&items)

@@ -58,8 +58,9 @@ pub fn wanted_and_missing(file: &RulesFile, protected: &ProtectedPaths, folder_e
     let mut out: Vec<Want> = Vec::new();
     let mut missing: Vec<(u32, String)> = Vec::new();
     // (a rule that looks back in time cannot run by itself: see `Rule::needs_manual_run`)
+    let real_protected = super::real_places(protected);
     for r in file.rules.iter().filter(|r| r.enabled && r.auto && !r.needs_manual_run()) {
-        if r.validate().is_err() || super::refusal(protected, &r.folder, r.subfolders).is_some() {
+        if r.validate().is_err() || super::refusal_with_real(protected, &real_protected, &r.folder, r.subfolders).is_some() {
             continue;
         }
         if !folder_exists(&r.folder) {

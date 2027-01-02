@@ -120,12 +120,16 @@ fn allowed(path: &Path, shell: bool) -> bool {
         }
 }
 
-/// Opens the file, decodes its first picture and makes the thumbnail on the GPU. A video that starts black (a fade, a film's or an
-/// episode's titles) gives its cover, or without one a picture from further in: left to Windows, a folder of episodes showed the streaming service's intro on
-/// every one, or only the player's icon where Windows has no decoder for the codec.
+/// The cover the file carries, as File Explorer shows it (issue 7677; yt-dlp puts a video's own thumbnail there): read from the
+/// file's head, so a video with one starts no decoder. Without one the first picture, decoded and made small on the GPU. A video that
+/// starts black (a fade, a film's or an episode's titles) gives a picture from further in: left to Windows, a folder of episodes
+/// showed the streaming service's intro on every one, or only the player's icon where Windows has no decoder for the codec.
 fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> Option<Bgra> {
     // (counted from here: opening a long film and its first picture take from the same 5 s)
     let until = Instant::now() + FURTHER_LIMIT;
+    if let Some(pic) = std::fs::File::open(path).ok().and_then(|f| rustdecoder::cover::read(&mut std::io::BufReader::new(f))).and_then(|b| rf_win::thumbs::picture_of_bytes(&b, size)) {
+        return Some(pic);
+    }
     // (only the start of a Matroska file is indexed: its whole table of a long film took over 5 s, issue 2116)
     let mut dec = rustdecoder::mkv::with_head_only(|| rustdecoder::VideoDecoder::open(path)).ok()?;
     let frame = dec.next_frame().ok()??;
@@ -134,10 +138,6 @@ fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> O
         return None;
     }
     if !is_black(&pic.data) {
-        return Some(pic);
-    }
-    // The cover the file carries, before a picture from further in: Windows showed it for these until 1.3.5 (issue 7677).
-    if let Some(pic) = std::fs::File::open(path).ok().and_then(|f| rustdecoder::cover::read(&mut std::io::BufReader::new(f))).and_then(|b| rf_win::thumbs::picture_of_bytes(&b, size)) {
         return Some(pic);
     }
     // (a Matroska file's table is only its start here: it is opened again at each place, the others have their whole table)

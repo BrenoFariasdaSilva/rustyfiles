@@ -54,7 +54,7 @@ After every navigation (the model is told the open folder once per change, not o
 selected, opens the branch down to it, and scrolls the row into view. The rule, which is `NavTree::follow`:
 
 1. Only closed nodes **on the way** to the open folder are opened, one listing at a time (each answer continues the walk); nothing
-   is ever closed by it. Sibling branches stay as they were.
+   is ever closed by it (but see the switch below). Sibling branches stay as they were.
 2. A node the user closed by hand **less than 30 seconds ago** (a chevron click or the Left key) is not opened again, and the walk
    stops there: the closed node then carries a quiet mark ("the open folder is below me") and the view scrolls to it. After 30 s,
    or after the user opens that node by hand, the next navigation opens it again. So a user who tidies a branch away while
@@ -66,6 +66,30 @@ selected, opens the branch down to it, and scrolls the row into view. The rule, 
 6. With the follow setting off nothing is opened, listed or scrolled; the open folder is marked only when its row is already
    there.
 7. Places that are not folders (Home, Settings, tags…) and folders outside every root (network paths, FTP) select nothing.
+
+With "Diğer dalları kapat" (`sidebar_tree_close_others`, off by default, issue 6866) the same step also closes every open node that is
+not on the way to the open folder (`NavTree::close_others`), so that one branch is open: the one of the folder in the tab in front. The
+open folder itself stays as it was; what is open below it closes. A branch opened by hand stays until the next navigation. The tree is
+left as it is for the places of rule 7 and while a pinned folder shows the open folder, and so are the trees of the pinned folders
+themselves (`sidebar_pins_tree`). After a click in the tree the closing waits for the time of a double click, and during a drag for the
+drop, so that no other row comes under the pointer; the clicked row then keeps its place as far as the sidebar can scroll.
+
+## "Her sekmenin kendi ağacı olsun" (each tab has its own tree)
+
+With `sidebar_tree_per_tab` (off by default, discussion 8743) every tab has its own open folders, selected folder and scroll position,
+in the Folders section and in the trees of the pinned folders. There is still one tree per window. When another tab comes to the
+front, `NavTree::open_state` writes down what the old one had open and `NavTree::restore` opens what the new one had; the listings are
+shared, so a folder that is open in both is not listed again.
+
+* A new tab starts with a closed tree, and the follow rule opens the branch to its folder. The sidebar stays where it was scrolled to;
+  for a tab opened by a click in the tree its folder is scrolled into view even with the pointer over the sidebar.
+* A tab that comes back is not followed again unless it has gone to another folder meanwhile: a branch closed by hand in it stays
+  closed.
+* A tab that is not in front holds only the folders' keys: no nodes, no listings and no watchers.
+* A folder about to be deleted, moved or renamed, or on a drive about to be ejected, is closed in the other tabs too, and the
+  follow rule leaves it closed for 30 seconds in the tab that comes to the front meanwhile.
+* The rail shows no tree, so going to another tab does not scroll it.
+* The two panes of a tab share its tree. A tab moved to a window of its own starts with a new one.
 
 ## Expanded nodes follow the disk
 

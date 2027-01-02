@@ -306,12 +306,12 @@ pub mod apps {
     /// The entry a `.desktop` file's text holds, when it is one to show: a program with a name and a command, neither hidden
     /// nor `NoDisplay`, and its `TryExec=` (when it has one) really installed.
     fn entry_of(id: &str, text: &str) -> Option<Entry> {
-        entry_named(id, text, &crate::openwith::language(|k| std::env::var(k).ok()))
+        entry_named(id, text, &crate::openwith::name_keys(&crate::openwith::language(|k| std::env::var(k).ok())))
     }
 
-    /// [`entry_of`] with its name in the language `lang` ("tr_TR.UTF-8") when the entry has one, as "Open with" shows it.
-    fn entry_named(id: &str, text: &str, lang: &str) -> Option<Entry> {
-        let name_keys = crate::openwith::name_keys(lang);
+    /// [`entry_of`] with the name keys of one language ("Name[tr_TR]", "Name[tr]", "Name"), worked out once
+    /// for a whole folder of entries instead of once per file.
+    fn entry_named(id: &str, text: &str, name_keys: &[String]) -> Option<Entry> {
         let mut names = vec![String::new(); name_keys.len()];
         let mut section = false;
         let (mut exec, mut icon, mut kind) = (String::new(), String::new(), String::new());
@@ -382,6 +382,7 @@ pub mod apps {
     /// folder, as the XDG spec says), sorted by name.
     fn entries_in(dirs: &[PathBuf]) -> Vec<Entry> {
         // (one that is not to be shown keeps its id too: that is how a user hides an application of the system)
+        let name_keys = crate::openwith::name_keys(&crate::openwith::language(|k| std::env::var(k).ok()));
         let mut by_id: std::collections::BTreeMap<String, Option<Entry>> = std::collections::BTreeMap::new();
         for d in dirs {
             for (id, path) in files_in(d) {
@@ -389,13 +390,28 @@ pub mod apps {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                let entry = entry_of(&id, &text);
+                let entry = entry_named(&id, &text, &name_keys);
                 by_id.insert(id, entry);
             }
         }
         let mut v: Vec<Entry> = by_id.into_values().flatten().collect();
-        v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
+        v.sort_by_cached_key(|e| (e.name.to_lowercase(), e.id.clone()));
         v
+    }
+
+    /// The one application `id` names, and its `.desktop` file: the first folder that has the id decides,
+    /// as in [`entries_in`] (a hidden entry there hides the system's), and no other entry is read or parsed.
+    fn entry_for(dirs: &[PathBuf], id: &str) -> Option<(Entry, PathBuf)> {
+        for d in dirs {
+            for (found, path) in files_in(d) {
+                if found != id {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                return entry_of(id, &text).map(|e| (e, path));
+            }
+        }
+        None
     }
 
     /// The installed applications of the desktop: what "All apps" lists and what the default-app chooser offers.
@@ -471,8 +487,7 @@ pub mod apps {
     /// Starts one application of the list.
     pub fn launch(app: &App) -> anyhow::Result<()> {
         let dirs = data_dirs();
-        let entry = entries_in(&dirs).into_iter().find(|e| e.id == app.id).ok_or_else(|| anyhow::anyhow!("{}: no application entry", app.id))?;
-        let file = dirs.iter().flat_map(|d| files_in(d)).find(|(id, _)| *id == entry.id).map(|(_, p)| p).unwrap_or_default();
+        let (entry, file) = entry_for(&dirs, &app.id).ok_or_else(|| anyhow::anyhow!("{}: no application entry", app.id))?;
         let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, &file.to_string_lossy())
             .ok_or_else(|| anyhow::anyhow!("{}: empty Exec=", entry.id))?;
         spawn(&if entry.terminal { crate::shell::in_terminal(argv)? } else { argv }, &entry.folder)
@@ -583,7 +598,7 @@ pub mod apps {
         #[test]
         fn an_application_is_listed_by_its_name_in_the_users_language() {
             let text = desktop("Files", "files") + "Name[pt]=Ficheiros\nName[pt_BR]=Arquivos\nName[tr]=Dosyalar\n[Desktop Action new]\nName[tr]=Yeni\n";
-            let name = |lang: &str| entry_named("files.desktop", &text, lang).unwrap().name;
+            let name = |lang: &str| entry_named("files.desktop", &text, &crate::openwith::name_keys(lang)).unwrap().name;
             assert_eq!(name("tr_TR.UTF-8"), "Dosyalar");
             assert_eq!((name("pt_BR.UTF-8"), name("pt_PT.UTF-8")), ("Arquivos".into(), "Ficheiros".into()));
             assert_eq!([name("de_DE.UTF-8"), name("C"), name("")], ["Files", "Files", "Files"]);
@@ -738,30 +753,44 @@ pub mod complete {
         if !dir.starts_with('/') {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        let Ok(entries) = std::fs::read_dir(dir) else { return out };
+        let mut out: Vec<(String, usize, PathBuf)> = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
             // A typed dot asks for the hidden ones (issue 2909): the rest stay out unless asked for.
             if !include_hidden && name.starts_with('.') && !prefix.starts_with('.') {
                 continue;
             }
-            if !name.to_lowercase().starts_with(&prefix) {
+            // the prefix, already lower-cased, against the name folded a character at a time:
+            // the same answer as lower-casing the whole name, without copying it
+            let mut folded = name.chars().flat_map(|c| c.to_lowercase());
+            if !prefix.chars().all(|p| folded.next() == Some(p)) {
                 continue;
             }
-            // (a link to a folder counts, as it does in the file list)
-            let path = PathBuf::from(dir).join(entry.file_name());
-            if !path.is_dir() {
+            // (a link to a folder counts, as it does in the file list; only a link needs asking)
+            let path = PathBuf::from(dir).join(&file_name);
+            let is_dir = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => true,
+                Ok(kind) if !kind.is_symlink() => false,
+                _ => path.is_dir(),
+            };
+            if !is_dir {
                 continue;
             }
-            out.push(path);
+            let at = out.len();
+            out.push((name.into_owned(), at, path));
         }
-        out.sort_by(|a, b| {
-            rf_core::sort::natural_cmp(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy())
-        });
-        out.truncate(limit);
-        out
+        // only the ones shown are sorted; the read order breaks ties, as the stable sort did
+        let by_name = |a: &(String, usize, PathBuf), b: &(String, usize, PathBuf)| {
+            rf_core::sort::natural_cmp(&a.0, &b.0).then(a.1.cmp(&b.1))
+        };
+        if out.len() > limit {
+            out.select_nth_unstable_by(limit - 1, by_name);
+            out.truncate(limit);
+        }
+        out.sort_by(by_name);
+        out.into_iter().map(|(_, _, path)| path).collect()
     }
 
     /// `~` and `~/...` with the user's folder, as a shell and the address bar read them; any other
@@ -1182,7 +1211,11 @@ pub mod drives {
         let hidden = hidden();
         list_drives().into_iter().filter(|d| letter_bit(d.letter).is_none_or(|b| hidden & b == 0)).collect()
     }
-    pub fn letter_present(letter: char) -> bool { list_drives().iter().any(|d| d.letter.eq_ignore_ascii_case(&letter)) }
+    pub fn letter_present(letter: char) -> bool {
+        // from the drive mask, whose fingerprint already caches the scan: asking per letter
+        // used to scan every drive once per letter, up to 26 full scans per sidebar refresh
+        letter_bit(letter).is_some_and(|bit| drive_mask() & bit != 0)
+    }
 
     /// The mounted and mountable volumes (crate::devices: sysfs, udev and mountinfo).
     pub fn list_drives() -> Vec<Drive> { crate::devices::drives().into_iter().map(|(d, _)| d).collect() }
@@ -1621,11 +1654,21 @@ pub mod fastcopy {
 
     impl Conflict {
         pub fn mismatched(&self) -> bool { self.src_dir != self.dst_dir }
+
+        /// The answer for an engine that asks about one file at a time: [`Resolve::Newer`] by the two dates of this question.
+        pub fn settled(&self, answer: Resolve) -> Resolve {
+            match answer {
+                Resolve::Newer if self.src_time.zip(self.dst_time).is_some_and(|(from, to)| from > to) => Resolve::Replace,
+                Resolve::Newer => Resolve::Skip,
+                other => other,
+            }
+        }
     }
 
-    /// As on Windows: `As` is "keep both" under a name the user typed.
+    /// As on Windows: `As` is "keep both" under a name the user typed, `Newer` merges a folder and replaces only the files in it
+    /// that are newer here.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum Resolve { Replace, Skip, KeepBoth, As(String) }
+    pub enum Resolve { Replace, Skip, KeepBoth, As(String), Newer }
 
     #[derive(Debug, Clone, Default)]
     pub struct Outcome {
@@ -1669,6 +1712,40 @@ pub mod fastcopy {
         }
     }
     impl std::error::Error for ItemsGone {}
+
+    /// A drive that went away while a job ran, as on Windows (never made here yet).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Side {
+        Source,
+        Destination,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct Disconnected {
+        pub side: Side,
+        pub at: PathBuf,
+        pub done: usize,
+        pub left: usize,
+        pub job: Option<Interrupted>,
+    }
+    impl std::fmt::Display for Disconnected {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} was disconnected; {} files done, {} left", self.at.display(), self.done, self.left)
+        }
+    }
+    impl std::error::Error for Disconnected {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct OtherDrive {
+        pub side: Side,
+        pub at: PathBuf,
+    }
+    impl std::fmt::Display for OtherDrive {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{} is not what the job started with; the job is kept", self.at.display())
+        }
+    }
+    impl std::error::Error for OtherDrive {}
 
     pub fn on_wsl(_p: &Path) -> bool { false }
     pub fn set_journal_dir(_dir: PathBuf) {}
@@ -1798,7 +1875,10 @@ pub mod fileactions {
             out.push(cmd("gsettings", &["set", "org.cinnamon.desktop.background", "picture-uri", &uri]));
         } else if named(&["mate"]) && has("gsettings") {
             out.push(cmd("gsettings", &["set", "org.mate.background", "picture-filename", &plain]));
-        } else if named(&["kde", "plasma"]) && has("qdbus") {
+        } else if named(&["kde", "plasma"])
+            // (Qt 6 has it under a name of its own, so a computer with Plasma 6 often has no `qdbus`, #8678)
+            && let Some(qdbus) = ["qdbus", "qdbus6", "qdbus-qt6"].into_iter().find(|p| has(p))
+        {
             // each desktop's background is its own plasma item: a script asks every one for its configuration.
             // The URI is percent-encoded, so no quote of the user's file name can end the script's string.
             let script = format!(
@@ -1811,7 +1891,10 @@ pub mod fileactions {
                 ),
                 uri
             );
-            out.push(cmd("qdbus", &["org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", &script]));
+            out.push(cmd(qdbus, &["org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", &script]));
+        } else if named(&["kde", "plasma"]) && has("plasma-apply-wallpaperimage") {
+            // Plasma's own tool, always there since 5.21; second, as it refuses a name with an apostrophe
+            out.push(cmd("plasma-apply-wallpaperimage", &[&plain]));
         } else if named(&["xfce", "xfce5"]) && has("xfconf-query") {
             out.push(cmd("xfconf-query", &["-c", "xfce4-desktop", "-p", "/backdrop/screen0/monitor0/workspace0/last-image", "-s", &plain]));
         } else if named(&["sway"]) && has("swaymsg") {
@@ -1834,6 +1917,23 @@ pub mod fileactions {
         out
     }
 
+    /// Xfce keeps a picture for every screen and workspace, under a name with the screen's own ("monitoreDP-1"): the command for each of
+    /// those that `listing` (`xfconf-query -l`) has. The one name it was sent to is of old versions, and nothing changed (#8679). With
+    /// none in the listing the command stays as it is. Pure.
+    fn for_every_xfce_screen(command: &WallpaperCommand, listing: &str) -> Vec<WallpaperCommand> {
+        let found: Vec<WallpaperCommand> = listing
+            .lines()
+            .map(str::trim)
+            .filter(|name| name.starts_with("/backdrop/") && name.ends_with("/last-image"))
+            .map(|name| WallpaperCommand {
+                program: command.program.clone(),
+                // (the name stands after "-p")
+                args: command.args.iter().enumerate().map(|(i, a)| if i > 0 && command.args[i - 1] == "-p" { name.to_string() } else { a.clone() }).collect(),
+            })
+            .collect();
+        if found.is_empty() { vec![command.clone()] } else { found }
+    }
+
     /// Puts `path` on the background with the first tool that works ([`wallpaper_commands`]). The picture must be a file of its
     /// own: a picture inside an archive is extracted by the app before this is called.
     pub fn set_wallpaper(path: &Path) -> anyhow::Result<()> {
@@ -1845,7 +1945,13 @@ pub mod fileactions {
             std::env::var("XDG_SESSION_DESKTOP").ok().as_deref(),
             std::env::var("DESKTOP_SESSION").ok().as_deref(),
         );
-        let commands = wallpaper_commands(path, &desktops, &crate::on_path);
+        let mut commands = wallpaper_commands(path, &desktops, &crate::on_path);
+        if let [c] = &commands[..]
+            && c.program == "xfconf-query"
+            && let Ok(out) = std::process::Command::new(&c.program).args(["-c", "xfce4-desktop", "-l"]).output()
+        {
+            commands = for_every_xfce_screen(c, &String::from_utf8_lossy(&out.stdout));
+        }
         if commands.is_empty() {
             anyhow::bail!(
                 "no program here sets the wallpaper (desktop: {})",
@@ -1982,6 +2088,19 @@ pub mod fileactions {
         }
 
         #[test]
+        fn plasma_6_is_asked_through_the_tools_it_has() {
+            let p = Path::new("/tmp/a b.png");
+            for tool in [&["qdbus6", "feh"], &["qdbus-qt6", "feh"]] {
+                let cmds = wallpaper_commands(p, &["kde".into()], &tools(tool));
+                assert_eq!(cmds.len(), 1);
+                assert_eq!(cmds[0].program, tool[0]);
+                assert!(cmds[0].args.last().unwrap().contains("file:///tmp/a%20b.png"));
+            }
+            let own = wallpaper_commands(p, &["kde".into()], &tools(&["plasma-apply-wallpaperimage", "feh"]));
+            assert_eq!((own.len(), own[0].program.as_str(), argv(&own[0])), (1, "plasma-apply-wallpaperimage", vec!["/tmp/a b.png"]));
+        }
+
+        #[test]
         fn the_desktops_own_tool_wins_and_a_missing_one_falls_back() {
             let p = Path::new("/tmp/a.png");
             let own = wallpaper_commands(p, &["sway".into()], &tools(&["swaymsg", "feh"]));
@@ -1990,6 +2109,21 @@ pub mod fileactions {
             assert_eq!(argv(&own[0])[..3], ["output", "*", "bg"]);
             let fallback = wallpaper_commands(p, &["sway".into()], &tools(&["feh"]));
             assert_eq!(fallback[0].program, "feh");
+        }
+
+        #[test]
+        fn xfce_gets_the_picture_on_every_screen_and_workspace() {
+            // (a picture can lie in a folder that is called like the setting)
+            let picture = Path::new("/backdrop/sea.png");
+            let cmds = wallpaper_commands(picture, &["xfce".into()], &tools(&["xfconf-query", "feh"]));
+            let [one] = &cmds[..] else { panic!("{cmds:?}") };
+            let listing = "/backdrop/screen0/monitoreDP-1/workspace0/color-style\n/backdrop/screen0/monitoreDP-1/workspace0/last-image\n\
+                /backdrop/screen0/monitorHDMI-1/workspace0/last-image\n/desktop-icons/style\n";
+            let all = for_every_xfce_screen(one, listing);
+            let names: Vec<&str> = all.iter().map(|c| argv(c)[3]).collect();
+            assert_eq!(names, ["/backdrop/screen0/monitoreDP-1/workspace0/last-image", "/backdrop/screen0/monitorHDMI-1/workspace0/last-image"]);
+            assert!(all.iter().all(|c| c.program == "xfconf-query" && argv(c)[4..] == ["-s", "/backdrop/sea.png"]), "{all:?}");
+            assert_eq!(for_every_xfce_screen(one, "/desktop-icons/style\n"), cmds, "nothing listed: as before");
         }
 
         #[test]
@@ -2045,6 +2179,8 @@ pub mod fileinfo {
             accessed_ms: ms(meta.accessed()),
             // (Properties reads the program from here, as on Windows; a folder has none)
             opens_with: if is_dir { None } else { opens_with(path) },
+            // (the boxes of Properties' Attributes: Read-only from the permissions, Hidden from a dot in the name)
+            attrs: crate::fileattrs::of(path, &meta),
             ..Default::default()
         })
     }
@@ -2069,8 +2205,25 @@ pub mod fileinfo {
     pub fn mark_downloaded(_path: &Path, _from: &str) -> std::io::Result<()> { Ok(()) }
     pub fn unblock(_path: &Path) -> std::io::Result<()> { Ok(()) }
     pub fn set_flags(_path: &Path, _readonly: Option<bool>, _hidden: Option<bool>) -> std::io::Result<()> { Ok(()) }
-    pub fn set_attrs(_path: &Path, _set: u32, _clear: u32) -> std::io::Result<()> { Ok(()) }
-    pub fn set_attrs_tree(_dir: &Path, _set: u32, _clear: u32, _cancel: &dyn Fn() -> bool) -> std::io::Result<usize> { Ok(0) }
+    /// Read-only is the write permission of a file; Hidden, System and Archive cannot be kept here (see `fileattrs`).
+    pub fn set_attrs(path: &Path, set: u32, clear: u32) -> std::io::Result<()> { crate::fileattrs::set(path, set, clear) }
+    pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> bool) -> std::io::Result<usize> { crate::fileattrs::set_tree(dir, set, clear, cancel) }
+    /// The two dates Properties can change (issue 1301). `None`: that one is left as it is.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Dates {
+        pub created: Option<std::time::SystemTime>,
+        pub modified: Option<std::time::SystemTime>,
+    }
+    /// Only the modified date: Linux has no call that changes when a file was created.
+    pub fn set_dates(path: &Path, dates: Dates) -> std::io::Result<Dates> {
+        let mut was = Dates::default();
+        if let Some(t) = dates.modified {
+            let file = std::fs::File::open(path)?;
+            was.modified = Some(file.metadata()?.modified()?);
+            file.set_times(std::fs::FileTimes::new().set_modified(t))?;
+        }
+        Ok(was)
+    }
     pub fn set_compressed(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn volume_caps(_path: &Path) -> (bool, bool) { (false, false) }
@@ -2410,7 +2563,7 @@ pub mod fileops {
 }
 
 pub mod foldersize {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::ffi::OsString;
     use std::io::Read;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -2626,6 +2779,8 @@ pub mod foldersize {
     #[derive(Default)]
     struct Inner {
         map: HashMap<PathBuf, CacheEntry>,
+        /// The same entries by insertion order, oldest first, so eviction never scans the map.
+        order: BTreeMap<u64, PathBuf>,
         seq: u64,
     }
 
@@ -2656,9 +2811,27 @@ pub mod foldersize {
             }
         }
 
+        fn put(g: &mut Inner, path: PathBuf, entry: CacheEntry) {
+            let seq = entry.seq;
+            if let Some(old) = g.map.insert(path.clone(), entry) {
+                g.order.remove(&old.seq);
+            }
+            g.order.insert(seq, path);
+        }
+
+        fn remove(g: &mut Inner, path: &Path) -> bool {
+            match g.map.remove(path) {
+                Some(old) => {
+                    g.order.remove(&old.seq);
+                    true
+                }
+                None => false,
+            }
+        }
+
         fn trim(g: &mut Inner, capacity: usize) {
             while g.map.len() > capacity {
-                let Some(oldest) = g.map.iter().min_by_key(|(_, e)| e.seq).map(|(k, _)| k.clone()) else { break };
+                let Some((_, oldest)) = g.order.pop_first() else { break };
                 g.map.remove(&oldest);
             }
         }
@@ -2683,14 +2856,14 @@ pub mod foldersize {
             let Ok(mut g) = self.inner.lock() else { return };
             g.seq += 1;
             let seq = g.seq;
-            g.map.insert(dir.to_path_buf(), CacheEntry { size, seq, provisional: false });
+            Self::put(&mut g, dir.to_path_buf(), CacheEntry { size, seq, provisional: false });
             Self::trim(&mut g, self.capacity);
             drop(g);
             self.mark_dirty();
         }
 
         pub fn invalidate(&self, dir: &Path) {
-            let removed = self.inner.lock().ok().and_then(|mut g| g.map.remove(dir)).is_some();
+            let removed = self.inner.lock().map(|mut g| Self::remove(&mut g, dir)).unwrap_or(false);
             if removed {
                 self.mark_dirty();
             }
@@ -2698,11 +2871,20 @@ pub mod foldersize {
 
         /// Forgets `dir` and every folder above it (a change inside one moves all their sizes), not the ones beside them.
         pub fn invalidate_up(&self, dir: &Path) {
+            self.invalidate_up_many(&[dir]);
+        }
+
+        /// [`invalidate_up`](Self::invalidate_up) for many folders at once: each folder above any of them is forgotten once,
+        /// however many of them share it.
+        pub fn invalidate_up_many(&self, dirs: &[impl AsRef<Path>]) {
             let mut removed = false;
             if let Ok(mut g) = self.inner.lock() {
-                for a in dir.ancestors() {
-                    if g.map.remove(a).is_some() {
-                        removed = true;
+                let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::new();
+                for dir in dirs {
+                    for a in dir.as_ref().ancestors() {
+                        if seen.insert(a) && Self::remove(&mut g, a) {
+                            removed = true;
+                        }
                     }
                 }
             }
@@ -2715,6 +2897,7 @@ pub mod foldersize {
             if let Ok(mut g) = self.inner.lock() {
                 if !g.map.is_empty() {
                     g.map.clear();
+                    g.order.clear();
                     drop(g);
                     self.mark_dirty();
                 }
@@ -2775,8 +2958,12 @@ pub mod foldersize {
             };
             let Some(n) = take(4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else { return 0 };
             let Ok(mut g) = self.inner.lock() else { return 0 };
+            // the file holds the newest first (see save_to), so the first entry read is the
+            // newest: it takes the highest sequence number, not the lowest
+            let base = g.seq;
+            g.seq += n as u64;
             let mut loaded = 0;
-            for _ in 0..n {
+            for i in 0..n {
                 let Some(num) = take(32) else { break };
                 let word = |i: usize| u64::from_le_bytes(num[i * 8..i * 8 + 8].try_into().unwrap());
                 let size = FolderSize {
@@ -2788,14 +2975,19 @@ pub mod foldersize {
                 let Some(len) = take(4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else { break };
                 let Some(p) = take(len as usize) else { break };
                 let p = PathBuf::from(OsString::from_vec(p.to_vec()));
-                g.seq += 1;
-                let seq = g.seq;
-                g.map.entry(p).and_modify(|e| {
-                    if e.provisional {
-                        e.size = size;
-                        e.seq = seq;
+                let seq = base + (n - i) as u64;
+                match g.map.get(&p).map(|e| (e.seq, e.provisional)) {
+                    Some((old_seq, true)) => {
+                        g.order.remove(&old_seq);
+                        if let Some(e) = g.map.get_mut(&p) {
+                            e.size = size;
+                            e.seq = seq;
+                        }
+                        g.order.insert(seq, p);
                     }
-                }).or_insert(CacheEntry { size, seq, provisional: true });
+                    Some(_) => {}
+                    None => Self::put(&mut g, p, CacheEntry { size, seq, provisional: true }),
+                }
                 loaded += 1;
             }
             Self::trim(&mut g, self.capacity);
@@ -2926,6 +3118,41 @@ pub mod foldersize {
         }
 
         #[test]
+        fn the_cache_evicts_the_oldest_inserted_first() {
+            let c = FolderSizeCache::new(3);
+            for name in ["a", "b", "c", "d"] {
+                c.insert(Path::new(name), FolderSize::default());
+            }
+            assert_eq!(c.last_known(Path::new("a")), None, "the oldest went first");
+            assert!(c.last_known(Path::new("d")).is_some());
+            // measuring b again makes it the newest, so c is next out
+            c.insert(Path::new("b"), FolderSize::default());
+            c.insert(Path::new("e"), FolderSize::default());
+            assert_eq!(c.last_known(Path::new("c")), None);
+            assert!(c.last_known(Path::new("b")).is_some());
+            c.invalidate(Path::new("b"));
+            c.insert(Path::new("f"), FolderSize::default());
+            assert!(c.last_known(Path::new("d")).is_some(), "a forgotten entry leaves no stale order behind");
+        }
+
+        #[test]
+        fn loading_the_cache_keeps_its_order() {
+            let root = tree("loadorder");
+            let file = root.join("foldersizes.bin");
+            let c = FolderSizeCache::new(3);
+            for name in ["a", "b", "c"] {
+                c.insert(&root.join(name), FolderSize::default());
+            }
+            c.save_to(&file, 100).unwrap();
+            let d = FolderSizeCache::new(3);
+            assert_eq!(d.load_from(&file), 3);
+            d.insert(&root.join("d"), FolderSize::default());
+            assert_eq!(d.last_known(&root.join("a")), None, "the oldest remembered size went first");
+            assert!(d.last_known(&root.join("c")).is_some(), "the newest remembered size stayed");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
         fn a_batch_populates_and_reuses_shared_cache() {
             let root = tree("batch_cache");
             shared_cache().invalidate(&root);
@@ -3004,13 +3231,16 @@ pub mod git {
                     if a.as_os_str().is_empty() {
                         break;
                     }
-                    dirs.entry(a.to_path_buf())
-                        .and_modify(|cur| {
+                    match dirs.get_mut(a) {
+                        Some(cur) => {
                             if folded.rank() > cur.rank() || (folded.rank() == cur.rank() && folded == FileState::Modified) {
                                 *cur = folded;
                             }
-                        })
-                        .or_insert(folded);
+                        }
+                        None => {
+                            dirs.insert(a.to_path_buf(), folded);
+                        }
+                    }
                 }
             }
             self.dirs = dirs;
@@ -3040,6 +3270,10 @@ pub mod git {
             .current_dir(root)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
+            // Keep Git's messages in English (branch counts, checkout conflicts, unmerged branch checks, progress lines) without changing character encoding.
+            .env("LC_MESSAGES", "C")
+            .env_remove("LC_ALL")
+            .env_remove("LANGUAGE")
             .env_remove("GIT_CONFIG")
             .stdin(Stdio::null());
         Ok(c)
@@ -3260,6 +3494,47 @@ pub mod git {
             if let Some(&s @ (FileState::Untracked | FileState::Ignored)) = status.files.get(a) {
                 return Some(s);
             }
+        }
+        status.dirs.get(&child).copied()
+    }
+
+    /// What every child of one listed folder shares, worked out once for the folder instead of
+    /// once per row: the folder's repo-relative path, and the untracked / ignored state its
+    /// children inherit when the folder is, or lies inside, a collapsed untracked / ignored
+    /// folder. A row then costs one join and at most two map lookups (its own entry, then the
+    /// folder aggregate), where asking [`state_for_child`] per row also re-derived the relative
+    /// path and hashed the child and every ancestor of it again, every frame.
+    pub struct ChildStates {
+        rel: Option<PathBuf>,
+        inherited: Option<FileState>,
+    }
+
+    /// The shared half of [`state_for_child`] for the children of `dir`; pair with
+    /// [`state_for_child_in`] for each entry name in it.
+    pub fn child_states(status: &GitStatus, dir: &Path) -> ChildStates {
+        let rel = rel_to(&status.root, dir);
+        // Inside a collapsed untracked / ignored folder? The nearest such ancestor of the
+        // folder itself (the folder included) is what every child inherits.
+        let inherited = rel.as_deref().and_then(|rel| {
+            rel.ancestors()
+                .take_while(|a| !a.as_os_str().is_empty())
+                .find_map(|a| match status.files.get(a) {
+                    Some(&s @ (FileState::Untracked | FileState::Ignored)) => Some(s),
+                    _ => None,
+                })
+        });
+        ChildStates { rel, inherited }
+    }
+
+    /// [`state_for_child`] for an entry `name` (a single entry name, as listed) in the folder
+    /// `children` was made for.
+    pub fn state_for_child_in(status: &GitStatus, children: &ChildStates, name: &str) -> Option<FileState> {
+        let child = children.rel.as_deref()?.join(name);
+        if let Some(&s) = status.files.get(&child) {
+            return Some(s);
+        }
+        if let Some(s) = children.inherited {
+            return Some(s);
         }
         status.dirs.get(&child).copied()
     }
@@ -3923,6 +4198,24 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0";
             std::fs::remove_dir_all(&d).unwrap();
             std::fs::remove_dir_all(&bare).unwrap();
             std::fs::remove_dir_all(&parent).unwrap();
+        }
+
+        #[test]
+        fn git_commands_ask_git_for_english_messages() {
+            let cmd = git_base(Path::new(".")).unwrap();
+            let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = cmd.get_envs().collect();
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new("LC_MESSAGES"), Some(std::ffi::OsStr::new("C")))),
+                "LC_MESSAGES is C so git prints English",
+            );
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new("LC_ALL"), None)),
+                "LC_ALL is removed so it cannot override LC_MESSAGES",
+            );
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new("LANGUAGE"), None)),
+                "LANGUAGE is removed so GNU gettext cannot override LC_MESSAGES",
+            );
         }
     }
 }
@@ -4681,7 +4974,26 @@ pub mod listing {
         }
     }
 
-    pub(crate) fn entry_from(name: &str, meta: &std::fs::Metadata, link: bool) -> Entry {
+    /// The name to show for `real_name`. A byte that is not text shows as `\u{FFFD}` and its code (`men\u{FFFD}FC.txt`): the list keeps
+    /// the selection by name, so two such files must not look the same, or a delete would take the wrong one.
+    fn shown_name(real_name: &std::ffi::OsStr) -> std::borrow::Cow<'_, str> {
+        use std::fmt::Write as _;
+        if let Some(text) = real_name.to_str() {
+            return text.into();
+        }
+        let mut shown = String::new();
+        for part in real_name.as_encoded_bytes().utf8_chunks() {
+            shown.push_str(part.valid());
+            for byte in part.invalid() {
+                let _ = write!(shown, "{}{byte:02X}", char::REPLACEMENT_CHARACTER);
+            }
+        }
+        shown.into()
+    }
+
+    pub(crate) fn entry_from(real_name: impl AsRef<std::ffi::OsStr>, meta: &std::fs::Metadata, link: bool) -> Entry {
+        let real_name = real_name.as_ref();
+        let name = shown_name(real_name);
         let is_dir = meta.is_dir();
         let kind = if is_dir { EntryKind::Dir } else { EntryKind::File };
         let to_ms = |t: std::io::Result<std::time::SystemTime>| -> i64 {
@@ -4694,7 +5006,7 @@ pub mod listing {
         if meta.permissions().readonly() { attrs |= rf_core::entry::attrs::READONLY; }
         if link { attrs |= rf_core::entry::attrs::REPARSE_POINT; }
         let mut e = Entry::new(
-            name,
+            &name,
             kind,
             if is_dir { 0 } else { meta.len() },
             to_ms(meta.modified()),
@@ -4702,6 +5014,12 @@ pub mod listing {
             attrs,
         );
         e.link = link;
+        // (the same metadata read as the size: issue 4512)
+        use std::os::unix::fs::PermissionsExt as _;
+        e.executable = meta.permissions().mode() & 0o111 != 0;
+        if matches!(name, std::borrow::Cow::Owned(_)) {
+            e.real_name = Some(real_name.to_os_string().into());
+        }
         e
     }
 
@@ -4734,7 +5052,7 @@ pub mod listing {
                 return Err(ListError::Cancelled);
             }
             let Ok(de) = item else { continue };
-            let name = de.file_name().to_string_lossy().into_owned();
+            let name = de.file_name();
             let link = de.file_type().map_or(false, |ft| ft.is_symlink());
             // On Unix `DirEntry::metadata()` calls `lstat` and never follows symlinks, so a symlink to a folder
             // had `is_dir() == false` and opened via `xdg-open` instead of navigating inside rustyfiles. Follow
@@ -4753,6 +5071,11 @@ pub mod listing {
     }
 
     pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
+        // The watcher tells names as text. One that was not text does not say which file it is: the folder is listed again instead,
+        // or a file that changed would leave the list.
+        if name.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(ListError::InvalidName);
+        }
         let path = dir.join(name);
         let link = std::fs::symlink_metadata(&path).map_or(false, |m| m.file_type().is_symlink());
         match std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path)) {
@@ -4760,6 +5083,32 @@ pub mod listing {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(map_err(e)),
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn files_whose_names_are_not_text_are_found_again() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = std::env::temp_dir().join(format!("rf-listing-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [&b"caf\xe9.txt"[..], b"caf\xe8.txt", "café.txt".as_bytes()] {
+            std::fs::write(dir.join(std::ffi::OsStr::from_bytes(name)), name).unwrap();
+        }
+        let mut entries = Vec::new();
+        list_dir(&dir, 100, &|| false, &mut |b| entries.extend(b)).unwrap();
+        let mut names: Vec<&str> = entries.iter().map(|e| &*e.name).collect();
+        names.sort();
+        assert_eq!(names, ["café.txt", "caf\u{FFFD}E8.txt", "caf\u{FFFD}E9.txt"], "two files never have the same name in the list");
+        for e in &entries {
+            let path = e.path_in(&dir);
+            assert_eq!(std::fs::read(&path).unwrap(), path.file_name().unwrap().as_bytes(), "{path:?}");
+            assert_eq!(e.real_name.is_some(), &*e.name != "café.txt");
+            assert_eq!(&*e.ext, "txt");
+        }
+        assert!(stat_entry(&dir, "caf\u{FFFD}.txt").is_err(), "the folder is listed again");
+        assert!(stat_entry(&dir, "café.txt").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(test)]
@@ -4900,9 +5249,18 @@ pub mod look {
         /// Windows' codec reads these there; nothing here does.
         pub fn decode_jxl(_path: &Path, _max_side: u32) -> Result<Bgra, JxlProblem> { Err(JxlProblem::Unreadable) }
 
+        /// Pictures stand still here: there is never one.
+        pub enum Animation {}
+        impl Animation {
+            pub fn open(_path: &Path) -> Option<Self> { None }
+            pub fn expected(&self) -> usize { 0 }
+            pub fn frames(&self, _max_side: u32) -> impl Iterator<Item = (Bgra, u32)> + use<> { std::iter::empty() }
+        }
+
         pub fn is_raw(_ext: &str) -> bool { false }
         pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
-        pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
+        /// (without it very large pictures were all decoded at once, issue 9030)
+        pub fn dimensions(path: &Path) -> Option<(u32, u32)> { crate::thumbnails::oriented_size(path) }
         pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
             decode(path, max_side)
         }
@@ -4913,6 +5271,7 @@ pub mod look {
         /// the full picture. This was a stub that always failed, so the thumbnail stayed on screen stretched over
         /// the window. The decoders are the ones Linux thumbnails already use, with the EXIF turn applied.
         fn decode(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            anyhow::ensure!(crate::thumbnails::no_pipe(path), "not a file");
             if let Some(img) = crate::design::preview(path) {
                 let (width, height) = img.dimensions();
                 let frame = crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, max_side.max(16)));
@@ -5185,6 +5544,17 @@ pub mod openrules {
     pub fn open_in_order(path: &Path, _key: rf_core::sort::SortKey, _ascending: bool) -> anyhow::Result<Opened> {
         open(path)
     }
+    /// [`open`], for a file opened outside a folder's list (quick search, DirectLook): it goes to the recent items, a program does not.
+    pub fn open_and_note(path: &Path) -> anyhow::Result<Opened> {
+        let opened = open(path)?;
+        let program = starts_directly(path) || rf_core::openrules::ext_of(path).is_some_and(|ext| rf_core::openrules::runs_by_itself(&ext));
+        if !program && !path.starts_with(std::env::temp_dir()) {
+            crate::recent::note(path);
+        }
+        Ok(opened)
+    }
+    /// Nothing to do here: "Open with" already records the file on Linux ([`open_in`], `openwith::invoke`).
+    pub fn note_opened(_path: &Path) {}
     /// Starts `program` with the file as its argument, in the file's folder (what "Open with" does for a program the user chose).
     /// The file goes over as one argument of its own, not through a quoted command line: a name may hold a quote.
     pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {
@@ -5396,6 +5766,7 @@ pub mod portable {
     pub fn data_dir_for(_exe: &Path, _is_file: &dyn Fn(&Path) -> bool) -> Option<PathBuf> { None }
     pub fn data_dir() -> Option<PathBuf> { None }
     pub fn can_go_away() -> bool { false }
+    pub fn is_scoop() -> bool { false }
     pub fn launcher() -> Option<PathBuf> { None }
     pub fn mark_window(_hwnd: isize, _app_id: &str) {}
 }
@@ -5532,13 +5903,18 @@ pub mod recycle {
         }
         let Some(t) = trash else { anyhow::bail!("no trash folder") };
         let known = t.list()?;
+        // indexed by key once: comparing every wanted item against every trash item, with a
+        // fresh key string per comparison, is quadratic in a big bin
+        let mut by_key: std::collections::HashMap<String, &TrashItem> = std::collections::HashMap::new();
+        for k in &known {
+            by_key.entry(parsing_key(&k.trashed_path)).or_insert(k);
+        }
         let wanted: Vec<TrashItem> = items
             .iter()
             .map(|i| {
-                known
-                    .iter()
-                    .find(|k| parsing_key(&k.trashed_path) == i.parsing_path)
-                    .cloned()
+                by_key
+                    .get(&i.parsing_path)
+                    .map(|k| (*k).clone())
                     .ok_or_else(|| anyhow::anyhow!("{} is not in the bin", i.parsing_path))
             })
             .collect::<anyhow::Result<_>>()?;
@@ -5557,10 +5933,11 @@ pub mod recycle {
     fn delete_by_keys_in(trash: Option<&Trash>, keys: &[String]) -> anyhow::Result<()> {
         anyhow::ensure!(!keys.is_empty(), "no items to delete");
         let Some(t) = trash else { anyhow::bail!("no trash folder") };
+        let wanted_keys: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
         let wanted: Vec<TrashItem> = t
             .list()?
             .into_iter()
-            .filter(|k| keys.iter().any(|key| parsing_key(&k.trashed_path) == *key))
+            .filter(|k| wanted_keys.contains(parsing_key(&k.trashed_path).as_str()))
             .collect();
         anyhow::ensure!(!wanted.is_empty(), "no item of the bin has that key");
         t.delete(&wanted)?;
@@ -5692,10 +6069,14 @@ pub mod recycle {
     fn drop_in(trash: Option<&Trash>, dir: &Path, bin_paths: &[PathBuf]) -> anyhow::Result<()> {
         let Some(t) = trash else { anyhow::bail!("there is no trash") };
         let listed = t.list()?;
+        let mut by_path: std::collections::HashMap<&Path, &TrashItem> = std::collections::HashMap::new();
+        for i in &listed {
+            by_path.entry(i.trashed_path.as_path()).or_insert(i);
+        }
         let mut failed = None;
         for bin in bin_paths {
             // (asked for each item: the last one restored can have taken the name)
-            let r = listed.iter().find(|i| i.trashed_path == *bin).map(|i| {
+            let r = by_path.get(bin.as_path()).map(|&i| {
                 let name = i.original_path.file_name().unwrap_or(i.trashed_path.file_name().unwrap_or_default());
                 let free = |p: &PathBuf| std::fs::symlink_metadata(p).is_err();
                 let to = Some(dir.join(name)).filter(free).unwrap_or_else(|| {
@@ -5939,7 +6320,7 @@ pub mod recycle {
 
 pub mod rotate {
     // Turning pictures 90 degrees is rotate_image.rs's.
-    pub use crate::rotate_image::{can_rotate, next_orientation, rotate};
+    pub use crate::rotate_image::{can_rotate, can_rotate_name, next_orientation, rotate};
 
     /// Whether to ask again a little later: only Windows keeps a picture that another program reads from being replaced.
     pub fn is_busy(_: &anyhow::Error) -> bool {
@@ -7254,6 +7635,7 @@ pub mod window {
     pub fn set_app_id(_id: &str) {}
     pub fn set_rounded_no_border(_hwnd: isize) {}
     pub fn set_no_transitions(_hwnd: isize) {}
+    pub fn set_title(_hwnd: isize, _title: &str) {}
     pub fn set_border_color(_hwnd: isize, _colorref: u32) {}
     pub fn set_dark_mode(_hwnd: isize, _dark: bool) {}
     // Linux stub for the Windows-only no-activate click handling; there is no activation to suppress here.
@@ -7262,6 +7644,7 @@ pub mod window {
     pub fn set_small_corners(_hwnd: isize) {}
     pub fn set_round_corners(_hwnd: isize) {}
     pub fn set_owner(_hwnd: isize, _owner: isize) {}
+    pub fn show_without_cloaked_owner(_hwnd: isize) -> bool { false }
     pub fn raise_above_owner(_hwnd: isize) {}
     pub fn owner_chain_topmost(_hwnd: isize) -> bool { false }
     pub fn enable(_hwnd: isize) {}
@@ -7286,4 +7669,5 @@ pub mod window {
     pub fn scale_at_screen(_x: i32, _y: i32) -> f32 { 1.0 }
     pub fn raise_no_activate(_hwnd: isize) {}
     pub fn root_window_at_screen_excluding(_x: i32, _y: i32, _skip: isize) -> isize { 0 }
+    pub fn in_sight(_hwnd: isize) -> bool { true }
 }

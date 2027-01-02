@@ -23,6 +23,17 @@ pub fn server_root(path: &Path) -> Option<String> {
     (!rest.is_empty() && !rest.contains('\\')).then(|| rest.to_string())
 }
 
+/// `\\server\share` or `\\server\share\` (nothing under the share) → `Some("\\server\share")`.
+pub fn share_root(path: &Path) -> Option<String> {
+    let s = path.to_str()?;
+    let rest = s.strip_prefix(r"\\")?.trim_end_matches('\\');
+    if rest.starts_with('?') || rest.starts_with('.') {
+        return None;
+    }
+    let (server, share) = rest.split_once('\\')?;
+    (!server.is_empty() && !share.is_empty() && !share.contains('\\')).then(|| format!(r"\\{rest}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Share {
     pub name: String,
@@ -111,6 +122,41 @@ pub fn network_shortcuts() -> Vec<(String, PathBuf)> {
         return Vec::new();
     };
     shortcuts_in(&dir)
+}
+
+/// Takes one of [`network_shortcuts`] away by its name. Only the shortcut: nothing on the server is touched, or even asked for, so it
+/// works with the server switched off (issue 8853).
+pub fn remove_network_shortcut(name: &str) -> std::io::Result<()> {
+    let dir = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Network Shortcuts")).ok_or(std::io::ErrorKind::NotFound)?;
+    remove_shortcut_in(&dir, name)
+}
+
+/// The two files Windows makes for a location and then the folder, by name and never recursively: a folder holding anything else stays.
+fn remove_shortcut_in(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+    let place = dir.join(name);
+    if place.parent() != Some(dir) || !place.join("target.lnk").is_file() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    // (Windows marks the folder read-only, so that it reads desktop.ini; such a folder cannot be removed)
+    let writable = |p: &std::path::Path| {
+        if let Ok(m) = std::fs::metadata(p)
+            && m.permissions().readonly()
+        {
+            let mut perm = m.permissions();
+            perm.set_readonly(false);
+            let _ = std::fs::set_permissions(p, perm);
+        }
+    };
+    for file in ["target.lnk", "desktop.ini"] {
+        let p = place.join(file);
+        writable(&p);
+        match std::fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    writable(&place);
+    std::fs::remove_dir(&place)
 }
 
 fn shortcuts_in(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
@@ -309,6 +355,15 @@ mod tests {
     }
 
     #[test]
+    fn a_share_is_told_from_its_server_and_from_a_folder_in_it() {
+        assert_eq!(share_root(Path::new(r"\\nas\media")).as_deref(), Some(r"\\nas\media"));
+        assert_eq!(share_root(Path::new(r"\\192.0.2.7\my files\")).as_deref(), Some(r"\\192.0.2.7\my files"));
+        for other in [r"\\nas", r"\\nas\", r"\\nas\media\films", r"\\?\C:\x", r"\\.\pipe\x", r"C:\", r"C:\x"] {
+            assert_eq!(share_root(Path::new(other)), None, "{other}");
+        }
+    }
+
+    #[test]
     fn an_ftp_site_added_in_windows_is_listed() {
         use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
         use windows::Win32::UI::Shell::{ILFree, IShellLinkW, SHParseDisplayName, ShellLink};
@@ -335,6 +390,32 @@ mod tests {
         assert!(got[0].1.to_string_lossy().trim_end_matches('/').eq_ignore_ascii_case("ftp://192.0.2.1"), "{got:?}");
     }
 
+    /// Issue 8853: the location goes with the two files Windows made for it, and nothing beside or under it is taken along.
+    #[test]
+    fn removing_a_network_location_takes_only_its_shortcut() {
+        let dir = std::env::temp_dir().join(format!("rf-netloc-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for place in ["Phone", "Kept", "Full"] {
+            std::fs::create_dir_all(dir.join(place)).unwrap();
+            std::fs::write(dir.join(place).join("target.lnk"), "x").unwrap();
+            std::fs::write(dir.join(place).join("desktop.ini"), "x").unwrap();
+        }
+        std::fs::write(dir.join("Full").join("mine.txt"), "x").unwrap();
+        let mut read_only = std::fs::metadata(dir.join("Phone")).unwrap().permissions();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(dir.join("Phone"), read_only).unwrap();
+        remove_shortcut_in(&dir, "Phone").unwrap();
+        assert!(!dir.join("Phone").exists());
+        assert!(dir.join("Kept").join("target.lnk").is_file());
+        assert!(remove_shortcut_in(&dir, "Full").is_err());
+        assert!(dir.join("Full").join("mine.txt").is_file());
+        for not_one in ["", "..", "Gone", r"Kept\..\Kept"] {
+            assert!(remove_shortcut_in(&dir, not_one).is_err(), "{not_one}");
+        }
+        assert!(dir.join("Kept").join("target.lnk").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn local_shares() {
         // localhost always answers (may legitimately be empty without user shares)
@@ -353,6 +434,26 @@ pub fn map_drive_dialog(owner: isize) {
     // SAFETY: plain Win32 dialog call on a valid (or null) owner window
     unsafe {
         let _ = WNetConnectionDialog(HWND(owner as *mut _), RESOURCETYPE_DISK.0);
+    }
+}
+
+/// The same dialog with `share` (`\\server\share`) already in its folder box: only the drive letter is left to choose (issue 1666,
+/// where the address of a NAS had to be typed again for every drive).
+pub fn map_share_dialog(owner: isize, share: &str) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::NetworkManagement::WNet::{CONNECTDLGSTRUCTW, NETRESOURCEW, RESOURCETYPE_DISK, WNetConnectionDialog1W};
+    use windows::core::PWSTR;
+    let mut remote = wide(share);
+    let mut resource = NETRESOURCEW { dwType: RESOURCETYPE_DISK, lpRemoteName: PWSTR(remote.as_mut_ptr()), ..Default::default() };
+    let mut dialog = CONNECTDLGSTRUCTW {
+        cbStructure: size_of::<CONNECTDLGSTRUCTW>() as u32,
+        hwndOwner: HWND(owner as *mut _),
+        lpConnRes: &mut resource,
+        ..Default::default()
+    };
+    // SAFETY: the structures and the name they point to outlive the call, which returns when the dialog closes
+    unsafe {
+        let _ = WNetConnectionDialog1W(&mut dialog);
     }
 }
 

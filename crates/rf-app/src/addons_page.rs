@@ -46,13 +46,13 @@ struct State {
     /// Cached `hyperdownload::window_exe().is_some()` keyed by `addons::CHANGES`.
     hd_window_exe: Option<(u64, bool)>,
     hd_window_exe_checking: bool,
-    manifest: Option<Result<Manifest, String>>,
+    manifest: Option<Result<std::rc::Rc<Manifest>, String>>,
     loading: bool,
     busy: HashMap<String, Busy>,
     /// The last thing that went wrong with an add-on (shown under it until the next try).
     errors: HashMap<String, String>,
     /// The themes of the store (`themes.json`), read when the page is first shown.
-    themes: Option<Result<ThemeList, String>>,
+    themes: Option<Result<std::rc::Rc<ThemeList>, String>>,
     themes_loading: bool,
     /// "Refresh" is reading the list now; what went wrong with the last such read (the list shown stays the one read before).
     refreshing: bool,
@@ -86,6 +86,7 @@ struct State {
     /// Each screenshot once read, with its width over its height (`None`: it could not be read), by its address.
     shots: HashMap<String, Option<(Arc<RenderImage>, f32)>>,
     shot_loading: std::collections::HashSet<String>,
+    shot_strip: ShotStrip,
     /// Add-ons whose "Check for updates" is reading the list now, and those it found up to date.
     checking: std::collections::HashSet<String>,
     up_to_date: std::collections::HashSet<String>,
@@ -107,6 +108,22 @@ struct State {
     addon_first_for: (String, AddonSort),
 }
 
+/// The open add-on's strip of screenshots: whose it is, how far it is scrolled, and how far it was at the last turn of the wheel.
+#[derive(Clone, Default)]
+struct ShotStrip {
+    of: String,
+    scroll: ScrollHandle,
+    seen: std::rc::Rc<std::cell::Cell<Pixels>>,
+}
+
+impl ShotStrip {
+    /// Whether the strip moved since the last call. The turn of the wheel that moved it is not the page's as well; one that did not
+    /// (the strip is at its end, or all its pictures fit) scrolls the page.
+    fn moved(&self, now: Pixels) -> bool {
+        self.seen.replace(now) != now
+    }
+}
+
 /// The order of the add-ons on the page: the list's own, or by a number of theirs (the user, 2026-12-19).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AddonSort {
@@ -121,21 +138,28 @@ enum AddonSort {
 /// (or that is not on GitHub) after those that have them, in the list's order.
 fn sorted_addons(list: &[AddonInfo], mut shown: Vec<usize>, sort: AddonSort, stats: &HashMap<String, addons::Stats>) -> Vec<usize> {
     let number = |i: &usize, pick: fn(&addons::Stats) -> u64| std::cmp::Reverse(stats.get(&list[*i].id).map(pick));
+    // (cached keys: each name is folded, and each number looked up, once instead of per comparison)
     match sort {
         AddonSort::List => {}
-        AddonSort::Downloads => shown.sort_by_key(|i| number(i, |s| s.downloads)),
-        AddonSort::Stars => shown.sort_by_key(|i| number(i, |s| s.stars)),
-        AddonSort::Name => shown.sort_by_key(|&i| rf_core::entry::fold_case(&list[i].name)),
+        AddonSort::Downloads => shown.sort_by_cached_key(|i| number(i, |s| s.downloads)),
+        AddonSort::Stars => shown.sort_by_cached_key(|i| number(i, |s| s.stars)),
+        AddonSort::Name => shown.sort_by_cached_key(|&i| rf_core::entry::fold_case(&list[i].name)),
     }
     shown
 }
 
 /// `shown` (indexes into the list, in the chosen order) with the installed add-ons first, each part in the order it had. The list
 /// grows with every add-on that joins it, and the ones you have, whose settings and updates you come for, were spread through it.
-fn addons_installed_first(list: &[AddonInfo], mut shown: Vec<usize>, installed: &std::collections::HashSet<String>) -> Vec<usize> {
-    // (sort_by_key is stable: within each part the chosen order stays)
-    shown.sort_by_key(|&i| !installed.contains(&list[i].id));
-    shown
+fn addons_installed_first(list: &[AddonInfo], shown: Vec<usize>, installed: &std::collections::HashSet<String>) -> Vec<usize> {
+    // One pass into the two parts, each keeping the chosen order: the same order the stable sort gave,
+    // with one installed check per add-on instead of one per comparison.
+    let mut first = Vec::new();
+    let mut rest = Vec::with_capacity(shown.len());
+    for i in shown {
+        if installed.contains(&list[i].id) { first.push(i) } else { rest.push(i) }
+    }
+    first.extend(rest);
+    first
 }
 
 /// Which add-ons come first is taken again from what is known to be installed now (see `State::addon_first`).
@@ -176,7 +200,7 @@ impl ListRead {
                 st.installed_cache.insert(id, (self.seen, have));
             }
         }
-        st.manifest = Some(Ok(self.manifest));
+        st.manifest = Some(Ok(std::rc::Rc::new(self.manifest)));
         if again {
             start_addon_order(cx);
         }
@@ -259,8 +283,7 @@ fn stats_marks(p: &Palette, s: addons::Stats, full: bool) -> AnyElement {
 /// A choice in a row of choices (the themes' filter, the add-ons' order): a pill, tinted when it is the one chosen.
 fn chip(p: &Palette, id: &'static str, label: &str, on: bool) -> Stateful<Div> {
     let over = if on { p.accent.opacity(0.2) } else { p.pressed };
-    div()
-        .id(id)
+    rf_ui::a11y::radio(div().id(id), label.to_string(), on)
         .h(px(28.))
         .px_3()
         .flex()
@@ -300,9 +323,20 @@ impl ThemeFilter {
     }
 }
 
+/// A text as the store's search compares it: what every search box folds ([`rf_core::entry::fold_search`]), and also the
+/// curly apostrophes and "œ", so "d'ecran" and "oeil", as typed on a keyboard, find "d’écran" and "œil".
+fn store_fold(s: &str) -> String {
+    rf_core::entry::fold_search(s).replace(['‘', '’'], "'").replace('œ', "oe")
+}
+
+/// What the theme search looks in: the name and the author.
+fn theme_hay(t: &ThemeInfo) -> String {
+    store_fold(&format!("{} {}", t.name, t.author.as_deref().unwrap_or("")))
+}
+
 /// The indexes (into the list) of the themes that match the typed words (every word in the name or the author) and the filter.
 fn matching_themes(list: &[ThemeInfo], hay: &[String], query: &str, filter: ThemeFilter) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(rf_core::entry::fold_case).collect();
+    let words: Vec<String> = query.split_whitespace().map(store_fold).collect();
     (0..list.len())
         .filter(|&i| filter.admits(list[i].appearance.as_deref()) && hay.get(i).is_some_and(|h| words.iter().all(|w| h.contains(w.as_str()))))
         .collect()
@@ -311,17 +345,23 @@ fn matching_themes(list: &[ThemeInfo], hay: &[String], query: &str, filter: Them
 /// `hits` (indexes into the list) with the applied theme first, then the other installed ones, then the rest, each part in the list's
 /// order. The store lists about 2000 themes, twelve at a time: a theme installed from far down the list had to be looked for again
 /// (pressing Show more page after page) to apply it again after trying another one.
-fn installed_first(list: &[ThemeInfo], mut hits: Vec<usize>, installed: &std::collections::HashSet<String>, applied: &str) -> Vec<usize> {
-    // (sort_by_key is stable: within each part the list's order stays)
-    hits.sort_by_key(|&i| {
+fn installed_first(list: &[ThemeInfo], hits: Vec<usize>, installed: &std::collections::HashSet<String>, applied: &str) -> Vec<usize> {
+    // One pass into the three parts, each keeping the list's order: the same order the stable sort by part gave,
+    // with one installed check per theme instead of one per comparison.
+    let mut applied_first = Vec::new();
+    let mut installed_rest = Vec::new();
+    let mut others = Vec::with_capacity(hits.len());
+    for i in hits {
         let id = list[i].id.as_str();
-        match (installed.contains(id), id == applied) {
-            (true, true) => 0,
-            (true, false) => 1,
-            (false, _) => 2,
+        if installed.contains(id) {
+            if id == applied { applied_first.push(i) } else { installed_rest.push(i) }
+        } else {
+            others.push(i);
         }
-    });
-    hits
+    }
+    applied_first.extend(installed_rest);
+    applied_first.extend(others);
+    applied_first
 }
 
 /// The order's copy of the installed themes and the applied one is taken again from the live set (see `State::theme_first`).
@@ -335,13 +375,13 @@ fn start_theme_order(cx: &mut App) {
 /// about the add-on (`words_of`: its name, its maker, what it is and what it does, in the user's language and in the list's own).
 /// Nothing typed: all of them.
 fn matching_addons(list: &[AddonInfo], query: &str, words_of: impl Fn(&AddonInfo) -> String) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(rf_core::entry::fold_case).collect();
+    let words: Vec<String> = query.split_whitespace().map(store_fold).collect();
     if words.is_empty() {
         return (0..list.len()).collect();
     }
     (0..list.len())
         .filter(|&i| {
-            let hay = rf_core::entry::fold_case(&words_of(&list[i]));
+            let hay = store_fold(&words_of(&list[i]));
             words.iter().all(|w| hay.contains(w.as_str()))
         })
         .collect()
@@ -971,8 +1011,7 @@ fn remove(id: String, cx: &mut App) {
         .as_ref()
         .and_then(|m| m.as_ref().ok())
         .and_then(|m| m.addons.iter().find(|a| a.id == id))
-        .and_then(|a| a.uninstall.clone())
-        .filter(|a| a.starts_with("--") && !a.contains(char::is_whitespace));
+        .and_then(|a| a.undo_argument(&addons::installed(&id)?.version));
     let task = cx.background_spawn({
         let id = id.clone();
         async move {
@@ -1435,7 +1474,7 @@ fn check_one(id: String, cx: &mut App) {
                         st.up_to_date.insert(id.clone());
                     }
                     st.errors.remove(&id);
-                    st.manifest = Some(Ok(m));
+                    st.manifest = Some(Ok(std::rc::Rc::new(m)));
                 }
                 Err(e) => {
                     st.errors.insert(id, e);
@@ -1595,8 +1634,8 @@ fn symbol(id: &str) -> L {
 /// the focus ring shows where it stands (the plain `button` has none).
 fn action(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, primary: bool, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let ring = p.text;
-    let base = div()
-        .id(id)
+    let label: SharedString = label.into();
+    let base = rf_ui::a11y::button(div().id(id), label.clone())
         .h(px(32.))
         .px_4()
         .flex()
@@ -1616,7 +1655,7 @@ fn action(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>,
     } else {
         base.bg(p.hover).border_color(p.border).hover(|s| s.bg(p.pressed))
     };
-    base.child(label.into()).on_click(move |_, window, cx| run(window, cx)).into_any_element()
+    base.child(label).on_click(move |_, window, cx| run(window, cx)).into_any_element()
 }
 
 /// The small pill of a card: who made it, "Installed", "Experimental".
@@ -1778,8 +1817,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     };
     let ring = p.text;
     // (the part that opens the row: the buttons at its end are beside it, not inside it, so a press on one does not open or close)
-    let head = h_flex()
-        .id(SharedString::from(format!("addon-row-{id}")))
+    let head = rf_ui::a11y::toggle_button(h_flex().id(SharedString::from(format!("addon-row-{id}"))), info.name.clone(), open)
         .flex_1()
         .min_w_0()
         .gap_3()
@@ -1887,8 +1925,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     if info.source.starts_with("https://") {
         let source = info.source.clone();
         meta = meta.child(
-            h_flex()
-                .id(SharedString::from(format!("addon-source-{id}")))
+            rf_ui::a11y::link(h_flex().id(SharedString::from(format!("addon-source-{id}"))), t!("Kaynak kodu"))
                 .gap_1()
                 .items_center()
                 .text_color(p.accent)
@@ -2012,8 +2049,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                 Some((picture, ratio)) => {
                     let url = url.clone();
                     Some(
-                        frame
-                            .id(SharedString::from(format!("addon-shot-{id}-{n}")))
+                        rf_ui::a11y::link(frame.id(SharedString::from(format!("addon-shot-{id}-{n}"))), url.clone())
                             .w(px(SHOT_H * ratio))
                             .cursor_pointer()
                             .child(img(picture).size_full())
@@ -2027,9 +2063,29 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         })
         .collect();
     if !shots.is_empty() {
+        let st = state(cx);
+        if st.shot_strip.of != info.id {
+            st.shot_strip = ShotStrip { of: info.id.clone(), ..Default::default() };
+        }
+        let strip = st.shot_strip.clone();
         body = body
             .child(part(t!("Ekran görüntüleri")))
-            .child(h_flex().id(SharedString::from(format!("addon-shots-{id}"))).w_full().gap_2().pb_1().overflow_x_scroll().children(shots));
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("addon-shots-{id}")))
+                    .w_full()
+                    .gap_2()
+                    .pb_1()
+                    .overflow_x_scroll()
+                    .track_scroll(&strip.scroll)
+                    // (the strip has scrolled by the time this is called; the page behind it scrolled along)
+                    .on_scroll(move |_, _, cx| {
+                        if strip.moved(strip.scroll.offset().x) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .children(shots),
+            );
     }
     // an add-on someone else makes: said plainly before it is installed (the list pins its file, but what is in it is its maker's)
     if info.maker() == addons::Maker::Community {
@@ -2148,13 +2204,13 @@ fn load_themes(cx: &mut App) {
             .await;
         cx.update(|cx| {
             let (got, have) = match got {
-                Ok((l, have)) => (Ok(l), have),
+                Ok((l, have)) => (Ok(std::rc::Rc::new(l)), have),
                 Err(e) => (Err(e), Default::default()),
             };
             let st = cx.global_mut::<State>();
             st.themes_loading = false;
             st.theme_hay = match &got {
-                Ok(l) => l.themes.iter().map(|t| rf_core::entry::fold_case(&format!("{} {}", t.name, t.author.as_deref().unwrap_or("")))).collect(),
+                Ok(l) => l.themes.iter().map(theme_hay).collect(),
                 Err(_) => Vec::new(),
             };
             st.themes = Some(got);
@@ -2660,6 +2716,25 @@ mod tests {
         assert!(matching_addons(&list.addons, "不存在的词", words).is_empty());
     }
 
+    #[test]
+    fn the_store_search_finds_words_typed_without_accents_or_with_a_straight_apostrophe() {
+        let list: crate::addons::Manifest = serde_json::from_str(
+            r#"{"addons":[{"id":"demo","name":"Demo","version":"1.0.0","license":"MIT","source":"",
+            "locales":{"fr-FR":{"summary":"Capture d’écran, contrôle d’un côté où l’œil se pose"}}}]}"#,
+        )
+        .unwrap();
+        let words = |a: &crate::addons::AddonInfo| super::addon_words_for(a, "fr-FR");
+        for typed in ["écran", "ÉCRAN", "ecran", "d’écran", "d'ecran", "controle", "cote ou", "oeil", "œil"] {
+            assert_eq!(matching_addons(&list.addons, typed, words), vec![0], "{typed:?} should find it");
+        }
+        assert!(matching_addons(&list.addons, "ecrin", words).is_empty());
+        let themes = [theme("Éclipse d’été", "Chloé", None)];
+        let hay: Vec<String> = themes.iter().map(super::theme_hay).collect();
+        for typed in ["eclipse d'ete", "chloe", "Éclipse"] {
+            assert_eq!(matching_themes(&themes, &hay, typed, ThemeFilter::All), vec![0], "{typed:?} should find the theme");
+        }
+    }
+
     fn theme(name: &str, author: &str, appearance: Option<&str>) -> ThemeInfo {
         serde_json::from_value(json!({"id": name, "name": name, "author": author, "version": "1", "appearance": appearance,
                                        "file": {"url": "u", "sha256": "s"}}))
@@ -2713,6 +2788,16 @@ mod tests {
     }
 
     /// The list's pictures come from the disk while the kept copy is young enough; only a missing or an old one asks the web.
+    #[test]
+    fn a_turn_of_the_wheel_moves_the_screenshots_or_the_page_not_both() {
+        let strip = super::ShotStrip::default();
+        assert!(!strip.moved(gpui::px(0.)), "all pictures fit: the page scrolls");
+        assert!(strip.moved(gpui::px(-60.)));
+        assert!(strip.moved(gpui::px(-90.)), "the last bit up to the end");
+        assert!(!strip.moved(gpui::px(-90.)), "at the end: the page scrolls");
+        assert!(strip.moved(gpui::px(-30.)), "and back");
+    }
+
     #[test]
     fn a_kept_picture_is_used_until_it_is_old() {
         use std::time::Duration;

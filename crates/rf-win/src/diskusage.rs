@@ -117,9 +117,11 @@ struct Build<'a> {
     cluster: Option<u64>,
 }
 
-/// One entry of a directory listing.
-struct Found {
-    name: String,
+/// One entry of a directory listing. The name borrows the scratch string [`list`] refills for
+/// every entry: the walk copies it into the chunk's name pool and only a folder keeps its own
+/// copy, so a file's name needs no allocation of its own.
+struct Found<'a> {
+    name: &'a str,
     attrs: u32,
     size: u64,
     /// Size on disk; `None` when the listing does not say it.
@@ -149,7 +151,9 @@ const NAME_AT: usize = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
 /// A file system that does not answer that class on the first call is listed with
 /// `FindFirstFileExW` instead, with no size on disk and no file id. `Err` holds the Win32 error
 /// of a folder that could not be read.
-fn list(dir: &Path, f: &mut dyn FnMut(Found)) -> Result<(), u32> {
+fn list(dir: &Path, f: &mut dyn for<'a> FnMut(Found<'a>)) -> Result<(), u32> {
+    // refilled with each entry's name in turn, on both listing paths below
+    let mut scratch = String::new();
     let path = long_path(dir);
     let Ok(h) = (unsafe {
         CreateFileW(
@@ -191,9 +195,10 @@ fn list(dir: &Path, f: &mut dyn FnMut(Found)) -> Result<(), u32> {
                 let u64_at = |off: usize| u64::from_le_bytes(field(off, 8).try_into().unwrap());
                 let name_len = (u32_at(NAME_LEN_AT) as usize).min(bytes - (at + NAME_AT)) / 2;
                 let units = field(NAME_AT, name_len * 2).as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c));
-                let name: String = char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
+                scratch.clear();
+                scratch.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
                 f(Found {
-                    name,
+                    name: &scratch,
                     attrs: u32_at(ATTRS_AT),
                     size: u64_at(EOF_AT),
                     alloc: Some(u64_at(ALLOC_AT)),
@@ -213,8 +218,13 @@ fn list(dir: &Path, f: &mut dyn FnMut(Found)) -> Result<(), u32> {
     match r {
         Ok(true) => Ok(()),
         Ok(false) => for_each_raw(dir, |d| {
+            // the same name `from_wide` gave: up to the first NUL, a replacement
+            // character for each unpaired surrogate
+            let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
+            scratch.clear();
+            scratch.extend(char::decode_utf16(d.cFileName[..len].iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
             f(Found {
-                name: from_wide(&d.cFileName),
+                name: &scratch,
                 attrs: d.dwFileAttributes,
                 size: ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64,
                 alloc: None,
@@ -267,13 +277,13 @@ fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
             // said 98304). Ask for that one file as Properties does; not for cloud placeholders, which
             // also take 0 and must not be opened.
             Some(0) if size > 0 && a & (attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS) == 0 => {
-                crate::fileinfo::size_on_disk(&dir.join(&name), size).unwrap_or(0)
+                crate::fileinfo::size_on_disk(&dir.join(name), size).unwrap_or(0)
             }
             Some(n) => n,
             None => b.cluster.map_or(size, |cl| size.div_ceil(cl) * cl),
         };
         if is_dir {
-            subs.push((flags.len() as u32, name.clone()));
+            subs.push((flags.len() as u32, name.to_owned()));
         } else if d.id != 0 {
             ids.push((flags.len() as u32, d.id));
         }

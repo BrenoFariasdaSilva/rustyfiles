@@ -30,6 +30,8 @@ use rf_core::entry::{Entry, EntryKind};
 
 use super::args::PreviewArgs;
 use super::drop::{self, Accepts, DropAction, Over, Where};use super::geometry::Mapping;
+use super::glass_icon::{self, Behind};
+use super::glass_inside;
 use super::label;
 use super::label_halo;
 use super::label_shadow::{self, Area, LightGrid, Shadow};
@@ -72,6 +74,22 @@ pub(super) struct Band {
     pub can_toggle_desktop: bool,
     /// Set once the pointer has dragged out a marquee so dragging back to the start does not trigger a click.
     pub moved: bool,
+}
+
+impl Band {
+    /// Moves the box's end to `pt`. Returns `false` when it is already on that canvas point, so repeated mouse messages at the same
+    /// pixel skip selection work and a desktop redraw (issue 4488).
+    pub(super) fn move_to(&mut self, pt: (i32, i32)) -> bool {
+        if self.cur == pt {
+            return false;
+        }
+        self.cur = pt;
+        let r = rect_of(self.start, self.cur);
+        if r.width() >= 3 || r.height() >= 3 {
+            self.moved = true;
+        }
+        true
+    }
 }
 
 /// The rubber band after the button comes up: the rectangle it had, fading out instead of vanishing at once. The look follows
@@ -196,7 +214,10 @@ pub(super) struct Renaming {
 }
 
 struct WallImage {
-    image: Arc<RenderImage>,
+    /// `None` when the background is only a colour: drawn with `bg(rgb_of(...))`, no bitmap made or uploaded (issue 4488).
+    image: Option<Arc<RenderImage>>,
+    /// The colour of that background. Kept here so that a new wallpaper shows at once with its label shadows, not its colour first.
+    background: Rgb,
     size: Size,
     shadows: Option<PictureShadows>,
 }
@@ -228,6 +249,51 @@ impl PictureShadows {
 
 /// The names are a little heavier than the program's other texts: white letters over a picture look thinner than on a plain ground.
 const LABEL_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+
+/// Where a glass folder (`glass_icon`) stands: everything its picture depends on.
+#[derive(Clone, PartialEq)]
+struct GlassPlace {
+    /// The wallpaper it bends: its picture, or its colour. Neither: a live wallpaper.
+    wall: Option<ImageId>,
+    colour: Option<Rgb>,
+    at: (i32, i32),
+    side: u32,
+    /// Which reading of the folder its papers are from (`GlassInside::reading`).
+    inside: u64,
+}
+
+/// What a glass folder was found to hold. The last finding stays in use while the folder is read again.
+struct GlassInside {
+    asked: InsideOf,
+    since: std::time::Instant,
+    /// Counts up with every finding; 0 = none yet.
+    reading: u64,
+    /// `None`: a shortcut that leads to no plain folder.
+    papers: Option<Arc<Vec<glass_icon::Paper>>>,
+    seen: u64,
+}
+
+/// What a reading of a folder stands on: when one of these changes it is read again.
+#[derive(Clone, PartialEq)]
+struct InsideOf {
+    path: std::path::PathBuf,
+    /// A shortcut, not the folder itself.
+    link: bool,
+    modified_ms: i64,
+    count: usize,
+    side: u32,
+    refreshed: u32,
+}
+
+/// How long a folder waits for its papers before it is drawn without them.
+const GLASS_PATIENCE: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// A folder's glass picture. The one of the last place stays up until the one of the new place is made.
+struct GlassIcon {
+    have: Option<Arc<RenderImage>>,
+    asked: GlassPlace,
+    seen: u64,
+}
 
 /// A name's shadow picture (`label_halo`); none while it is being made. `seen`: the last frame that drew it.
 struct Halo {
@@ -301,6 +367,8 @@ pub struct Hosted {
     pub note: Option<String>,
     pub wallpaper: Option<Wallpaper>,
     pub virtual_names: Vec<(VirtualKind, String)>,
+    /// Shared thumbnail/icon cache across all cover monitors so each extra monitor does not spawn its own `ThumbPool`.
+    pub images: Entity<crate::image_cache::ImageCache>,
 }
 
 pub struct DesktopView {
@@ -385,6 +453,11 @@ pub struct DesktopView {
     wrap: HashMap<WrapKey, Wrapped>,
     halos: HashMap<label_halo::Key, Halo>,
     halos_wanted: Vec<label_halo::Key>,
+    /// The folders of glass (`hyperglass_icons`), and the ones this frame was the first to ask for.
+    glass: HashMap<ItemId, GlassIcon>,
+    glass_wanted: Vec<(ItemId, GlassPlace)>,
+    glass_inside: HashMap<ItemId, GlassInside>,
+    inside_wanted: Vec<(ItemId, InsideOf)>,
     halo_frame: u64,
     /// Painted last and tested first, without changing the grid order used for keyboard navigation.
     pub(super) expanded: Option<ItemId>,
@@ -394,6 +467,8 @@ pub struct DesktopView {
     touched: bool,
     /// The newest running file operation, for the strip (this window has no Status Center button), and the last failure shown.
     ops_line: Option<String>,
+    /// The operation `ops_line` is about, for its "Cancel".
+    ops_id: Option<u64>,
     ops_failure: u64,
     /// Whether a file operation was running at the last Status Center change (the bin's icon is read again when this turns off).
     pub(super) ops_busy: bool,
@@ -433,8 +508,8 @@ impl DesktopView {
     }
 
     /// What both kinds of view start with: the picture cache, the link to the Status Center, and the channel the worker threads report on.
-    fn start(cx: &mut Context<Self>) -> (Entity<ImageCache>, mpsc::UnboundedSender<Msg>) {
-        let images = cx.new(ImageCache::new_foreground);
+    fn start(shared_images: Option<Entity<ImageCache>>, cx: &mut Context<Self>) -> (Entity<ImageCache>, mpsc::UnboundedSender<Msg>) {
+        let images = shared_images.unwrap_or_else(|| cx.new(ImageCache::new_foreground));
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         // the file operations the desktop starts report to the Status Center, whose button and flyout belong to main windows: this
         // view shows the running one and the failures in its own strip
@@ -454,7 +529,7 @@ impl DesktopView {
     }
 
     pub fn new(args: PreviewArgs, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (images, tx) = Self::start(cx);
+        let (images, tx) = Self::start(None, cx);
 
         // everything that can block (listing the folders, asking the shell where the Desktop is, reading the wallpaper, asking for the
         // localised names) happens on this thread; the shell's own questions go through `sta::call`
@@ -492,7 +567,7 @@ impl DesktopView {
     /// The view of one monitor's desktop in cover mode. Nothing is loaded here: the host read the folders, the layout file and the
     /// wallpaper once for all the monitors and hands them over; `window` is told by [`DesktopView::set_window`] once it exists.
     pub fn hosted(h: Hosted, cx: &mut Context<Self>) -> Self {
-        let (images, tx) = Self::start(cx);
+        let (images, tx) = Self::start(Some(h.images), cx);
         let mut v = Self::blank(images, tx, h.store, h.peers.clone(), Some(0), "wallcache", cx);
         v.load_note = h.note;
         v.backend = Some(h.backend);
@@ -562,11 +637,16 @@ impl DesktopView {
             wrap: HashMap::new(),
             halos: HashMap::new(),
             halos_wanted: Vec::new(),
+            glass: HashMap::new(),
+            glass_wanted: Vec::new(),
+            glass_inside: HashMap::new(),
+            inside_wanted: Vec::new(),
             halo_frame: 0,
             expanded: None,
             label_layout: HashMap::new(),
             touched: false,
             ops_line: None,
+            ops_id: None,
             ops_busy: false,
             ops_failure: 0,
             save_task: None,
@@ -692,7 +772,7 @@ impl DesktopView {
     pub fn monitors_changed(&mut self, infos: Vec<rf_win::desktop::monitors::MonitorInfo>, key: &str, cx: &mut Context<Self>) {
         let Some(b) = self.backend.clone() else { return };
         let Some(canvas) = infos.iter().position(|m| m.device_key == key) else { return };
-        let next = b.with_monitors(infos, canvas);
+        let next = b.with_monitors(infos, canvas, &self.store.get());
         let old_spec = b.specs.get(b.canvas);
         let new_spec = next.specs.get(next.canvas);
         let own_geometry_changed = match (old_spec, new_spec) {
@@ -979,8 +1059,10 @@ impl DesktopView {
         }
         self.wall_asked = None;
         self.wall_gen = self.wall_gen.wrapping_add(1);
-        if let Some(old) = self.wall.take() {
-            cx.defer(move |cx| cx.drop_image(old.image, None));
+        if let Some(old) = self.wall.take()
+            && let Some(image) = old.image
+        {
+            cx.defer(move |cx| cx.drop_image(image, None));
         }
     }
 
@@ -1038,13 +1120,19 @@ impl DesktopView {
                     if primary
                         && rendered.note.is_none()
                         && rf_win::shellhost::mode::detect() == rf_win::shellhost::ShellMode::Shell
-                        && let Some(rgb) = rf_win::desktop_colour::average(&rendered.bitmap.data)
+                        && let Some(rgb) = rendered
+                            .bitmap
+                            .as_deref()
+                            .map_or(Some((rendered.background.0, rendered.background.1, rendered.background.2)), |b| rf_win::desktop_colour::average(&b.data))
                         && let Some(dir) = crate::settings::app_dir()
                         && rf_win::desktop_colour::keep(&dir, rgb)
                     {
                         log::info!("desktop: the bare desktop's colour is the wallpaper's now ({})", rf_win::desktop_colour::format(rgb));
                     }
-                    let shadows = shadow.then(|| PictureShadows::new(LightGrid::new(&rendered.bitmap), areas));
+                    let shadows = shadow.then(|| {
+                        let grid = rendered.bitmap.as_deref().map_or_else(|| LightGrid::solid(rendered.background), LightGrid::new);
+                        PictureShadows::new(grid, areas)
+                    });
                     (rendered, shadows)
                 })
                 .await;
@@ -1055,12 +1143,11 @@ impl DesktopView {
                         // (a warning: a reporter's log keeps warnings only, and this line is the whole answer to "my desktop is black")
                         log::warn!("desktop wallpaper: {note}");
                     }
-                    if let Some(image) = to_render_image(&rendered.bitmap)
-                        && let Some(old) = v.wall.replace(WallImage { image, size: want, shadows })
-                    {
+                    let image = rendered.bitmap.as_deref().and_then(to_render_image);
+                    if let Some(old) = v.wall.replace(WallImage { image, background: rendered.background, size: want, shadows }) {
                         // the GPU atlas keeps an uploaded image until it is told to let go; the pieces of the old picture go with it
                         let pieces: Vec<_> = v.halos.extract_if(|k, _| k.place.is_some()).filter_map(|(_, h)| h.image).collect();
-                        cx.defer(move |cx| pieces.into_iter().chain([old.image]).for_each(|i| cx.drop_image(i, None)));
+                        cx.defer(move |cx| pieces.into_iter().chain(old.image).for_each(|i| cx.drop_image(i, None)));
                     }
                 } else if v.wall_asked.is_some()
                     && (v.wall_asked.is_some_and(|a| a != want && v.wall.as_ref().is_none_or(|w| w.size != a)) || v.wall_gen != gen_now)
@@ -1080,6 +1167,7 @@ impl DesktopView {
     fn on_ops(&mut self, ops: &Entity<crate::status_center::Ops>, cx: &mut Context<Self>) {
         let g = ops.read(cx).glance();
         let busy = g.running.is_some();
+        self.ops_id = ops.read(cx).newest_running().map(|r| r.0);
         self.ops_line = g.running.map(|(title, pct)| match pct {
             Some(p) => format!("{title} {}", crate::i18n::pct(p as f32)),
             None => title,
@@ -1203,6 +1291,158 @@ impl DesktopView {
         .detach();
     }
 
+    /// The picture of a plain folder, or of a shortcut to one, as HyperGlass, when the setting asks for it: `None` = this item is not drawn as glass, `Some(None)` = its
+    /// glass is being made. `at`: the icon's place on the canvas.
+    fn glass_for(&mut self, it: &DesktopItem, at: (i32, i32), frame: &Frame, cx: &mut Context<Self>) -> Option<Option<Arc<RenderImage>>> {
+        let link = !it.is_dir && std::path::Path::new(&it.name).extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+        if !(it.is_dir || link) || it.is_virtual() || !cx.global::<crate::settings::Settings>().hyperglass_icons {
+            return None;
+        }
+        // (a folder with its own icon, a theme's folder picture and an icon pack are the user's choice for this very picture)
+        let dir = self.backend.as_ref()?.dir_of(it.origin)?;
+        let path = dir.join(&it.name);
+        // (a shortcut has no folder attributes of its own; the folder it leads to is looked at by `glass_inside`)
+        if !self.images.update(cx, |c, cx| c.plain_folder(&path, it.modified_ms, if link { 0 } else { it.attrs }, cx)) {
+            return None;
+        }
+        let now = self.halo_frame;
+        let count = if frame.folder_thumbs && !it.cloud_placeholder { glass_icon::Shape::papers(frame.icon_px, self.map.window_scale) } else { 0 };
+        let of = InsideOf { link, modified_ms: it.modified_ms, count, side: frame.icon_px, refreshed: rf_win::thumbs::picture_generation(&dir, &it.name), path };
+        let inside = match self.glass_inside.entry(it.id.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                self.inside_wanted.push((it.id.clone(), of.clone()));
+                e.insert(GlassInside { asked: of.clone(), since: std::time::Instant::now(), reading: 0, papers: None, seen: now })
+            }
+        };
+        inside.seen = now;
+        if inside.asked != of {
+            inside.asked = of.clone();
+            self.inside_wanted.push((it.id.clone(), of));
+        }
+        let reading = inside.reading;
+        if reading == 0 && inside.since.elapsed() < GLASS_PATIENCE {
+            return Some(None);
+        }
+        // (a shortcut is a folder only once it was found to be one)
+        if link && inside.papers.is_none() {
+            return None;
+        }
+        let live = self.cover.is_some() && self.live_active;
+        // (the wallpaper is on its way: nothing for a moment, not a yellow folder that turns to glass)
+        if !live && self.wall.is_none() {
+            return Some(None);
+        }
+        let wall = self.wall.as_ref().filter(|_| !live).map(|w| (w.image.as_ref().map(|i| i.id), w.background));
+        let on_picture = |canvas: i32| (canvas as f32 * self.map.shown).round() as i32;
+        let place = GlassPlace {
+            wall: wall.and_then(|w| w.0),
+            colour: wall.filter(|w| w.0.is_none()).map(|w| w.1),
+            at: (on_picture(at.0), on_picture(at.1)),
+            side: frame.icon_px,
+            inside: reading,
+        };
+        let icon = self.glass.entry(it.id.clone()).or_insert_with(|| GlassIcon { have: None, asked: GlassPlace { side: 0, ..place.clone() }, seen: now });
+        icon.seen = now;
+        if icon.asked != place {
+            icon.asked = place.clone();
+            self.glass_wanted.push((it.id.clone(), place));
+        }
+        Some(icon.have.clone())
+    }
+
+    /// Reads the folders this frame was the first to ask for, one after the other on one worker, and forgets the ones that are gone.
+    fn look_inside(&mut self, cx: &mut Context<Self>) {
+        let now = self.halo_frame;
+        self.glass_inside.retain(|_, g| g.seen == now);
+        if self.inside_wanted.is_empty() {
+            return;
+        }
+        let wanted = std::mem::take(&mut self.inside_wanted);
+        cx.spawn(async move |this, cx| {
+            for (id, of) in wanted {
+                let (from, link) = (of.clone(), of.link);
+                let papers = cx.background_spawn(async move { glass_inside::look(&from.path, link, from.count, from.side) }).await;
+                let here = this.update(cx, |v, cx| {
+                    if let Some(g) = v.glass_inside.get_mut(&id).filter(|g| g.asked == of) {
+                        g.reading += 1;
+                        g.papers = papers.map(Arc::new);
+                        cx.notify();
+                    }
+                });
+                if here.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(GLASS_PATIENCE).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// Makes the glass folders this frame was the first to ask for, and lets go of the ones no item uses any more. Called before
+    /// `make_halos`, which ends the frame both count by.
+    fn make_glass(&mut self, cx: &mut Context<Self>) {
+        let now = self.halo_frame;
+        let gone: Vec<_> = self.glass.extract_if(|_, g| g.seen != now).filter_map(|(_, g)| g.have).collect();
+        if !gone.is_empty() {
+            cx.defer(move |cx| gone.into_iter().for_each(|i| cx.drop_image(i, None)));
+        }
+        if self.glass_wanted.is_empty() {
+            return;
+        }
+        let wanted: Vec<_> = std::mem::take(&mut self.glass_wanted)
+            .into_iter()
+            .map(|(id, place)| {
+                let papers = self.glass_inside.get(&id).and_then(|g| g.papers.clone()).unwrap_or_default();
+                (id, place, papers)
+            })
+            .collect();
+        let wall = self.wall.as_ref().and_then(|w| w.image.clone());
+        let scale = self.map.window_scale;
+        cx.spawn(async move |this, cx| {
+            let made = cx
+                .background_spawn(async move {
+                    let picture = wall.as_ref().and_then(|w| Some((w.id, w.as_bytes(0)?, w.size(0))));
+                    let mut shape: Option<(u32, glass_icon::Shape)> = None;
+                    let mut made = Vec::with_capacity(wanted.len());
+                    for (id, place, papers) in wanted {
+                        // (all the icons of a desktop have one size)
+                        if shape.as_ref().is_none_or(|(side, _)| *side != place.side) {
+                            shape = Some((place.side, glass_icon::Shape::new(place.side, scale)));
+                        }
+                        let Some((_, shape)) = &shape else { continue };
+                        let behind = match (picture.filter(|p| Some(p.0) == place.wall), place.colour) {
+                            (Some((_, data, size)), _) => Behind::Picture { data, width: size.width.0 as u32, height: size.height.0 as u32, at: place.at },
+                            (None, Some(colour)) => Behind::Colour(colour),
+                            (None, None) => Behind::Unseen,
+                        };
+                        if let Some(image) = to_render_image(&glass_icon::draw(shape, behind, &papers)) {
+                            made.push((id, place, image));
+                        }
+                    }
+                    made
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                let mut old = Vec::new();
+                for (id, place, image) in made {
+                    match v.glass.get_mut(&id) {
+                        // (moved again, or gone, while it was being made)
+                        Some(g) if g.asked == place => old.extend(g.have.replace(image)),
+                        _ => {}
+                    }
+                }
+                cx.defer(move |cx| old.into_iter().for_each(|i| cx.drop_image(i, None)));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The names that keep to their own cell in this frame, because the extra room of a one-line name would run into a neighbour's.
     fn crowded_names(&mut self, order: &[(usize, DesktopItem)], frame: &Frame, window: &Window) -> BTreeSet<ItemId> {
         let tl = frame.tl;
@@ -1265,7 +1505,7 @@ impl DesktopView {
                 self.images.update(cx, |c, cx| {
                     if thumbs && !it.cloud_placeholder {
                         // Even a small preview shows the same folder pictures. Fit the shell's answer on the worker.
-                        c.thumbnail_fit(&dir, &e, frame.tl.icon, px, cx)
+                        c.thumbnail_fit(&dir, &e, frame.tl.icon, px, cx).or_else(|| c.file_placeholder(&dir, &e, px, false, cx))
                     } else {
                         // The list's 32 px icon was stretched even at 100 % (a medium desktop icon is 48 px).
                         c.icon_sized(&dir, &e, px, cx)
@@ -1320,7 +1560,12 @@ impl DesktopView {
         let (icon_x, icon_y) = (tl.icon_at().0, bounds.icon_y);
         let icon_l = frame.icon_px as f32 / self.map.window_scale;
 
-        let image = self.icon_for(it, frame, cx);
+        let glass = self.glass_for(it, (bounds.rect.left + icon_x as i32, bounds.rect.top + icon_y as i32), frame, cx);
+        let waits_for_glass = matches!(glass, Some(None));
+        let image = match glass {
+            Some(image) => image,
+            None => self.icon_for(it, frame, cx),
+        };
         if let (true, Some(im)) = (ghost, &image) {
             // (a one-line name may stand out on both sides, as `one_line_w` lets it)
             let out = 2 * (tl.text_pad + tl.margin);
@@ -1340,6 +1585,8 @@ impl DesktopView {
         }
         let visual: AnyElement = match image {
             Some(im) => img(im).size(px(icon_l)).object_fit(ObjectFit::Contain).into_any_element(),
+            // (a moment without a picture, not a stand-in that flashes)
+            None if waits_for_glass => div().size(px(icon_l)).into_any_element(),
             None => {
                 crate::shell::timing::icon_pending(&it.name);
                 Self::fallback_icon(it, icon_l, p.dark)
@@ -1523,16 +1770,55 @@ impl DesktopView {
             (None, None, Some(l)) => (l.clone(), p.text_secondary),
             _ => return None,
         };
-        let (w, h) = self.map.shown_size();
+        let (w, _) = self.map.shown_size();
+        let work = self.backend.as_ref().and_then(|b| b.specs.get(b.canvas)).map(|s| s.work);
         Some(
             div()
                 .absolute()
                 .left(px(0.))
-                .top(px(h - 96.0))
+                .top(px(self.map.note_top(work)))
                 .w(px(w))
                 .flex()
                 .justify_center()
-                .child(div().px_3().py_1().rounded(px(6.)).bg(black(0.62)).text_xs().text_color(color).child(text))
+                .child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .rounded(px(6.))
+                        .bg(black(0.62))
+                        .text_xs()
+                        .text_color(color)
+                        .child(text)
+                        .children(self.ops_cancel(white(0.14), white(1.0)).filter(|_| self.notice.is_none())),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// "Cancel" beside the running operation (issue 9393): an operation started on the desktop is in no window's Status Center, so a
+    /// long one could not be stopped at all.
+    fn ops_cancel(&self, fill: Hsla, text: Hsla) -> Option<AnyElement> {
+        let id = self.ops_id?;
+        Some(
+            div()
+                .id("desktop-op-cancel")
+                .flex_shrink_0()
+                .px_2()
+                .rounded(px(4.))
+                .bg(fill)
+                .text_color(text)
+                .cursor_pointer()
+                // (a press on the desktop's empty place would begin a selection)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    if let Some(ops) = cx.try_global::<crate::status_center::OpsGlobal>().map(|g| g.0.clone()) {
+                        ops.update(cx, |o, cx| o.cancel_op(id, cx));
+                    }
+                })
+                .child(t!("İptal"))
                 .into_any_element(),
         )
     }
@@ -1573,7 +1859,7 @@ impl DesktopView {
             bar = bar.child(piece(n.clone(), p.danger));
         }
         if let Some(l) = &self.ops_line {
-            bar = bar.child(piece(l.clone(), p.accent));
+            bar = bar.child(piece(l.clone(), p.accent)).children(self.ops_cancel(p.divider, p.text));
         }
         if let Some(n) = &self.load_note {
             bar = bar.child(piece(n.clone(), p.text_secondary));
@@ -1602,8 +1888,11 @@ impl Render for DesktopView {
             cx.on_focus(&self.focus, window, |_, _, cx| cx.notify()).detach();
             cx.on_blur(&self.focus, window, |_, _, cx| cx.notify()).detach();
             cx.observe_window_activation(window, |this, window, cx| {
-                if !window.is_window_active() {
-                    this.cancel_pointer(cx);
+                if window.is_window_active() {
+                    // (the bin may have been emptied elsewhere meanwhile, as in the main window: issue 7819)
+                    crate::undo::forget_emptied(cx);
+                } else {
+                    this.on_window_deactivated(window, cx);
                 }
                 cx.notify();
             })
@@ -1661,12 +1950,12 @@ impl Render for DesktopView {
         };
 
         // the wallpaper, or the background colour until it is there (omitted while live wallpaper apps draw behind the transparent cover)
-        let bg = self.wall_src.as_ref().map_or(Rgb(32, 32, 32), |w| w.background);
+        let bg = self.wall.as_ref().map(|w| w.background).or(self.wall_src.as_ref().map(|w| w.background)).unwrap_or(Rgb(32, 32, 32));
         // Rounded corners, when the setting asks for them, with black behind them: all four, also where two monitors meet (the
         // user's choice). The radius is in logical px, so it looks the same on every monitor's scale. The bottom pixel row is not
         // this window's (`cover::geometry`); the black under the bottom corners there is `rf_win::desktop::cornerpatch`.
-        let wallpaper: Option<AnyElement> = (!live_wallpaper).then(|| match &self.wall {
-            Some(w) => img(w.image.clone()).absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).object_fit(ObjectFit::Fill).rounded(px(radius)).into_any_element(),
+        let wallpaper: Option<AnyElement> = (!live_wallpaper).then(|| match self.wall.as_ref().and_then(|w| w.image.as_ref()) {
+            Some(image) => img(image.clone()).absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).object_fit(ObjectFit::Fill).rounded(px(radius)).into_any_element(),
             None => div().absolute().left(px(0.)).top(px(0.)).w(px(sw)).h(px(sh)).bg(rgb_of(bg)).rounded(px(radius)).into_any_element(),
         });
         // the season's falling snow, over the wallpaper and under the icons; the time is the view's own clock, so the
@@ -1717,6 +2006,8 @@ impl Render for DesktopView {
             }
             crate::shell::timing::frame_done(order.len());
             self.update_label_shadows(cx);
+            self.look_inside(cx);
+            self.make_glass(cx);
             self.make_halos(cx);
             // where the grabbed icon would land, outlined, unless the pointer is over something that takes the files
             if let (Some(d), Some(g)) = (self.drag.as_ref(), self.grid.as_ref())
@@ -1926,8 +2217,35 @@ mod label_tests {
 
 #[cfg(test)]
 mod landing_tests {
-    use super::{BAND_FADE_MS, Landing, SNOW_FRAME, band_fade_left, band_radius, landing_progress, snow_next};
+    use super::{BAND_FADE_MS, Band, Landing, SNOW_FRAME, band_fade_left, band_radius, landing_progress, snow_next};
+    use std::collections::BTreeSet;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn moving_the_selection_box_to_the_same_canvas_point_does_nothing() {
+        let mut band = Band {
+            start: (10, 20),
+            cur: (10, 20),
+            base: BTreeSet::new(),
+            additive: false,
+            can_toggle_desktop: true,
+            moved: false,
+        };
+        assert!(!band.move_to((10, 20)), "the start point again needs no work");
+        assert!(!band.moved, "a move to the same point does not start a drag");
+
+        assert!(band.move_to((11, 20)), "a new point updates the box");
+        assert_eq!(band.cur, (11, 20));
+        assert!(!band.moved, "a 2 px box is not yet a drag");
+        assert!(!band.move_to((11, 20)), "repeating the current point needs no work");
+
+        assert!(band.move_to((12, 20)), "reaching 3 px marks the box as moved");
+        assert!(band.moved, "a 3 px box counts as a drag");
+        assert!(!band.move_to((12, 20)), "repeating the point after moving still does nothing");
+
+        assert!(band.move_to((10, 20)), "returning to the start still updates the box");
+        assert!(band.moved, "returning to the start keeps moved true so it is not a click");
+    }
 
     #[test]
     fn the_snow_keeps_its_pace_and_rests_after_a_slow_picture() {

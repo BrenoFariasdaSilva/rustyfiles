@@ -98,7 +98,7 @@ impl HashPanel {
         self._subs.clear();
 
         let (tx, mut rx) = mpsc::unbounded::<Ev>();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("rf-hash".into())
             .spawn(move || {
                 let last = std::cell::Cell::new(Instant::now() - Duration::from_secs(1));
@@ -120,8 +120,11 @@ impl HashPanel {
                     Err(e) => (Err(format!("{e:#}")), false),
                 };
                 let _ = tx.unbounded_send(Ev::Done(res, cancelled));
-            })
-            .ok();
+            });
+        if let Err(e) = spawned {
+            // no thread, no result will ever arrive: say so instead of running for ever
+            self.phase = Phase::Failed(format!("{e}"));
+        }
 
         self._task = Some(cx.spawn(async move |this, cx| {
             while let Some(first) = rx.next().await {
@@ -258,8 +261,7 @@ impl Render for HashPanel {
                         )
                         .child(div().w(px(36.)).text_xs().text_color(p.text_secondary).child(crate::i18n::pct(frac * 100.)))
                         .child(
-                            div()
-                                .id("hp-cancel")
+                            rf_ui::a11y::button(div().id("hp-cancel"), t!("İptal"))
                                 .px_2()
                                 .py_0p5()
                                 .rounded(theme::RADIUS_SM)
@@ -278,8 +280,7 @@ impl Render for HashPanel {
                         .child(format!("{} / {}", format::size(self.done), format::size(self.total))),
                 )
                 .into_any_element(),
-            Phase::Cancelled => div()
-                .id("hp-retry")
+            Phase::Cancelled => rf_ui::a11y::link(div().id("hp-retry"), t!("İptal edildi. Yeniden hesaplamak için tıklayın."))
                 .text_xs()
                 .text_color(p.text_secondary)
                 .child(t!("İptal edildi. Yeniden hesaplamak için tıklayın."))
@@ -323,8 +324,7 @@ impl Render for HashPanel {
                             .gap_1()
                             .child(div().flex_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(*algo))
                             .child(
-                                div()
-                                    .id(("hp-copy", i))
+                                rf_ui::a11y::menu_button(div().id(("hp-copy", i)), t!("Kopyala"), value.is_some())
                                     .size(px(24.))
                                     .flex()
                                     .items_center()

@@ -39,7 +39,7 @@ enum Ev {
     Progress(u64, u64, u64),
     Finished(u64, TransferResult),
     Code(String, String),
-    Paired(String),
+    Paired(String, bool),
     Visibility(Visibility),
     Status(NetStatus),
     /// A click on one of our toasts: its argument (`ferry:yes:<key>`, `ferry:no:<key>`, `ferry:show:<key>`, `ferry:open:<path>`).
@@ -68,8 +68,8 @@ impl NearbyListener for Listener {
     fn pairing_code(&self, peer: String, code: String) {
         let _ = self.0.unbounded_send(Ev::Code(peer, code));
     }
-    fn paired(&self, peer: String, _ok: bool) {
-        let _ = self.0.unbounded_send(Ev::Paired(peer));
+    fn paired(&self, peer: String, ok: bool) {
+        let _ = self.0.unbounded_send(Ev::Paired(peer, ok));
     }
     fn speed_measured(&self, peer: String, result: SpeedResult) {
         let _ = self.0.unbounded_send(Ev::Speed(peer, result));
@@ -102,6 +102,15 @@ impl Question {
             Question::Pair { peer, .. } => format!("pair-{peer}"),
         }
     }
+
+    /// Whether this question is asked in a toast, without making its key string to look it up:
+    /// the window asks this of every question on every frame it draws.
+    fn in_toast(&self, f: &Ferry) -> bool {
+        match self {
+            Question::Offer(o) => f.toast_offers.contains(&o.id),
+            Question::Pair { peer, .. } => f.toast_pairs.contains(peer),
+        }
+    }
 }
 
 /// What it was started with: a change of any of these starts it anew (the crate takes them once).
@@ -123,8 +132,12 @@ pub struct Ferry {
     /// The transfers coming in, with the name of the device they come from (for the toast when they arrive).
     incoming: HashMap<u64, String>,
     questions: Vec<Question>,
-    /// The questions asked in a toast (by key); the others are asked in the window.
-    in_toast: std::collections::HashSet<String>,
+    /// The questions asked in a toast, by offer id and by pairing peer; the others are asked in the window.
+    /// Kept apart so checking one does not remake its key string (see [`Question::in_toast`]).
+    toast_offers: std::collections::HashSet<u64>,
+    toast_pairs: std::collections::HashSet<String>,
+    /// The devices this PC's user said no to pairing with: that pairing's end is not a failure to tell them about.
+    declined: std::collections::HashSet<String>,
     window: Option<WindowHandle<QuestionView>>,
     events: Option<mpsc::UnboundedSender<Ev>>,
     /// Settings > Ferry is on screen: see [`page_seen`].
@@ -225,14 +238,38 @@ fn start(w: Started, cx: &mut App) {
     }
 }
 
+impl Ferry {
+    fn toast_insert(&mut self, q: &Question) {
+        match q {
+            Question::Offer(o) => { self.toast_offers.insert(o.id); }
+            Question::Pair { peer, .. } => { self.toast_pairs.insert(peer.clone()); }
+        }
+    }
+
+    /// Takes the question with this key out of the toasts. Whether it was in one.
+    fn toast_remove(&mut self, key: &str) -> bool {
+        if let Some(id) = key.strip_prefix("offer-").and_then(|n| n.parse::<u64>().ok()) {
+            self.toast_offers.remove(&id)
+        } else if let Some(peer) = key.strip_prefix("pair-") {
+            self.toast_pairs.remove(peer)
+        } else {
+            false
+        }
+    }
+}
+
 fn stop(cx: &mut App) {
     let f = cx.global_mut::<Ferry>();
     f.started = None;
     f.peers.clear();
     f.problem = None;
     f.questions.clear();
-    for key in f.in_toast.drain() {
-        rf_win::toast_post::remove(crate::installer::APP_ID, &key);
+    f.declined.clear();
+    for id in f.toast_offers.drain() {
+        rf_win::toast_post::remove(crate::installer::APP_ID, &format!("offer-{id}"));
+    }
+    for peer in f.toast_pairs.drain() {
+        rf_win::toast_post::remove(crate::installer::APP_ID, &format!("pair-{peer}"));
     }
     f.incoming.clear();
     f.viewing = None;
@@ -306,11 +343,15 @@ fn on_event(ev: Ev, cx: &mut App) {
             cx.refresh_windows();
         }
         Ev::Code(peer, code) => {
+            cx.global_mut::<Ferry>().declined.remove(&peer);
             let f = cx.global::<Ferry>();
             let name = f.peers.iter().find(|p| p.id == peer).map(|p| p.name.clone()).unwrap_or_else(|| peer.clone());
             ask(Question::Pair { peer, name, code }, cx);
         }
-        Ev::Paired(peer) => {
+        Ev::Paired(peer, ok) => {
+            if failure_to_tell(&mut cx.global_mut::<Ferry>().declined, &peer, ok) {
+                pairing_failed(&peer, cx);
+            }
             forget_question(&Question::Pair { peer, name: String::new(), code: String::new() }.key(), cx);
             // A pairing is over: no pairing question stays, whatever device it named (issue 394: the panel stayed on the screen
             // after a pairing that worked). Two pairings at once are not a thing a user does.
@@ -340,6 +381,20 @@ fn on_event(ev: Ev, cx: &mut App) {
             cx.refresh_windows();
         }
     }
+}
+
+/// Whether a pairing that ended is worth a word: it failed, and not because this PC's user said no.
+fn failure_to_tell(declined: &mut std::collections::HashSet<String>, peer: &str, ok: bool) -> bool {
+    let said_no = declined.remove(peer);
+    !ok && !said_no
+}
+
+/// A Status Center card for a pairing that failed (issue 5367: the question just went away, or never came, and nothing said why).
+fn pairing_failed(peer: &str, cx: &mut App) {
+    let f = cx.global::<Ferry>();
+    let name = f.peers.iter().find(|p| p.id == peer).map(|p| p.name.clone()).unwrap_or_else(|| peer.to_string());
+    let why = t!("Cihazlar eşleştirilemedi. Diğer cihazı kontrol edip yeniden deneyin.");
+    crate::status_center::start(cx, format!("{}: {name}", t!("Ferry ile eşleştirme")), move |_| Err(anyhow::anyhow!("{why}")));
 }
 
 /// A Status Center card for a transfer: its progress, its end, and its cancel button stopping the transfer.
@@ -411,10 +466,10 @@ fn ask(q: Question, cx: &mut App) {
     let toasted = toast_question(&q, cx);
     let f = cx.global_mut::<Ferry>();
     f.questions.retain(|x| x.key() != key);
-    f.questions.push(q);
     if toasted {
-        f.in_toast.insert(key.clone());
+        f.toast_insert(&q);
     }
+    f.questions.push(q);
     f.next_ask += 1;
     let this = f.next_ask;
     f.asked.insert(key.clone(), this);
@@ -442,7 +497,12 @@ fn answer(q: &Question, yes: bool, cx: &mut App) {
             track(cx, o.transfer, format!("{}: {}", t!("Ferry ile alınıyor"), o.from_name), Some(dest));
         }
         Question::Offer(o) => n.reject(o.id),
-        Question::Pair { peer, .. } => n.confirm_pairing(peer.clone(), yes),
+        Question::Pair { peer, .. } => {
+            if !yes {
+                cx.global_mut::<Ferry>().declined.insert(peer.clone());
+            }
+            n.confirm_pairing(peer.clone(), yes);
+        }
     }
 }
 
@@ -454,7 +514,7 @@ fn forget_question(key: &str, cx: &mut App) {
     let f = cx.global_mut::<Ferry>();
     f.questions.retain(|x| x.key() != key);
     f.asked.remove(key);
-    if f.in_toast.remove(key) {
+    if f.toast_remove(key) {
         rf_win::toast_post::remove(crate::installer::APP_ID, key);
     }
     sync_window(cx);
@@ -535,7 +595,7 @@ fn on_toast(arg: &str, cx: &mut App) {
         }
         // a click on the question's toast itself: it goes away, so the question moves to the window
         "show" => {
-            cx.global_mut::<Ferry>().in_toast.remove(rest);
+            cx.global_mut::<Ferry>().toast_remove(rest);
             sync_window(cx);
         }
         "open" => {
@@ -597,24 +657,26 @@ fn arrived(transfer: u64, from: String, paths: Vec<String>, cx: &mut App) {
 
 /// Marks a received file, or every file in a received folder (links are not followed).
 fn mark_tree(path: &std::path::Path, from: &str) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
-    if meta.is_dir() {
-        if let Ok(rd) = std::fs::read_dir(path) {
-            for e in rd.flatten() {
-                mark_tree(&e.path(), from);
+    // its own stack: a received folder nested thousands deep must not overflow the thread's
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&path) {
+                stack.extend(rd.flatten().map(|e| e.path()));
             }
+        } else if meta.is_file()
+            && let Err(e) = rf_win::fileinfo::mark_downloaded(&path, from)
+        {
+            log::info!("ferry: cannot mark {}: {e}", path.display());
         }
-    } else if meta.is_file()
-        && let Err(e) = rf_win::fileinfo::mark_downloaded(path, from)
-    {
-        log::info!("ferry: cannot mark {}: {e}", path.display());
     }
 }
 
 /// The question window: open while a question is asked in it (not in a toast), closed when none is, redrawn when they change.
 fn sync_window(cx: &mut App) {
     let Some(f) = cx.try_global::<Ferry>() else { return };
-    let empty = f.questions.iter().all(|q| f.in_toast.contains(&q.key()));
+    let empty = f.questions.iter().all(|q| q.in_toast(f));
     let window = f.window;
     // (an answer comes from a click IN the window, while the window is busy and cannot be updated: the update failed, the handle
     // was dropped all the same, and the empty window stayed on the screen with nothing to close it, issue 394; so it is done next)
@@ -709,7 +771,7 @@ impl Render for QuestionView {
         // (the questions asked in a toast are not asked here too)
         let questions: Vec<Question> = cx
             .try_global::<Ferry>()
-            .map(|f| f.questions.iter().filter(|q| !f.in_toast.contains(&q.key())).cloned().collect())
+            .map(|f| f.questions.iter().filter(|q| !q.in_toast(f)).cloned().collect())
             .unwrap_or_default();
         let Some(q) = questions.first().cloned() else {
             // nothing left to ask: the window goes, whatever lost it (it stayed on the screen, empty, issue 394)
@@ -736,8 +798,7 @@ impl Render for QuestionView {
                     .children((waiting > 0).then(|| div().ml_auto().text_xs().text_color(p.text_secondary).child(format!("+{waiting}"))))
                     // (it can always be closed: as its "no", issue 394)
                     .child(
-                        div()
-                            .id("ferry-close")
+                        rf_ui::a11y::button(div().id("ferry-close"), t!("Kapat"))
                             .when(waiting == 0, |d| d.ml_auto())
                             .size(px(24.))
                             .flex()
@@ -794,8 +855,7 @@ impl Render for QuestionView {
 }
 
 fn primary(id: &'static str, p: &Palette, label: &str, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), label.to_string())
         .h(px(32.))
         .px_4()
         .flex()
@@ -1170,15 +1230,19 @@ fn watch_link(cx: &mut App) {
 
 fn pair(peer_id: String, cx: &mut App) {
     let Some(n) = cx.global::<Ferry>().nearby.clone() else { return };
-    if let Err(e) = n.pair(peer_id) {
+    // a new try: its failure is told even after an earlier no
+    cx.global_mut::<Ferry>().declined.remove(&peer_id);
+    if let Err(e) = n.pair(peer_id.clone()) {
+        // the device went away before the click: no pairing starts, so none would end and say so
         log::warn!("ferry: cannot pair: {e}");
+        pairing_failed(&peer_id, cx);
     }
 }
 
 #[cfg(test)]
 mod tests {
     // (not `super::*`: gpui's own `test` attribute would come in with it)
-    use super::{Question, failure_text, texts};
+    use super::{Question, failure_text, failure_to_tell, texts};
     use rf_nearby::Offer;
 
     fn offer(trusted: bool, names: &[&str]) -> Offer {
@@ -1212,6 +1276,15 @@ mod tests {
         let (_, _, code, _, _) = texts(&q);
         assert_eq!(code.as_deref(), Some("012 345"));
         assert_eq!(q.key(), "pair-p");
+    }
+
+    #[test]
+    fn only_a_pairing_this_pc_did_not_refuse_is_said_to_have_failed() {
+        let mut declined = std::collections::HashSet::from(["mac".to_string()]);
+        assert!(!failure_to_tell(&mut declined, "mac", false), "this PC said no");
+        assert!(failure_to_tell(&mut declined, "mac", false), "the no counted once");
+        assert!(failure_to_tell(&mut declined, "phone", false));
+        assert!(!failure_to_tell(&mut declined, "phone", true), "a pairing that worked");
     }
 
     #[test]

@@ -36,12 +36,12 @@ impl Workspace {
         }
         let list: Vec<SidebarGroup> = s.sidebar_groups.clone();
         let names = s.pinned_names.clone();
+        let opens_on_hover = s.sidebar_rail_opens_on_hover;
         let mut active_shown = false;
         let count = list.len();
         for (gi, g) in list.into_iter().enumerate() {
             col = col.child(self.group_heading(gi, count, &g, rail, rail_peek, p, cx));
-            // folded, its rows are not made at all (as the other sections'); not on the rail, which has no heading to open them with
-            if g.folded && !rail {
+            if sidebar_section_folded(rail, opens_on_hover, g.folded) {
                 continue;
             }
             let named: Vec<(String, &Path)> = g.folders.iter().map(|f| (crate::places::group_folder_title(f, &names), f.as_path())).collect();
@@ -75,8 +75,7 @@ impl Workspace {
         let group_id: SharedString = format!("sb-grp-h-{gi}").into();
         let (drop_bg, accent, hover_text) = (p.selection, p.accent, p.text_secondary);
         let button = |id: &'static str, icon: L, tip: &'static str| {
-            div()
-                .id((id, gi))
+            rf_ui::a11y::button(div().id((id, gi)), tip)
                 .size(px(20.))
                 .flex()
                 .flex_shrink_0()

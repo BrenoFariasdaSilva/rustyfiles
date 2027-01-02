@@ -83,8 +83,12 @@ fn find_sequence(d: &[u8]) -> Option<Sequence> {
 
 impl Mpeg2Decoder {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_movie(path, &crate::container::read(&mut File::open(path)?)?)
+    }
+
+    /// [`Self::open`] with the file's index read already (`movie` read from `path`).
+    pub fn open_movie(path: &Path, movie: &crate::mp4::Movie) -> Result<Self> {
         let mut file = File::open(path)?;
-        let movie = crate::container::read(&mut file)?;
         let track = movie.video().ok_or(Error::Invalid("no video track"))?.clone();
         if &track.fourcc != b"mpg2" && &track.fourcc != b"mpg1" {
             return Err(Error::Unsupported("not an MPEG-1 / MPEG-2 video track"));

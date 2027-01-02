@@ -11,6 +11,7 @@
 //! A missing text falls back to English, then to the Turkish source.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{LazyLock, OnceLock};
 
@@ -78,11 +79,17 @@ impl Lang {
     /// languages are included as opt-in choices now that GPUI draws RTL glyph runs right to left
     /// (issue 2481, discussion 4246); the layout itself is still left to right.
     pub fn all() -> Vec<Lang> {
-        let mut v = vec![Lang::Tr, Lang::En];
-        let mut others: Vec<Lang> = (0..LOCALE_CODES.len() as u16).map(Lang::Other).collect();
-        others.sort_by_key(|l| l.native_name().to_lowercase());
-        v.extend(others);
-        v
+        // The list never changes during a run, but the language page asks for it on every
+        // render, and sorting it lowercases every native name again each time.
+        static ALL: OnceLock<Vec<Lang>> = OnceLock::new();
+        ALL.get_or_init(|| {
+            let mut v = vec![Lang::Tr, Lang::En];
+            let mut others: Vec<Lang> = (0..LOCALE_CODES.len() as u16).map(Lang::Other).collect();
+            others.sort_by_key(|l| l.native_name().to_lowercase());
+            v.extend(others);
+            v
+        })
+        .clone()
     }
 }
 
@@ -326,7 +333,66 @@ pub fn is_tr() -> bool {
     active() == Lang::Tr
 }
 
-static EN: LazyLock<HashMap<&'static str, &'static str>> =
+/// A small multiply-xor hasher for the English table. Its keys are the program's own static
+/// texts, looked up for every label of every frame, so the default hasher's resistance to
+/// crafted keys buys nothing here and its cost is paid on every lookup.
+#[derive(Default)]
+struct FastHasher {
+    hash: u64,
+}
+
+impl FastHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add(u64::from_le_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add(u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.add(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.add(n as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
+
+#[derive(Default)]
+struct FastBuildHasher;
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher::default()
+    }
+}
+
+static EN: LazyLock<HashMap<&'static str, &'static str, FastBuildHasher>> =
     LazyLock::new(|| crate::i18n_en::EN.iter().copied().collect());
 
 /// Compact unpacked locale table: one contiguous text allocation plus a sorted index.
@@ -376,13 +442,14 @@ fn unpack(code: &str, packed: &[u8]) -> LocaleTable {
         return LocaleTable::empty();
     }
     let (ids, _) = LOCALE_DATA[..LOCALE_IDS * 4].as_chunks::<4>();
-    if text.split('\0').count() != ids.len() {
+    let parts: Vec<&str> = text.split('\0').collect();
+    if parts.len() != ids.len() {
         log::warn!("i18n: {code} has another number of texts than ids");
         return LocaleTable::empty();
     }
     let mut entries = Vec::with_capacity(ids.len());
     let mut off = 0usize;
-    for (id, one) in ids.iter().zip(text.split('\0')) {
+    for (id, one) in ids.iter().zip(parts) {
         if one != "\u{1}" {
             let Ok(len) = u16::try_from(one.len()) else {
                 log::warn!("i18n: {code} has a text that is too long");
@@ -409,14 +476,17 @@ fn table(i: u16) -> Option<&'static LocaleTable> {
 /// finds things by the names people read in English issues, notes and changelogs (issue 381). `None` for English itself and for a
 /// text no table has. A table per language from shown text to English, made once.
 pub fn english_of(shown: &str) -> Option<&'static str> {
-    static MAPS: LazyLock<parking_lot::Mutex<HashMap<u16, &'static HashMap<&'static str, &'static str>>>> =
-        LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
-    let (lang, i) = match active() {
+    // One cell per language (the last is Turkish), so after the first build a lookup
+    // takes no lock. Settings search asks this for every title and description it indexes.
+    static MAPS: LazyLock<Vec<OnceLock<HashMap<&'static str, &'static str>>>> =
+        LazyLock::new(|| (0..=LOCALE_CODES.len()).map(|_| OnceLock::new()).collect());
+    let (slot, i) = match active() {
         Lang::En => return None,
-        Lang::Tr | Lang::System => (u16::MAX, None),
-        Lang::Other(i) => (i, Some(i)),
+        Lang::Tr | Lang::System => (LOCALE_CODES.len(), None),
+        Lang::Other(i) if (i as usize) < LOCALE_CODES.len() => (i as usize, Some(i)),
+        Lang::Other(_) => return None,
     };
-    let map = *MAPS.lock().entry(lang).or_insert_with(|| {
+    let map = MAPS[slot].get_or_init(|| {
         let mut m: HashMap<&'static str, &'static str> = HashMap::with_capacity(EN.len());
         for (&tr, &en) in EN.iter() {
             let local = match i {
@@ -425,7 +495,7 @@ pub fn english_of(shown: &str) -> Option<&'static str> {
             };
             m.entry(local).or_insert(en);
         }
-        Box::leak(Box::new(m))
+        m
     });
     map.get(shown).copied().filter(|en| *en != shown)
 }
@@ -433,6 +503,12 @@ pub fn english_of(shown: &str) -> Option<&'static str> {
 /// The id of a key: FNV-1a 32 over its UTF-8 bytes (same as the tools in scripts/).
 pub fn key_id(key: &str) -> u32 {
     key.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
+/// The id of an English-keyed text ("en:<en>"), hashed from its two parts so `tx` does not
+/// build a string on every frame just to hash it. The id is the same as `key_id` of the joined text.
+fn en_key_id(en: &str) -> u32 {
+    "en:".bytes().chain(en.bytes()).fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
 }
 
 /// Looks `key` up in the active non-Turkish language (None when missing).
@@ -480,7 +556,7 @@ pub fn tx(tr: &'static str, en: &'static str) -> &'static str {
     match active() {
         Lang::Tr | Lang::System => tr,
         Lang::En => en,
-        Lang::Other(i) => table(i).and_then(|t| t.get(key_id(&format!("en:{en}")))).unwrap_or(en),
+        Lang::Other(i) => table(i).and_then(|t| t.get(en_key_id(en))).unwrap_or(en),
     }
 }
 
@@ -508,9 +584,19 @@ pub fn td(s: &str) -> String {
     // "<what>: <why>", each part on its own: an FTP error is "InternetConnect: zaman aşımı", whose first part is a name and whose
     // second is listed (issue 376: the reason stayed Turkish in the English interface)
     if s.contains(": ") {
-        let parts: Vec<&str> = s.split(": ").collect();
-        if parts.iter().any(|p| lookup(p).is_some()) {
-            return parts.iter().map(|p| lookup(p).unwrap_or(p)).collect::<Vec<_>>().join(": ");
+        let mut any = false;
+        let parts: Vec<&str> = s
+            .split(": ")
+            .map(|p| match lookup(p) {
+                Some(t) => {
+                    any = true;
+                    t
+                }
+                None => p,
+            })
+            .collect();
+        if any {
+            return parts.join(": ");
         }
     }
     s.to_string()
@@ -526,10 +612,42 @@ fn template(key: &str) -> Option<&'static str> {
 
 /// Percentage in the UI language's order: Turkish "%53", English "53%", French "53 %".
 pub fn pct(v: f32) -> String {
-    let v = format!("{v:.0}");
+    use std::fmt::Write as _;
     match active() {
-        Lang::Tr | Lang::System => format!("%{v}"),
-        _ => template("@percent").unwrap_or("{v}%").replace("{v}", &v),
+        Lang::Tr | Lang::System => {
+            let mut out = String::with_capacity(8);
+            let _ = write!(out, "%{v:.0}");
+            out
+        }
+        _ => {
+            let template = template("@percent").unwrap_or("{v}%");
+            match template.find("{v}") {
+                Some(at) => {
+                    let mut out = String::with_capacity(template.len() + 8);
+                    out.push_str(&template[..at]);
+                    let _ = write!(out, "{v:.0}");
+                    out.push_str(&template[at + 3..]);
+                    out
+                }
+                None => template.to_string(),
+            }
+        }
+    }
+}
+
+/// A counted text with its number written straight in, instead of formatting the
+/// number into its own string and then replacing the marker with it.
+fn fill_count(template: &str, n: usize) -> String {
+    use std::fmt::Write as _;
+    match template.find("{n}") {
+        Some(at) => {
+            let mut out = String::with_capacity(template.len() + 10);
+            out.push_str(&template[..at]);
+            let _ = write!(out, "{n}");
+            out.push_str(&template[at + 3..]);
+            out
+        }
+        None => template.to_string(),
     }
 }
 
@@ -544,34 +662,59 @@ fn takes_singular(code: &str, n: usize) -> bool {
     }
 }
 
-fn counted(n: usize, tr: &str, one: &str, other: &str, en_one: &str, en_other: &str) -> String {
+/// Does `n` take the "few" text in this language (Unicode CLDR's plural rules)? Russian says "2 элемента" and "22 элемента" but
+/// "5 элементов" and "12 элементов", Polish "2 elementy" but "5 elementów", Czech "2 položky" but "5 položek". With only a singular
+/// and a plural text, Russian showed "22 элементов".
+fn takes_few(code: &str, n: usize) -> bool {
+    match code {
+        "ru-RU" | "uk-UA" | "be-BY" | "hr-HR" | "sr-Cyrl" | "pl-PL" => (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)),
+        "lt-LT" => (2..=9).contains(&(n % 10)) && !(11..=19).contains(&(n % 100)),
+        "cs-CZ" | "sk-SK" => (2..=4).contains(&n),
+        _ => false,
+    }
+}
+
+/// The template `n` takes among a counted text's `[one, few, other]` keys in the language `code`, looked up with `template`. A
+/// language whose locale has no "few" text yet keeps its plural one, as before. Pure.
+fn counted_template(code: &str, n: usize, keys: [&str; 3], template: impl Fn(&str) -> Option<&'static str>) -> Option<&'static str> {
+    let [one, few, other] = keys;
+    if takes_singular(code, n) {
+        template(one)
+    } else if takes_few(code, n) {
+        template(few).or_else(|| template(other))
+    } else {
+        template(other)
+    }
+}
+
+fn counted(n: usize, tr: &str, keys: [&str; 3], en_one: &str, en_other: &str) -> String {
     match active() {
-        Lang::Tr | Lang::System => tr.replace("{n}", &n.to_string()),
+        Lang::Tr | Lang::System => fill_count(tr, n),
         lang => {
             let fallback = if n == 1 { en_one } else { en_other };
-            template(if takes_singular(lang.code(), n) { one } else { other }).unwrap_or(fallback).replace("{n}", &n.to_string())
+            fill_count(counted_template(lang.code(), n, keys, template).unwrap_or(fallback), n)
         }
     }
 }
 
 /// "1 öğe" / "5 öğe" (Tr), "1 item" / "5 items" (En).
 pub fn items(n: usize) -> String {
-    counted(n, "{n} öğe", "@items_one", "@items_other", "{n} item", "{n} items")
+    counted(n, "{n} öğe", ["@items_one", "@items_few", "@items_other"], "{n} item", "{n} items")
 }
 
 /// "3 öğe seçildi" / "3 items selected".
 pub fn items_selected(n: usize) -> String {
-    counted(n, "{n} öğe seçildi", "@selected_one", "@selected_other", "{n} item selected", "{n} items selected")
+    counted(n, "{n} öğe seçildi", ["@selected_one", "@selected_few", "@selected_other"], "{n} item selected", "{n} items selected")
 }
 
 /// "4 klasör" / "4 folders".
 pub fn folders(n: usize) -> String {
-    counted(n, "{n} klasör", "@folders_one", "@folders_other", "{n} folder", "{n} folders")
+    counted(n, "{n} klasör", ["@folders_one", "@folders_few", "@folders_other"], "{n} folder", "{n} folders")
 }
 
 /// "24 dosya" / "24 files".
 pub fn files(n: usize) -> String {
-    counted(n, "{n} dosya", "@files_one", "@files_other", "{n} file", "{n} files")
+    counted(n, "{n} dosya", ["@files_one", "@files_few", "@files_other"], "{n} file", "{n} files")
 }
 
 #[macro_export]
@@ -622,6 +765,7 @@ mod tests {
     fn ids_match_the_tools() {
         // python: fnv1a32("Aranacak metin") in scripts → 29b4f21c
         assert_eq!(format!("{:08x}", key_id("Aranacak metin")), "29b4f21c");
+        assert_eq!(en_key_id("Light"), key_id("en:Light"));
     }
 
     #[test]
@@ -853,7 +997,7 @@ mod tests {
         // the singular text is shown with other numbers too, so the number has to be in it in every language
         for i in 0..LOCALE_CODES.len() as u16 {
             set(Lang::Other(i));
-            for key in ["@items_one", "@selected_one"] {
+            for key in ["@items_one", "@selected_one", "@items_few", "@selected_few", "@folders_few", "@files_few"] {
                 assert!(template(key).is_none_or(|s| s.contains("{n}")), "{} {key}", LOCALE_CODES[i as usize]);
             }
         }
@@ -867,5 +1011,48 @@ mod tests {
             relative_words(rf_core::format::Relative::Minute, 5),
             "{n} dakika önce"
         );
+    }
+
+    /// The "few" form: 2 to 4 and 22 to 24 but not 12 to 14 in Russian and Polish, 2 to 4 alone in Czech, none in German.
+    #[test]
+    fn two_to_four_take_the_few_form_where_a_language_has_one() {
+        for (code, n, few) in [
+            ("ru-RU", 2, true),
+            ("ru-RU", 4, true),
+            ("ru-RU", 5, false),
+            ("ru-RU", 12, false),
+            ("ru-RU", 14, false),
+            ("ru-RU", 22, true),
+            ("ru-RU", 104, true),
+            ("ru-RU", 111, false),
+            ("pl-PL", 23, true),
+            ("pl-PL", 13, false),
+            ("lt-LT", 9, true),
+            ("lt-LT", 15, false),
+            ("cs-CZ", 3, true),
+            ("cs-CZ", 23, false),
+            ("de-DE", 3, false),
+            ("fr-FR", 3, false),
+        ] {
+            assert_eq!(takes_few(code, n), few, "{code} {n}");
+        }
+    }
+
+    /// A language picks its "few" text when it has one and keeps its plural text when it has none; one and other stay as they were.
+    #[test]
+    fn a_language_without_its_few_text_keeps_the_plural_one() {
+        let keys = ["@items_one", "@items_few", "@items_other"];
+        let full = |key: &str| match key {
+            "@items_one" => Some("{n} элемент"),
+            "@items_few" => Some("{n} элемента"),
+            "@items_other" => Some("{n} элементов"),
+            _ => None,
+        };
+        let no_few = |key: &str| if key == "@items_few" { None } else { full(key) };
+        assert_eq!(counted_template("ru-RU", 22, keys, full), Some("{n} элемента"));
+        assert_eq!(counted_template("ru-RU", 21, keys, full), Some("{n} элемент"));
+        assert_eq!(counted_template("ru-RU", 25, keys, full), Some("{n} элементов"));
+        assert_eq!(counted_template("ru-RU", 22, keys, no_few), Some("{n} элементов"));
+        assert_eq!(counted_template("de-DE", 3, keys, full), Some("{n} элементов"), "German has no few form");
     }
 }

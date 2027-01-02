@@ -80,8 +80,12 @@ fn vui_of(track: &Track, h: &Header) -> crate::hevc::Vui {
 
 impl Vp9Decoder {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_movie(path, &crate::container::read(&mut File::open(path)?)?)
+    }
+
+    /// [`Self::open`] with the file's index read already (`movie` read from `path`).
+    pub fn open_movie(path: &Path, movie: &crate::mp4::Movie) -> Result<Self> {
         let mut file = File::open(path)?;
-        let movie = crate::container::read(&mut file)?;
         let track = movie.video().ok_or(Error::Invalid("no video track"))?.clone();
         if !matches!(track.codec, Codec::Vp9 { .. }) {
             return Err(Error::Unsupported("not a VP9 track"));

@@ -66,7 +66,7 @@ fn main() {
     let total: usize = items.iter().map(|&(_, _, b)| thumbcache::charge(b)).sum();
     let mut gone = 0;
     time("eviction plan, 100 000 tracked, 64 MB budget", &mut || {
-        gone = thumbcache::eviction_victims(&items, total, thumbcache::budget_bytes(None)).len();
+        gone = thumbcache::eviction_victims(items.clone(), total, thumbcache::budget_bytes(None)).len();
     });
     println!("pictures dropped: {gone} of {N}");
 }

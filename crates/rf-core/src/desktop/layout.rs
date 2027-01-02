@@ -156,6 +156,9 @@ struct Board<'a> {
     grids: Vec<Grid>,
     order: Vec<usize>,
     taken: Vec<HashSet<Cell>>,
+    /// Where the first free cell on each monitor can start being looked for: taken cells only grow while a board lives, so
+    /// every cell before this is taken for good. Without it, placing each fresh icon re-tested every taken cell before it.
+    next_free: Vec<usize>,
     exact: Vec<HashSet<(Cell, i32, i32)>>,
     align: bool,
     placed: &'a mut BTreeMap<ItemId, Placement>,
@@ -171,13 +174,30 @@ impl Board<'_> {
         self.exact[m].insert((c, dx, dy));
         self.placed.insert(id.clone(), Placement { monitor: m, cell: c, dx, dy });
     }
-    /// First free cell on `m`, else on the other monitors in order.
-    fn put_first_free(&mut self, id: &ItemId, prefer: Option<usize>) -> bool {
-        let mut tries: Vec<usize> = prefer.into_iter().collect();
-        tries.extend(self.order.iter().copied().filter(|m| Some(*m) != prefer));
-        for m in tries {
-            if let Some(c) = self.grids[m].first_free(&self.taken[m]) {
+    /// The first free cell on `m`, if it has one.
+    fn put_first_on(&mut self, id: &ItemId, m: usize) -> bool {
+        match self.grids[m].first_free_from(&self.taken[m], self.next_free[m]) {
+            Some((c, i)) => {
+                self.next_free[m] = i + 1;
                 self.put(id, m, c, 0, 0);
+                true
+            }
+            None => {
+                self.next_free[m] = self.grids[m].len();
+                false
+            }
+        }
+    }
+    /// First free cell on the preferred monitor, else on the other monitors in order.
+    fn put_first_free(&mut self, id: &ItemId, prefer: Option<usize>) -> bool {
+        if let Some(m) = prefer
+            && self.put_first_on(id, m)
+        {
+            return true;
+        }
+        for i in 0..self.order.len() {
+            let m = self.order[i];
+            if Some(m) != prefer && self.put_first_on(id, m) {
                 return true;
             }
         }
@@ -207,20 +227,49 @@ fn recent(now_ms: i64, gone_ms: i64) -> bool {
     now_ms.saturating_sub(gone_ms) <= REMOVED_GRACE_MS
 }
 
+/// The stored layout to start a monitor from: (layout, was it another resolution's). Borrowed: a layout holds a map of every
+/// item, removed item and provisional item, and resolve used to clone each monitor's layout to read it, clone it again to
+/// compare against, and clone it a third time to write back from.
+fn source_layout<'a>(layouts: &'a BTreeMap<String, BTreeMap<String, MonitorLayout>>, m: &MonitorSpec) -> Option<(&'a MonitorLayout, bool)> {
+    let by_key = layouts.get(&m.device)?;
+    let key = m.layout_key();
+    if let Some(l) = by_key.get(&key) {
+        return Some((l, false));
+    }
+    let area = m.size.w as i64 * m.size.h as i64;
+    by_key
+        .iter()
+        .filter_map(|(k, l)| parse_layout_key(k).map(|(w, h, p)| ((w as i64 * h as i64 - area).abs(), (p as i64 - m.scale_percent as i64).abs(), k, l)))
+        .min_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)))
+        .map(|(_, _, _, l)| (l, true))
+}
+
 impl Store {
-    /// The stored layout to start a monitor from: (layout, was it another resolution's).
-    fn source_layout(&self, m: &MonitorSpec) -> Option<(MonitorLayout, bool)> {
-        let by_key = self.layouts.get(&m.device)?;
-        let key = m.layout_key();
-        if let Some(l) = by_key.get(&key) {
-            return Some((l.clone(), false));
+    /// Right after a sign-in Windows may not know a monitor's device path yet, and the monitor is listed under its adapter's name
+    /// (`\\.\DISPLAY1`). Its layout was not found then: the icons stood in the order of their names until the real path came some
+    /// seconds later. Such a monitor takes the path of a stored layout of the same size and scale whose monitor is not in the list, the
+    /// one used last when there are several. A monitor that never gets a path keeps the layout under its adapter's name for as long as
+    /// that one is the newer.
+    pub fn name_monitors(&self, monitors: &mut [MonitorSpec]) {
+        let newest = |device: &str, key: &str| self.layouts.get(device).and_then(|k| k.get(key)).and_then(|l| l.items.values().map(|s| s.at).max());
+        for i in 0..monitors.len() {
+            if !monitors[i].device.starts_with(r"\\.\") {
+                continue;
+            }
+            let key = monitors[i].layout_key();
+            let own = newest(&monitors[i].device, &key);
+            let known = self
+                .layouts
+                .keys()
+                .filter(|d| d.starts_with(r"\\?\") && !monitors.iter().any(|m| m.device == **d))
+                .filter_map(|d| newest(d, &key).map(|at| (at, d)))
+                .max()
+                .filter(|(at, _)| own.is_none_or(|o| *at >= o))
+                .map(|(_, d)| d.clone());
+            if let Some(d) = known {
+                monitors[i].device = d;
+            }
         }
-        let area = m.size.w as i64 * m.size.h as i64;
-        by_key
-            .iter()
-            .filter_map(|(k, l)| parse_layout_key(k).map(|(w, h, p)| ((w as i64 * h as i64 - area).abs(), (p as i64 - m.scale_percent as i64).abs(), k, l)))
-            .min_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)))
-            .map(|(_, _, _, l)| (l.clone(), true))
     }
 
     /// Gives every item in the listing's `shown` a cell. `shown` is in the order new items are placed in (for a first start: the sort
@@ -239,7 +288,7 @@ impl Store {
         let n = monitors.len();
         let align = self.align_to_grid;
         let mut placed = BTreeMap::new();
-        let mut board = Board { grids, order: order.clone(), taken: vec![HashSet::new(); n], exact: vec![HashSet::new(); n], align, placed: &mut placed };
+        let mut board = Board { grids, order: order.clone(), taken: vec![HashSet::new(); n], next_free: vec![0; n], exact: vec![HashSet::new(); n], align, placed: &mut placed };
 
         if self.auto_arrange {
             for id in items {
@@ -252,11 +301,13 @@ impl Store {
             return out;
         }
 
+        // Taken out for the pass so the stored layouts can be borrowed while the new ones are built; put back at the end.
+        let mut layouts = std::mem::take(&mut self.layouts);
         let shown: HashSet<&str> = items.iter().map(|i| i.as_str()).collect();
         let kept: HashSet<&str> = shown.iter().copied().chain(listing.kept.iter().map(|i| i.as_str())).collect();
 
         // 1. the starting layouts
-        let sources: Vec<Option<(MonitorLayout, bool)>> = monitors.iter().map(|m| self.source_layout(m)).collect();
+        let sources: Vec<Option<(&MonitorLayout, bool)>> = monitors.iter().map(|m| source_layout(&layouts, m)).collect();
         for (i, s) in sources.iter().enumerate() {
             if matches!(s, Some((_, true))) {
                 out.inherited.push(i);
@@ -333,8 +384,7 @@ impl Store {
         // newcomers whose claim lives on a monitor that is not connected: the monitor may only be asleep, so what they get now is
         // provisional and the claim stays where it is
         let connected: HashSet<&str> = monitors.iter().map(|m| m.device.as_str()).collect();
-        let away: HashSet<&str> = self
-            .layouts
+        let away: HashSet<&str> = layouts
             .iter()
             .filter(|(device, _)| !connected.contains(device.as_str()))
             .flat_map(|(_, by_key)| by_key.values())
@@ -410,10 +460,15 @@ impl Store {
         // 6. write back: the exact layout of every connected monitor. A stored claim is carried over as it is, whatever happened to the
         //    item on the screen; only new and restored items get a claim now.
         let mut changed = false;
+        let mut writes: Vec<(String, String, MonitorLayout)> = Vec::new();
+        let empty = MonitorLayout::default();
         for (mi, m) in monitors.iter().enumerate() {
             let key = m.layout_key();
-            let old = self.layouts.get(&m.device).and_then(|k| k.get(&key)).cloned();
-            let (src_layout, inherited) = sources[mi].clone().unwrap_or_default();
+            let old = layouts.get(&m.device).and_then(|k| k.get(&key));
+            let (src_layout, inherited) = match &sources[mi] {
+                Some((l, i)) => (*l, *i),
+                None => (&empty, false),
+            };
             let mut layout = MonitorLayout::default();
             for (k, s) in &src_layout.items {
                 if shown.contains(k.as_str()) {
@@ -446,11 +501,16 @@ impl Store {
             if old.is_none() && layout == MonitorLayout::default() {
                 continue;
             }
-            if old.as_ref() != Some(&layout) {
+            if old != Some(&layout) {
                 changed = true;
-                self.layouts.entry(m.device.clone()).or_default().insert(key, layout);
+                writes.push((m.device.clone(), key, layout));
             }
         }
+        drop(sources);
+        for (device, key, layout) in writes {
+            layouts.entry(device).or_default().insert(key, layout);
+        }
+        self.layouts = layouts;
         if changed {
             self.mark();
         }
@@ -602,6 +662,7 @@ impl Store {
             grids,
             order: monitor_order(monitors),
             taken: vec![HashSet::new(); n],
+            next_free: vec![0; n],
             exact: vec![HashSet::new(); n],
             align: self.align_to_grid,
             placed: &mut out.placed,
@@ -611,9 +672,8 @@ impl Store {
         let mut homeless: Vec<&ItemId> = Vec::new();
         for id in listing.shown {
             let home = before.placed.get(id).map(|p| p.monitor).or(first);
-            match home.and_then(|m| board.grids[m].first_free(&board.taken[m]).map(|c| (m, c))) {
-                Some((m, c)) => board.put(id, m, c, 0, 0),
-                None => homeless.push(id),
+            if !home.is_some_and(|m| board.put_first_on(id, m)) {
+                homeless.push(id);
             }
         }
         for id in homeless {
@@ -674,6 +734,37 @@ mod tests {
     fn cell(r: &Resolved, name: &str) -> (usize, u32, u32) {
         let p = r.placed[&ItemId::user(name)];
         (p.monitor, p.cell.col, p.cell.row)
+    }
+
+    #[test]
+    fn a_monitor_still_without_its_path_has_the_layout_stored_under_it() {
+        const REAL: &str = r"\\?\DISPLAY#DELD03A#7&1&0&UID260#{e6f07b5f}";
+        const EARLY: &str = r"\\.\DISPLAY1";
+        let early = || mon(EARLY, 225, 150, 100, true, 0);
+        let real = || mon(REAL, 225, 150, 100, true, 0);
+        let all = ids(&["a", "b"]);
+        let mut s = Store::default();
+        // (an older start left a layout under the adapter's name)
+        s.resolve(&[early()], &all, 0);
+        let mut r = s.resolve(&[real()], &all, 0);
+        s.drop_item(&[real()], &mut r, &ItemId::user("a"), 0, 150, 75);
+        let mut m = [early()];
+        s.name_monitors(&mut m);
+        assert_eq!(m[0].device, REAL);
+        assert_eq!(cell(&s.resolve(&m, &all, 0), "a"), (0, 2, 1));
+        // another size, or that monitor is there under its path: not taken
+        let mut other = [mon(EARLY, 300, 150, 100, true, 0)];
+        s.name_monitors(&mut other);
+        assert_eq!(other[0].device, EARLY);
+        let mut two = [real(), mon(EARLY, 225, 150, 100, false, 225)];
+        s.name_monitors(&mut two);
+        assert_eq!((two[0].device.as_str(), two[1].device.as_str()), (REAL, EARLY));
+        // arranged later under the adapter's name (a monitor that never gets a path): that layout stays
+        let mut r = s.resolve(&[early()], &all, 0);
+        s.drop_item(&[early()], &mut r, &ItemId::user("b"), 0, 75, 75);
+        let mut m = [early()];
+        s.name_monitors(&mut m);
+        assert_eq!(m[0].device, EARLY);
     }
 
     #[test]

@@ -44,9 +44,43 @@ fn png_bounds(e: &Entry, width: f32, height: f32, scale: f32) -> Option<(u32, u3
     Some((pixels(width), pixels(height)))
 }
 
+// A held arrow key moves on before the 110 ms timer fires (#7991). Only skip
+// the wait for a step through small PNGs. A jump gives no direction.
+#[cfg(windows)]
+fn next_picture(old: Option<&Path>, path: &Path, current: &Entry, [before, after]: [Option<Entry>; 2]) -> Option<(Entry, bool)> {
+    let was = |e: &Entry| old.is_some_and(|p| p.parent() == path.parent() && p.file_name() == Some(std::ffi::OsStr::new(&*e.name)));
+    let (from, next) = if after.as_ref().is_some_and(was) { (after, before?) } else { (before, after?) };
+    let small_png = |e: &Entry| e.ext.eq_ignore_ascii_case("png") && (1..=8 << 20).contains(&e.size);
+    let early = from.as_ref().is_some_and(|e| was(e) && small_png(e)) && small_png(current) && small_png(&next);
+    Some((next, early))
+}
+
 #[cfg(test)]
 mod pane_picture_tests {
     use super::{PREVIEW_PX, pane_picture_px};
+
+    #[cfg(windows)]
+    #[test]
+    fn only_single_steps_through_small_pngs_skip_the_wait() {
+        use std::path::Path;
+        let file = |name: &str, size| rf_core::Entry::new(name, rf_core::EntryKind::File, size, 0, 0, 0);
+        let step = |old: Option<&str>, current, next| {
+            super::next_picture(old.map(Path::new), Path::new("dir/b.png"), &current, [Some(file("a.PNG", 1)), next])
+                .map(|(e, early)| (e.name.to_string(), early))
+        };
+        let go = |old| step(old, file("b.png", 1), Some(file("c.png", 8 << 20)));
+        assert_eq!(go(Some("dir/a.PNG")), Some(("c.png".into(), true)));
+        assert_eq!(go(Some("dir/c.png")), Some(("a.PNG".into(), true)));
+        for old in [None, Some("dir/x.png"), Some("other/a.PNG")] {
+            assert_eq!(go(old), Some(("c.png".into(), false)));
+        }
+        let old = Some("dir/a.PNG");
+        assert!(step(old, file("b.png", 1), None).is_none());
+        for other in [file("x.jpeg", 1), file("x.png", (8 << 20) + 1)] {
+            assert!(!step(old, other.clone(), Some(file("c.png", 1))).unwrap().1);
+            assert!(!step(old, file("b.png", 1), Some(other)).unwrap().1);
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -106,6 +140,10 @@ pub struct Preview {
     /// With the "Office files read by rustyfiles" setting (`preview_office_reader`) a chosen kind is read here, marked or not: then
     /// `Some(true)` means "read here" and `downloaded` tells the two apart, for the line over the text.
     internet: Option<(PathBuf, Option<bool>)>,
+    /// The target is an Illustrator file of which only the small picture saved in it can be shown (read off the UI thread): a line
+    /// under the picture says so, whether Adobe's preview handler shows that picture or we do.
+    small_only: bool,
+    _small_only_task: Option<Task<()>>,
     /// The Office file of `internet` that Windows marked as downloaded from the internet (the line over its text says why Office's
     /// preview is not shown; a file read here because of the setting has no such line).
     downloaded: Option<PathBuf>,
@@ -155,7 +193,7 @@ pub struct Preview {
     #[cfg(windows)]
     settle_jpeg: Option<Task<()>>,
     #[cfg(windows)]
-    adjacent: Option<Entry>,
+    adjacent: Option<(Entry, bool)>,
     /// The box `adjacent` will be fitted to, when it is a PNG: its picture is kept under it, and made for another box is never found.
     #[cfg(windows)]
     adjacent_bounds: Option<(u32, u32)>,
@@ -263,7 +301,10 @@ struct PlayerUi {
     /// Play was pressed at least once: a video now shows in the host window.
     started: bool,
     video: Option<RdVideo>,
+    /// The sound our own player plays now (see `own_sound`); let go while it is paused.
+    sound: Option<crate::sound_helper::Playing>,
     /// rustdecoder cannot play this video (the graphics card does not decode it, say): Windows' own player does, as in DirectLook.
+    /// The same for a sound our own player could not begin.
     mf: bool,
     failed: bool,
     /// The video's screen rect last sent to the host.
@@ -279,7 +320,7 @@ struct PlayerUi {
 impl PlayerUi {
     /// Whether this plays in the preview host (audio, and a video of Windows' player), not in a window of its own.
     fn in_host(&self) -> bool {
-        self.started && (self.rect.is_none() || self.mf)
+        self.started && (self.mf || (self.rect.is_none() && !own_sound(&self.path)))
     }
 
     /// Leaves the file to Windows' player: the next frame starts it in the same place.
@@ -303,6 +344,23 @@ impl PlayerUi {
     }
 }
 
+/// Whether a sound is played by our own player (in its helper process) and not by Windows'.
+///
+/// WHY (issue 8090): Windows plays OGG only with the Web Media Extensions, which Windows LTSC comes without. Play did nothing there,
+/// while the same file played in DirectLook, which has always used our player.
+fn own_sound(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ogg") || e.eq_ignore_ascii_case("opus"))
+}
+
+/// Where (0 to 1) a sound of our own player goes on from: not from the end, there it starts over.
+fn sound_from(position: f64, duration: f64) -> Option<f32> {
+    let place = position / duration;
+    (duration > 0.0 && place > 0.0 && place < SOUND_END).then_some(place as f32)
+}
+
+/// From here on a sound has played to its end.
+const SOUND_END: f64 = 0.999;
+
 /// A screen rectangle as the preview host takes it.
 #[cfg(windows)]
 fn host_rect(r: [i32; 4]) -> windows::Win32::Foundation::RECT {
@@ -323,9 +381,11 @@ fn left_at(position: f64, duration: f64) -> Option<f64> {
     (duration > 0.0 && position >= EDGE && position < duration - EDGE).then_some(position)
 }
 
-/// A closing window (or tab) must not leave audio playing: the app can stay in the tray.
+/// A closing window (or tab) must not leave audio playing: the app can stay in the tray. Nor a folder being measured: a file dialog
+/// closed with C: selected went on reading the whole drive for 25 minutes.
 impl Drop for Preview {
     fn drop(&mut self) {
+        self.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         if self.host.take().is_some() || self.player.as_ref().is_some_and(|p| p.in_host()) {
             rf_win::preview_host::detach_for_hide();
             rf_win::sta::run_preview(|_| rf_win::preview_host::hide());
@@ -389,9 +449,26 @@ fn flatten_folder_rows(list: &[(String, bool, u64)], base: &Path, tree: &FolderT
 fn folder_rows(mut all: Vec<Entry>, shown: &rf_core::entry::Filter) -> (Vec<(String, bool, u64)>, usize) {
     let shown = shown.prepare();
     all.retain(|e| shown.accepts(e));
-    all.sort_by(|a, b| b.is_dir().cmp(&a.is_dir()).then_with(|| rf_core::sort::natural_cmp(a.shown(), b.shown())));
     let total = all.len();
-    (all.into_iter().take(LISTED).map(|e| (e.shown().to_string(), e.is_dir(), e.size)).collect(), total)
+    let first = first_sorted(all, LISTED, |a, b| b.is_dir().cmp(&a.is_dir()).then_with(|| rf_core::sort::natural_cmp(a.shown(), b.shown())));
+    (first.into_iter().map(|e| (e.shown().to_string(), e.is_dir(), e.size)).collect(), total)
+}
+
+/// The first `n` of `all` in `cmp` order, ties in listing order as a stable sort leaves them:
+/// the rest is partitioned away instead of sorted, so a folder of a hundred thousand entries
+/// is not sorted whole to show [`LISTED`] rows.
+fn first_sorted<T>(all: Vec<T>, n: usize, cmp: impl Fn(&T, &T) -> std::cmp::Ordering) -> Vec<T> {
+    if all.len() <= n {
+        let mut all = all;
+        all.sort_by(|a, b| cmp(a, b));
+        return all;
+    }
+    let mut indexed: Vec<(usize, T)> = all.into_iter().enumerate().collect();
+    let by = |a: &(usize, T), b: &(usize, T)| cmp(&a.1, &b.1).then(a.0.cmp(&b.0));
+    indexed.select_nth_unstable_by(n - 1, by);
+    indexed.truncate(n);
+    indexed.sort_by(by);
+    indexed.into_iter().map(|(_, v)| v).collect()
 }
 
 /// The file list's filter, for the folder contents the preview shows.
@@ -424,6 +501,9 @@ fn list_folder_rows(path: &Path, shown: &rf_core::entry::Filter, stopped: &dyn F
     }
     Some(folder_rows(all, shown))
 }
+
+/// How long an archive that has just changed is left alone before it is listed again.
+const ARCHIVE_REST: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The most rows of an archive's or a folder's list.
 const LISTED: usize = 200;
@@ -474,19 +554,31 @@ fn downloaded_note(p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
+/// The line under the picture of an Illustrator file that has no artwork in it which another program could draw.
+fn small_only_note(p: &Palette) -> AnyElement {
+    div()
+        .w_full()
+        .text_xs()
+        .text_color(p.text_secondary)
+        .child(t!("Illustrator bu dosyayı PDF içeriği olmadan kaydetti; yalnızca içindeki küçük resim gösterilebiliyor."))
+        .into_any_element()
+}
+
 /// An Office file's text read by rustyfiles (`rf_win::docs`), drawn for the pane: its prose as Markdown, and each table as a grid
 /// of its own that scrolls sideways under a scrollbar once it is wider than the pane. The Markdown view's table showed neither: a
 /// wide sheet was cut off with no bar ("you can't scroll sideways, and there is no bar for it", where Excel's own preview could),
 /// and it drew grey on grey. `sheet`: a spreadsheet's cells stay on one line, as in Excel; a Word table's cells wrap.
-fn office_text(id: &'static str, text: &str, sheet: bool, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
+fn office_text(id: &'static str, text: &SharedString, sheet: bool, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     if sheet {
         return sheet_view(id, text, p, window, cx);
     }
     let mut col = v_flex().w_full().gap_3();
     // (cut into its pieces once, not at every frame)
-    let blocks = window.use_keyed_state((id, usize::MAX), cx, |_, _| (text.to_string(), std::rc::Rc::new(office_blocks(text))));
-    if blocks.read(cx).0 != text {
-        blocks.update(cx, |b, _| *b = (text.to_string(), std::rc::Rc::new(office_blocks(text))));
+    // The stored clone keeps the text alive, so identity is a safe same-text test: comparing the whole document
+    // every frame read every byte of an unchanged file. A different allocation with the same words reparses once.
+    let blocks = window.use_keyed_state((id, usize::MAX), cx, |_, _| (text.clone(), std::rc::Rc::new(office_blocks(text))));
+    if !std::ptr::eq(blocks.read(cx).0.as_ref(), text.as_ref()) {
+        blocks.update(cx, |b, _| *b = (text.clone(), std::rc::Rc::new(office_blocks(text))));
     }
     let blocks = blocks.read(cx).1.clone();
     for (i, block) in blocks.iter().enumerate() {
@@ -494,7 +586,7 @@ fn office_text(id: &'static str, text: &str, sheet: bool, p: &Palette, window: &
             OfficeBlock::Text(md) => {
                 // (parsed once: this runs at every frame)
                 let doc = window.use_keyed_state((id, i), cx, |_, _| (md.clone(), crate::look::viewers::markdown::parse(md)));
-                if doc.read(cx).0 != *md {
+                if !std::ptr::eq(doc.read(cx).0.as_ref(), md.as_ref()) {
                     doc.update(cx, |d, _| *d = (md.clone(), crate::look::viewers::markdown::parse(md)));
                 }
                 let doc = doc.read(cx).1.clone();
@@ -566,11 +658,11 @@ fn office_sheets(md: &str) -> Vec<OfficeSheet> {
 /// A workbook read by rustyfiles, shown as Excel shows it: its sheets as tabs over one sheet at a time (the user asked for "the
 /// sheets as choices at the top"), the sheet in a box that scrolls both ways, with its two bars always on the box's edges: a bar
 /// under a long table was out of sight until one had scrolled down to its end. The caller gives the height (the box fills it).
-fn sheet_view(id: &'static str, text: &str, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
+fn sheet_view(id: &'static str, text: &SharedString, p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     // (read out of the text once, not at every frame)
-    let sheets = window.use_keyed_state((id, usize::MAX), cx, |_, _| (text.to_string(), std::rc::Rc::new(office_sheets(text))));
-    if sheets.read(cx).0 != text {
-        sheets.update(cx, |s, _| *s = (text.to_string(), std::rc::Rc::new(office_sheets(text))));
+    let sheets = window.use_keyed_state((id, usize::MAX), cx, |_, _| (text.clone(), std::rc::Rc::new(office_sheets(text))));
+    if !std::ptr::eq(sheets.read(cx).0.as_ref(), text.as_ref()) {
+        sheets.update(cx, |s, _| *s = (text.clone(), std::rc::Rc::new(office_sheets(text))));
     }
     let sheets = sheets.read(cx).1.clone();
     // which tab is chosen, for which workbook (a cheap print of the text: its length and its start), so another file opens on its
@@ -589,8 +681,7 @@ fn sheet_view(id: &'static str, text: &str, p: &Palette, window: &mut Window, cx
         let name = if sheet.name.is_empty() { format!("{}", i + 1) } else { sheet.name.clone() };
         let (chosen, scroll) = (chosen.clone(), scroll.clone());
         tabs = tabs.child(
-            div()
-                .id((id, 100 + i))
+            rf_ui::a11y::tab(div().id((id, 100 + i)), name.clone(), on)
                 .px_3()
                 .py_1()
                 .rounded(theme::RADIUS_SM)
@@ -688,7 +779,7 @@ fn office_grid(rows: &[Vec<String>], sheet: bool, p: &Palette) -> impl IntoEleme
 /// A piece of the Markdown `rf_win::docs` makes of an Office file: prose, or a table's rows (head first) with its cells unescaped.
 #[derive(Debug, PartialEq)]
 enum OfficeBlock {
-    Text(String),
+    Text(std::rc::Rc<str>),
     Table(Vec<Vec<String>>),
 }
 
@@ -708,7 +799,7 @@ fn office_blocks(md: &str) -> Vec<OfficeBlock> {
                 rows.push(table_cells(n));
             }
             if !text.trim().is_empty() {
-                out.push(OfficeBlock::Text(std::mem::take(&mut text)));
+                out.push(OfficeBlock::Text(std::mem::take(&mut text).into()));
             }
             text.clear();
             out.push(OfficeBlock::Table(rows));
@@ -718,7 +809,7 @@ fn office_blocks(md: &str) -> Vec<OfficeBlock> {
         }
     }
     if !text.trim().is_empty() {
-        out.push(OfficeBlock::Text(text));
+        out.push(OfficeBlock::Text(text.into()));
     }
     out
 }
@@ -764,6 +855,9 @@ fn is_text_like(e: &Entry) -> bool {
         lower.as_str(),
         "makefile"
             | "gnumakefile"
+            | "go.mod"
+            | "go.sum"
+            | "go.work"
             | "dockerfile"
             | "license"
             | "copying"
@@ -908,6 +1002,8 @@ impl Preview {
             images,
             _task: None,
             internet: None,
+            small_only: false,
+            _small_only_task: None,
             downloaded: None,
             _internet_task: None,
             handlers: Default::default(),
@@ -1025,6 +1121,34 @@ impl Preview {
         } else {
             self.histogram = None;
         }
+        // Ask for the selected picture first. A change of selection drops the task.
+        #[cfg(windows)]
+        if want <= 1024 && copy_dir.is_none() && (thumb.is_some() || (wants && self.adjacent.as_ref().is_some_and(|(_, early)| *early)))
+            && let Some((next, early)) = self.adjacent.take()
+        {
+            self.power_watch.get_or_insert_with(rf_win::sysstatus::power::watch_energy_saver);
+            let directory = dir.to_path_buf();
+            let bounds = self.adjacent_bounds;
+            self.warm = Some(cx.spawn(async move |this, cx| {
+                if !early {
+                    cx.background_executor().timer(std::time::Duration::from_millis(110)).await;
+                }
+                let drive = directory.clone();
+                if !cx.background_executor().spawn(async move {
+                    rf_win::sysstatus::power::can_prefetch() && rf_win::organize::on_fixed_drive(&drive)
+                }).await {
+                    return;
+                }
+                let _ = this.update(cx, |pv, cx| {
+                    if cx.global::<crate::settings::Settings>().preview_prefetch_jpeg
+                        && (!early || !pv.images.read(cx).picture_waiting())
+                        && (bounds.is_some() || !pv.images.read(cx).pane_photo_cached(&directory, &next, want))
+                    {
+                        pv.images.update(cx, |cache, cx| { let _ = cache.pane_picture(&directory, &next, want, bounds, cx); });
+                    }
+                });
+            }));
+        }
         match thumb {
             Some(im) => {
                 #[cfg(windows)]
@@ -1033,28 +1157,6 @@ impl Preview {
                     self.free_draft(cx);
                 }
                 self.trace.shown();
-                // Only warm one adjacent picture after the selected photo has settled.
-                // A selection change drops the timer before it submits more work.
-                #[cfg(windows)]
-                if want <= 1024 && copy_dir.is_none() && let Some(next) = self.adjacent.take() {
-                    self.power_watch.get_or_insert_with(rf_win::sysstatus::power::watch_energy_saver);
-                    let directory = dir.to_path_buf();
-                    let bounds = self.adjacent_bounds;
-                    self.warm = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(std::time::Duration::from_millis(110)).await;
-                        let drive = directory.clone();
-                        if !cx.background_executor().spawn(async move {
-                            rf_win::sysstatus::power::can_prefetch() && rf_win::organize::on_fixed_drive(&drive)
-                        }).await {
-                            return;
-                        }
-                        let _ = this.update(cx, |pv, cx| {
-                            if cx.global::<crate::settings::Settings>().preview_prefetch_jpeg && !pv.images.read(cx).pane_photo_cached(&directory, &next, want) {
-                                pv.images.update(cx, |cache, cx| { let _ = cache.pane_picture(&directory, &next, want, bounds, cx); });
-                            }
-                        });
-                    }));
-                }
                 self.last_thumb = Some((im.clone(), hold_generation(dir, e)));
                 Some(im)
             }
@@ -1206,7 +1308,10 @@ impl Preview {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(Icon::new(icons::icon_for(cat)).size(px(160.)).text_color(theme::kind_color(cat, p.dark)))
+                    .child(match self.images.update(cx, |c, cx| c.file_placeholder(&dir, &e, 256, false, cx)) {
+                        Some(icon) => img(icon).size(px(160.)).object_fit(ObjectFit::Contain).into_any_element(),
+                        None => Icon::new(icons::icon_for(cat)).size(px(160.)).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
+                    })
                     .into_any_element(),
             }
         };
@@ -1489,7 +1594,7 @@ impl Preview {
         let Some((path, _)) = self.target.clone() else { return };
         let Some(media) = self.real_of(&path) else { return };
         let resume_at = self.resume.as_ref().filter(|r| r.0 == path).map(|r| r.1);
-        let pl = self.player.get_or_insert_with(|| PlayerUi { path: path.clone(), started: false, video: None, mf: false, failed: false, rect: None, state: None, bar: Default::default(), resume_at, _poll: None });
+        let pl = self.player.get_or_insert_with(|| PlayerUi { path: path.clone(), started: false, video: None, sound: None, mf: false, failed: false, rect: None, state: None, bar: Default::default(), resume_at, _poll: None });
         if video && !pl.mf {
             if let Some(player) = &pl.video {
                 player.toggle();
@@ -1498,6 +1603,27 @@ impl Preview {
                 pl.started = true;
                 pl.failed = false;
             }
+            cx.notify();
+            return;
+        }
+        if !video && !pl.mf && own_sound(&path) {
+            if pl.sound.take().is_some() {
+                // (the helper lets the file go; Play opens it again at this place)
+                if let Some(st) = pl.state.as_mut() {
+                    st.playing = false;
+                }
+                pl._poll = None;
+                cx.notify();
+                return;
+            }
+            let left = self.resume.as_ref().filter(|r| r.0 == path).map(|r| (r.1, r.2));
+            let from = pl.state.map(|s| (s.position, s.duration)).or(left).and_then(|(at, len)| sound_from(at, len));
+            pl.started = true;
+            pl.sound = crate::sound_helper::play(media.clone(), 1.0);
+            if let (Some(sound), Some(place)) = (&pl.sound, from) {
+                sound.seek(place);
+            }
+            self.poll_sound(media, owner, cx);
             cx.notify();
             return;
         }
@@ -1513,6 +1639,70 @@ impl Preview {
             rf_win::preview_host::begin_show(owner);
             rf_win::sta::run_preview(move |_| rf_win::preview_host::media_play_from(owner, &media, None, from));
         }
+        self.poll_host(cx);
+        cx.notify();
+    }
+
+    /// Follows our own player's sound for the bar and the time, until it stops.
+    fn poll_sound(&mut self, media: PathBuf, owner: isize, cx: &mut Context<Self>) {
+        const EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+        /// A file that has not begun after this many looks (5 s) is left to Windows' player.
+        const LOOKS: u32 = 50;
+        let Some(pl) = self.player.as_mut() else { return };
+        pl._poll = Some(cx.spawn(async move |this, cx| {
+            let mut waited = 0u32;
+            loop {
+                cx.background_executor().timer(EVERY).await;
+                let media = media.clone();
+                let alive = this.update(cx, |pv, cx| {
+                    let Some(pl) = pv.player.as_mut() else { return false };
+                    let Some(sound) = &pl.sound else {
+                        // (the helper's thread could not be started)
+                        pl._poll = None;
+                        pv.sound_to_windows(media, owner, cx);
+                        return false;
+                    };
+                    let begun = sound.place().map(|place| (f64::from(place), f64::from(sound.seconds())));
+                    let over = sound.over();
+                    let before = pl.state;
+                    let mut goes_on = !over;
+                    match begun {
+                        Some((place, seconds)) => {
+                            goes_on &= place < SOUND_END;
+                            pl.state = Some(rf_win::preview_host::MediaState { playing: goes_on, position: place * seconds, duration: seconds });
+                        }
+                        None => {
+                            waited += 1;
+                            goes_on &= waited < LOOKS;
+                        }
+                    }
+                    if !goes_on {
+                        pl.sound = None;
+                        pl._poll = None; // drops this task after the update
+                    }
+                    if pl.state != before || !goes_on {
+                        cx.notify();
+                    }
+                    if !goes_on && begun.is_none() {
+                        pv.sound_to_windows(media, owner, cx);
+                    }
+                    goes_on
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Our own player could not begin this sound: Windows' player gets it, as it did before there was a choice.
+    fn sound_to_windows(&mut self, media: PathBuf, owner: isize, cx: &mut Context<Self>) {
+        let Some(pl) = self.player.as_mut() else { return };
+        log::info!("preview: our own player did not begin this sound; Windows' player is asked");
+        pl.mf = true;
+        let from = pl.resume_at.take();
+        rf_win::preview_host::begin_show(owner);
+        rf_win::sta::run_preview(move |_| rf_win::preview_host::media_play_from(owner, &media, None, from));
         self.poll_host(cx);
         cx.notify();
     }
@@ -1717,7 +1907,7 @@ impl Preview {
                 .h(px(4.))
                 .rounded_full()
                 .bg(p.pressed)
-                .child(div().h_full().rounded_full().bg(p.accent).w(relative(frac)))
+                .child(crate::rtl::from_the_left(div()).h_full().rounded_full().bg(p.accent).w(relative(frac)))
                 .into_any_element(),
         };
         h_flex()
@@ -1726,8 +1916,7 @@ impl Preview {
             .gap_2()
             .items_center()
             .child(
-                div()
-                    .id("pl-toggle")
+                rf_ui::a11y::button(div().id("pl-toggle"), if playing { t!("Duraklat") } else { t!("Oynat") })
                     .size(px(32.))
                     .flex_shrink_0()
                     .flex()
@@ -1767,6 +1956,10 @@ impl Preview {
                             if let Some(pl) = this.player.as_mut().filter(|pl| pl.started) {
                                 if let Some(player) = &pl.video {
                                     player.seek_fraction(f);
+                                } else if let Some(sound) = &pl.sound {
+                                    sound.seek(f as f32);
+                                } else if own_sound(&pl.path) && !pl.mf {
+                                    // (paused: Play goes on from the place set below)
                                 } else if !video || pl.mf {
                                     rf_win::sta::run_preview(move |_| rf_win::preview_host::media_seek(f));
                                 }
@@ -1967,11 +2160,7 @@ impl Preview {
                 if !crate::folder_view::is_photo(&entry.ext)
                     || path.starts_with(r"\") || crate::nav_touch::may_hold_archive(path)
                     || rf_win::ftp::is_remote(path) || rf_win::sftp::is_sftp(path) || entry.is_cloud_placeholder() { return None; }
-                let [before, after] = folder.read(cx).photo_neighbours(path)?;
-                let backward = after.as_ref().is_some_and(|e| self.target.as_ref().is_some_and(|(old, _)| {
-                    old.parent() == path.parent() && old.file_name() == Some(std::ffi::OsStr::new(&*e.name))
-                }));
-                if backward { before } else { after }
+                next_picture(self.target.as_ref().map(|(old, _)| old.as_path()), path, entry, folder.read(cx).photo_neighbours(path)?)
             })
         } else { None };
         self.set_target(target, cx);
@@ -2045,6 +2234,8 @@ impl Preview {
                 });
             }));
         }
+        // the same file with another size or date: it is being written
+        let changed = matches!((&self.target, &target), (Some((old, _)), Some((path, _))) if old == path);
         self.target = target;
         self.changed_at = std::time::Instant::now();
         if let Some((_, e)) = &self.target {
@@ -2074,6 +2265,26 @@ impl Preview {
         // by the path alone (no disk access on the UI thread): a parent named like an archive
         let in_archive = self.target.as_ref().is_some_and(|(path, _)| path.ancestors().skip(1).any(|a| a.as_os_str().len() > 3 && crate::archive_view::is_browsable(a)));
         self.in_archive = in_archive;
+        self.small_only = false;
+        self._small_only_task = None;
+        if let Some((path, e)) = &self.target
+            && e.ext.eq_ignore_ascii_case("ai")
+            && !e.is_dir()
+            && !e.is_cloud_placeholder()
+            && !in_archive
+        {
+            let p = path.clone();
+            let work = cx.background_spawn(async move { rf_win::design::has_only_small_picture(&p) });
+            // (a new selection drops the task)
+            self._small_only_task = Some(cx.spawn(async move |this, cx| {
+                if work.await {
+                    let _ = this.update(cx, |v, cx| {
+                        v.small_only = true;
+                        cx.notify();
+                    });
+                }
+            }));
+        }
         self.internet = None;
         self.downloaded = None;
         self._internet_task = None;
@@ -2145,12 +2356,29 @@ impl Preview {
                     })
                 })
             } else if crate::archive_view::is_browsable(path) {
+                // Given up when the selection goes on, and an archive that is still being written is listed once it rests. Each size it
+                // grew to started another reading of it beside the ones before, which all went on to the end (issue 8945: a tar of
+                // 18 GB, every processor core busy, also after the tab was closed).
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.contents_cancel = stop.clone();
+                let rest = changed.then(|| cx.background_executor().timer(ARCHIVE_REST));
                 Some(cx.background_spawn(async move {
-                    let all = crate::archive_view::list_inside(&p, Path::new("")).ok()?;
+                    if let Some(rest) = rest {
+                        rest.await;
+                    }
+                    let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
+                    let all = crate::archive_view::list_inside_until(&p, Path::new(""), &stopped).ok()?;
                     let total = all.len();
-                    let mut v: Vec<(String, bool, u64)> = all.into_iter().map(|e| (e.name.to_string(), e.is_dir(), e.size)).collect();
-                    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-                    v.truncate(LISTED);
+                    // each name lowered once, not once per comparison
+                    let v: Vec<(String, bool, u64, String)> = all.into_iter().map(|e| {
+                        let name = e.name.to_string();
+                        let lower = name.to_lowercase();
+                        (name, e.is_dir(), e.size, lower)
+                    }).collect();
+                    let v: Vec<(String, bool, u64)> = first_sorted(v, LISTED, |a, b| b.1.cmp(&a.1).then_with(|| a.3.cmp(&b.3)))
+                        .into_iter()
+                        .map(|(name, dir, size, _)| (name, dir, size))
+                        .collect();
                     Some(Extra::Archive(v, total))
                 }))
             } else if &*e.ext == "lnk" {
@@ -2769,8 +2997,7 @@ impl Preview {
             .border_color(p.divider)
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().text_color(p.text_secondary).child(label))
             .child(
-                div()
-                    .id("pair-compare")
+                rf_ui::a11y::button(div().id("pair-compare"), words)
                     .flex_shrink_0()
                     .px_3()
                     .py(px(2.))
@@ -2935,7 +3162,7 @@ impl Preview {
                 };
                 #[cfg(windows)]
                 {
-                    self.adjacent_bounds = self.adjacent.as_ref().and_then(bounds);
+                    self.adjacent_bounds = self.adjacent.as_ref().and_then(|(next, _)| bounds(next));
                 }
                 let bounds = bounds(&e);
                 self.thumb_or_hold(&dir, &e, want, bounds, cx)
@@ -2945,8 +3172,8 @@ impl Preview {
             let preview_win_icons = !has_text && peek_cat.is_none() && peek.is_none() && cx.global::<crate::settings::Settings>().effective_windows_preview_icons().applies(e.is_dir());
             // (a program's, a shortcut's or a `.url`'s own icon is the file's own picture, not a placeholder for one still loading: it comes
             //  from `thumb_or_hold` whatever this setting says, so it is not asked for twice — issue 3290)
-            let windows_icon = if !has_text && peek_cat.is_none() && peek.is_none() && thumb.is_none() && preview_win_icons && !icons::has_own_icon(&e) {
-                self.images.update(cx, |c, cx| c.windows_icon(&dir, &e, 256, cx))
+            let placeholder = if !has_text && peek.is_none() && thumb.is_none() && !icons::has_own_icon(&e) {
+                self.images.update(cx, |c, cx| c.file_placeholder(&dir, &e, 256, preview_win_icons, cx))
             } else {
                 None
             };
@@ -2968,7 +3195,7 @@ impl Preview {
                     .child(code_text(text, None, window, cx))
                     .into_any_element()
             } else {
-                match (thumb, windows_icon) {
+                match (thumb, placeholder) {
                     (Some(im), _) => img(im).w_full().map(|i| if fill { i.h_full() } else { i.h(px(image_h)) }).object_fit(ObjectFit::Contain).into_any_element(),
                     (None, Some(icon)) => img(icon).size(px(128.)).object_fit(ObjectFit::Contain).into_any_element(),
                     (None, None) if preview_win_icons => div().size(px(96.)).flex_shrink_0().into_any_element(),
@@ -2991,8 +3218,7 @@ impl Preview {
                     .child(div().max_w(px(150.)).overflow_hidden().whitespace_nowrap().text_xs().text_color(p.text_secondary).child(crate::rtl::display_text(&name)))
                     .when(self.peek_click.is_some(), |d| {
                         d.child(
-                            div()
-                                .id("pv-peek-close")
+                            rf_ui::a11y::button(div().id("pv-peek-close"), t!("Kapat"))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(p.pressed))
                                 .child(Icon::new(L::X).size(icon::XS).text_color(p.text_secondary))
@@ -3044,6 +3270,7 @@ impl Preview {
                 c.children(self.histogram.as_ref().and_then(|h| h.chart(&p)))
             })
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
+            .when(self.small_only, |c| c.child(small_only_note(&p)))
             .child(
                 div()
                     .text_sm()
@@ -3129,8 +3356,7 @@ impl Preview {
             let asked = self.folder_size.as_ref().is_some_and(|(fp, _)| *fp == path);
             (cx.global::<crate::settings::Settings>().preview_folder_size_on_request && !asked && crate::archive_view::folder_has_size(&path)).then(|| {
                 let path2 = path.clone();
-                div()
-                    .id("folder-size-btn")
+                rf_ui::a11y::button(div().id("folder-size-btn"), t!("Boyutu hesapla"))
                     .px_3()
                     .py_1p5()
                     .rounded(theme::RADIUS_SM)
@@ -3148,8 +3374,7 @@ impl Preview {
         } else {
             let path2 = path.clone();
             Some(
-                div()
-                    .id("hash-btn")
+                rf_ui::a11y::button(div().id("hash-btn"), t!("Hash hesapla (MD5, SHA…)"))
                     .px_3()
                     .py_1p5()
                     .rounded(theme::RADIUS_SM)
@@ -3434,9 +3659,20 @@ mod clear_tip_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_first_rows_are_the_stable_sorts_first_rows_ties_included() {
+        // names that tie under the comparison keep listing order, at the cut too
+        let all: Vec<(i32, usize)> = (0..1000).map(|i| ((i % 7) as i32, i)).collect();
+        let mut sorted = all.clone();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(super::first_sorted(all.clone(), 200, |a, b| a.0.cmp(&b.0)), sorted[..200]);
+        assert_eq!(super::first_sorted(all.clone(), 2000, |a, b| a.0.cmp(&b.0)), sorted);
+        assert!(super::first_sorted(Vec::<i32>::new(), 200, |a, b| a.cmp(b)).is_empty());
+    }
+
+    #[test]
     fn common_extensionless_text_files_are_text_like() {
         let entry = |name: &str| rf_core::Entry::new(name, rf_core::EntryKind::File, 256, 0, 0, 0);
-        for name in ["Makefile", "Dockerfile", "LICENSE", "README", ".bashrc", ".gitconfig", "hosts"] {
+        for name in ["Makefile", "go.mod", "Dockerfile", "LICENSE", "README", ".bashrc", ".gitconfig", "hosts"] {
             assert!(super::is_text_like(&entry(name)), "expected {name} to preview as text");
         }
         assert!(!super::is_text_like(&entry("archive.zip")));
@@ -3565,6 +3801,13 @@ mod tests {
     #[test]
     fn a_file_stopped_part_way_goes_on_from_there_and_one_at_either_end_starts_over() {
         assert_eq!(left_at(95.5, 240.0), Some(95.5));
+        // a sound of our own player goes on from its place, and starts over at its end
+        assert_eq!(super::sound_from(60.0, 240.0), Some(0.25));
+        assert_eq!(super::sound_from(240.0, 240.0), None);
+        assert_eq!(super::sound_from(0.0, 240.0), None);
+        assert_eq!(super::sound_from(0.0, 0.0), None);
+        assert!(super::own_sound(std::path::Path::new("a.OGG")) && super::own_sound(std::path::Path::new("a.opus")));
+        assert!(!super::own_sound(std::path::Path::new("a.mp3")) && !super::own_sound(std::path::Path::new("ogg")));
         assert_eq!(left_at(1.0, 240.0), None, "it had hardly begun");
         assert_eq!(left_at(239.0, 240.0), None, "it was at its end");
         assert_eq!(left_at(240.0, 240.0), None);

@@ -58,22 +58,40 @@ pub fn setting_for(mb: u32) -> Option<u32> {
 
 /// Which tracked pictures to drop. `items` are `(key, last use, pixel bytes)`; `total` is what
 /// they are charged altogether. Within the budget nothing goes; over it, the least recently used
-/// go until the total is down to 90 % of the budget (a batch, so that the cache does not sort
-/// again on every frame it is a little over).
-pub fn eviction_victims(items: &[(u64, u64, usize)], total: usize, budget: usize) -> Vec<u64> {
-    if total <= budget {
+/// go until the total is down to 90 % of the budget (a batch, so that the cache does not plan
+/// again on every frame it is a little over). The items are taken by value: the caller collects
+/// them for this alone, and only the oldest slice of them is ever sorted.
+pub fn eviction_victims(mut items: Vec<(u64, u64, usize)>, total: usize, budget: usize) -> Vec<u64> {
+    if total <= budget || items.is_empty() {
         return Vec::new();
     }
-    let target = budget / 10 * 9;
-    let mut order: Vec<(u64, u64, usize)> = items.to_vec();
-    order.sort_unstable_by_key(|&(_, tick, _)| tick);
-    let mut left = total;
-    let mut out = Vec::new();
-    for (key, _, bytes) in order {
-        if left <= target {
+    let need = total - budget / 10 * 9;
+    // Partition the oldest slice out instead of sorting everything tracked. Its size is
+    // guessed from the average charge, then the partitioned prefix is doubled until it
+    // frees enough (the oldest may be pending slots, charged only the nominal amount).
+    // Equal last uses do not occur (the cache stamps each use from a counter); the key
+    // breaks such a tie, so the result does not depend on the order items were collected.
+    let n = items.len();
+    let mut k = ((need as u128 * n as u128).div_ceil(total as u128) as usize).clamp(1, n);
+    let mut done = 0;
+    let mut freed = 0usize;
+    loop {
+        items[done..].select_nth_unstable_by_key(k - done - 1, |&(key, tick, _)| (tick, key));
+        freed = items[done..k].iter().fold(freed, |f, &(_, _, bytes)| f.saturating_add(charge(bytes)));
+        if freed >= need || k == n {
             break;
         }
-        left -= charge(bytes).min(left);
+        done = k;
+        k = (k * 2).min(n);
+    }
+    items[..k].sort_unstable_by_key(|&(key, tick, _)| (tick, key));
+    let mut out = Vec::new();
+    let mut freed = 0usize;
+    for &(key, _, bytes) in &items[..k] {
+        if freed >= need {
+            break;
+        }
+        freed = freed.saturating_add(charge(bytes));
         out.push(key);
     }
     out
@@ -124,10 +142,10 @@ mod tests {
 
     #[test]
     fn within_the_budget_nothing_goes() {
-        let items = [(1, 1, 100), (2, 2, 100)];
-        assert!(eviction_victims(&items, 1000, 1000).is_empty());
-        assert!(eviction_victims(&items, 10, 1000).is_empty());
-        assert!(eviction_victims(&[], 5000, 1000).is_empty());
+        let items = vec![(1, 1, 100), (2, 2, 100)];
+        assert!(eviction_victims(items.clone(), 1000, 1000).is_empty());
+        assert!(eviction_victims(items, 10, 1000).is_empty());
+        assert!(eviction_victims(Vec::new(), 5000, 1000).is_empty());
     }
 
     #[test]
@@ -135,13 +153,13 @@ mod tests {
         // ten pictures of 100 000 bytes, used in the order of their keys; budget 900 000
         let items: Vec<(u64, u64, usize)> = (0..10).map(|k| (k, k + 1, 100_000)).collect();
         let total = 10 * 100_000;
-        let gone = eviction_victims(&items, total, 900_000);
+        let gone = eviction_victims(items.clone(), total, 900_000);
         // target is 810 000: two go (the two oldest), 800 000 is left
         assert_eq!(gone, vec![0, 1]);
         // given in another order the result is the same: it is by last use, not by position
         let mut shuffled = items.clone();
         shuffled.reverse();
-        assert_eq!(eviction_victims(&shuffled, total, 900_000), vec![0, 1]);
+        assert_eq!(eviction_victims(shuffled, total, 900_000), vec![0, 1]);
     }
 
     #[test]
@@ -149,7 +167,7 @@ mod tests {
         // 100 pending slots (0 bytes) are charged 16 KB each: 1 600 KB against a 1 000 KB budget
         let items: Vec<(u64, u64, usize)> = (0..100).map(|k| (k, k, 0)).collect();
         let total = 100 * NOMINAL;
-        let gone = eviction_victims(&items, total, 1_000 * 1024);
+        let gone = eviction_victims(items, total, 1_000 * 1024);
         let left = total - gone.len() * NOMINAL;
         assert!(left <= 1_000 * 1024 / 10 * 9);
         assert!(left + NOMINAL > 1_000 * 1024 / 10 * 9, "no more than needed goes");
@@ -161,9 +179,31 @@ mod tests {
         // 64 MB held, the user lowers the limit to 16 MB: down to 14.4 MB
         let items: Vec<(u64, u64, usize)> = (0..64).map(|k| (k, k, 1024 * 1024)).collect();
         let total = 64 * 1024 * 1024;
-        let gone = eviction_victims(&items, total, budget_bytes(Some(16)));
+        let gone = eviction_victims(items, total, budget_bytes(Some(16)));
         let left = total - gone.len() * 1024 * 1024;
         assert!(left <= budget_bytes(Some(16)) / 10 * 9);
         assert_eq!(gone.len(), 50);
+    }
+
+    #[test]
+    fn pending_slots_at_the_old_end_do_not_stop_the_plan_early() {
+        // 90 pending slots are the oldest, then 10 pictures of 1 MB; freeing the
+        // pending slots alone is not enough, so the plan has to look further
+        let mut items: Vec<(u64, u64, usize)> = (0..90).map(|k| (k, k, 0)).collect();
+        items.extend((90..100).map(|k| (k, k, 1024 * 1024)));
+        let total = 90 * NOMINAL + 10 * 1024 * 1024;
+        items.reverse();
+        let gone = eviction_victims(items, total, 10 * 1024 * 1024);
+        // down to 9 MB: every pending slot and the oldest picture go, no more
+        assert_eq!(gone, (0..91).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn equal_last_uses_go_in_key_order_whatever_the_given_order() {
+        let items = vec![(3, 5, 100_000), (1, 5, 100_000), (2, 5, 100_000), (4, 9, 100_000)];
+        let mut reversed = items.clone();
+        reversed.reverse();
+        assert_eq!(eviction_victims(items, 400_000, 300_000), vec![1, 2]);
+        assert_eq!(eviction_victims(reversed, 400_000, 300_000), vec![1, 2]);
     }
 }

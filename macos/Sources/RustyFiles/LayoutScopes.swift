@@ -33,12 +33,22 @@ struct LayoutScope: Codable, Equatable {
         }
     }
 
+    @MainActor final class Pending {
+        var choice: (ViewMode, Date)?
+
+        func rule(at target: Target) -> LayoutScope? {
+            choice.map { LayoutScope(.folder, at: target, mode: $0.0, chosenAt: $0.1) }
+        }
+    }
+
     let kind: Kind
     let volume: String
     let path: [String]
     let style: String
+    private let chosenAt: Date?
 
-    init(_ kind: Kind, at target: Target, mode: ViewMode) {
+    init(_ kind: Kind, at target: Target, mode: ViewMode, chosenAt: Date = Date()) {
+        self.chosenAt = chosenAt
         self.kind = kind
         volume = kind == .all ? "" : target.volume
         path = kind == .folder || kind == .tree ? target.path : []
@@ -52,9 +62,15 @@ struct LayoutScope: Codable, Equatable {
     }
 
     func replacing(in rules: [Self]) -> [Self] {
-        var next = rules.filter { $0.kind != kind || $0.volume != volume || $0.path != path }
+        // A slow volume lookup must not outrank a later choice in another tab.
+        let time = chosenAt ?? .distantPast
+        var next = rules
+        if let i = next.firstIndex(where: { $0.kind == kind && $0.volume == volume && $0.path == path }) {
+            if (next[i].chosenAt ?? .distantPast) > time { return rules }
+            next.remove(at: i)
+        }
         if next.count >= 2000 { next.remove(at: next.firstIndex { $0.kind == .folder } ?? 0) }
-        next.append(self)
+        next.insert(self, at: next.firstIndex { ($0.chosenAt ?? .distantPast) > time } ?? next.count)
         return next
     }
 }

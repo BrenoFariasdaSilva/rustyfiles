@@ -51,6 +51,20 @@ static EFFECTIVE_CACHE: OnceLock<Mutex<HashMap<(String, bool), String>>> = OnceL
 static RESOLVED_CACHE: OnceLock<Mutex<HashMap<(String, String, u32), Option<PathBuf>>>> = OnceLock::new();
 /// Rasterized artwork. Cleared with the other caches when the pack or the OS appearance changes.
 static DECODE_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<RenderImage>>>>> = OnceLock::new();
+/// How many resolved paths and decoded pictures are kept before a cache starts over, the same
+/// cap the shared generic icons use: within one pack every distinct name and size otherwise
+/// stayed for the whole session, decoded raster included.
+const CACHE_LIMIT: usize = 4096;
+
+/// Puts `value` in a cache, starting the cache over when it is full: what is drawn again is
+/// resolved and decoded again, which is the cost the cache was saving, not a wrong picture.
+fn insert_capped<K: std::hash::Hash + Eq, V>(cache: &Mutex<HashMap<K, V>>, key: K, value: V) {
+    let mut cache = cache.lock().unwrap();
+    if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, value);
+}
 /// The installed-pack list is read at most once per directory change, not on every Settings render.
 static PACKS_CACHE: OnceLock<Mutex<Option<(Option<SystemTime>, Vec<String>)>>> = OnceLock::new();
 
@@ -180,12 +194,12 @@ fn base_pack(pack: &str, packs: &[String]) -> Option<String> {
 }
 
 /// Resolve the selected pack through `appearance_pack` once per pack and appearance.
-fn effective_pack(pack: &str) -> String {
+fn effective_pack(pack: &str, dark: bool) -> String {
     if pack.is_empty() {
         return String::new();
     }
     let cache = EFFECTIVE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (pack.to_owned(), crate::settings::effective_dark());
+    let key = (pack.to_owned(), dark);
     if let Some(hit) = cache.lock().unwrap().get(&key) {
         return hit.clone();
     }
@@ -464,7 +478,7 @@ fn decode(path: &Path, px: u32) -> Option<Arc<RenderImage>> {
             })
         })
     };
-    cache.lock().unwrap().insert(key, img.clone());
+    insert_capped(cache, key, img.clone());
     img
 }
 
@@ -537,7 +551,21 @@ pub fn image_names(cat: Category, ext: &str) -> Vec<&'static str> {
     if cat == Category::Folder && ext.is_empty() {
         FOLDER_NAMES.to_vec()
     } else {
-        vec![freedesktop_name(cat, ext)]
+        // Packs differ in the names they ship. Prefer a specific match, then the category's icon.
+        match ext {
+            "rar" => vec!["application-x-rar", "application-vnd.rar", "package-x-generic"],
+            "flac" => vec!["audio-flac", "audio-x-flac", "audio-x-generic"],
+            "mp3" => vec!["audio-mpeg", "audio-x-generic"],
+            "mp4" => vec!["video-mp4", "video-x-generic"],
+            _ => {
+                let name = freedesktop_name(cat, ext);
+                if cat == Category::Archive && name != "package-x-generic" {
+                    vec![name, "package-x-generic"]
+                } else {
+                    vec![name]
+                }
+            }
+        }
     }
 }
 
@@ -548,7 +576,7 @@ fn cached_path(key: (String, String, u32), lookup: impl FnOnce() -> Option<PathB
         return hit.clone();
     }
     let found = lookup();
-    cache.lock().unwrap().insert(key, found.clone());
+    insert_capped(cache, key, found.clone());
     found
 }
 
@@ -576,17 +604,19 @@ pub fn prewarm(pack: &str) {
     if pack.is_empty() {
         return;
     }
+    let dark = crate::settings::effective_dark();
     for name in PREWARM_NAMES {
         for px in [crate::image_cache::ICON_PX, 64] {
-            let _ = image_for_names(pack, &[name], px);
+            let _ = image_for_names(pack, dark, &[name], px);
         }
     }
 }
 
 /// Look up explicit freedesktop icon names, first match wins. Used for locations (drives, WSL,
-/// Downloads) where a file kind is too generic.
-pub fn image_for_names(pack: &str, names: &[&str], px: u32) -> Option<Arc<RenderImage>> {
-    let pack = effective_pack(pack);
+/// Downloads) where a file kind is too generic. `dark` comes from the asker: read here, on a worker, it could already be the one
+/// after a switch, and the picture would be kept as the other appearance's.
+pub fn image_for_names(pack: &str, dark: bool, names: &[&str], px: u32) -> Option<Arc<RenderImage>> {
+    let pack = effective_pack(pack, dark);
     let key = (pack.clone(), names.join("\0"), px);
     let path = cached_path(key, || {
         let (root, t) = theme(&pack)?;
@@ -717,7 +747,7 @@ pub fn image(theme: IconThemePref, pack: &str, cat: Category, ext: &str, px: u32
         IconThemePref::Windows | IconThemePref::Legacy => None,
         IconThemePref::Freedesktop => {
             let names = image_names(cat, ext);
-            image_for_names(pack, &names, px)
+            image_for_names(pack, crate::settings::effective_dark(), &names, px)
         }
     }
 }
@@ -737,6 +767,21 @@ mod tests {
 
     /// 4x4, two frames: red for 100 ms, then blue for 250 ms.
     const APNG_HEX: &str = "89504e470d0a1a0a0000000d4948445200000004000000040806000000a9f19e7e000000086163544c0000000200000000f38d93700000001a6663544c0000000000000004000000040000000000000000006403e80000be7350fc0000001249444154789c63f8cfc0f01f1933902e00003c401fe1e08177b40000001a6663544c000000010000000400000004000000000000000000fa03e800004b362359000000156664415400000002789c636060f8ff1f15932c00001c601fe15b4a7d490000000049454e44ae426082";
+
+    #[test]
+    fn a_full_icon_cache_starts_over_instead_of_growing() {
+        let cache = Mutex::new(HashMap::new());
+        for i in 0..CACHE_LIMIT {
+            insert_capped(&cache, i, i);
+        }
+        assert_eq!(cache.lock().unwrap().len(), CACHE_LIMIT);
+        insert_capped(&cache, 0, 99);
+        assert_eq!(cache.lock().unwrap().len(), CACHE_LIMIT);
+        insert_capped(&cache, CACHE_LIMIT, CACHE_LIMIT);
+        let cache = cache.lock().unwrap();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&CACHE_LIMIT), Some(&CACHE_LIMIT));
+    }
 
     #[test]
     fn an_animated_png_keeps_its_frames_and_delays() {
@@ -779,6 +824,17 @@ mod tests {
     #[test]
     fn default_keeps_shell_icons() {
         assert!(image(IconThemePref::Windows, "", Category::Folder, "", 16).is_none());
+    }
+
+    #[test]
+    fn a_file_uses_its_specific_icon_before_the_pack_default() {
+        assert_eq!(image_names(Category::Archive, "rar"), ["application-x-rar", "application-vnd.rar", "package-x-generic"]);
+        assert_eq!(image_names(Category::Archive, "zip"), ["application-zip", "package-x-generic"]);
+        assert_eq!(image_names(Category::Audio, "flac"), ["audio-flac", "audio-x-flac", "audio-x-generic"]);
+        assert_eq!(image_names(Category::Audio, "mp3"), ["audio-mpeg", "audio-x-generic"]);
+        assert_eq!(image_names(Category::Video, "mp4"), ["video-mp4", "video-x-generic"]);
+        assert_eq!(image_names(Category::Audio, "wav"), ["audio-x-generic"]);
+        assert_eq!(image_names(Category::Folder, ""), FOLDER_NAMES);
     }
 
     #[test]

@@ -109,9 +109,25 @@ impl Access {
     }
 }
 
+/// False on Windows 10, where no session is even tried.
+///
+/// WHY (issue 7855). The permission reads `Allowed` on Windows 10 too, and the session was then started only to find out that it has no
+/// exclusion list. On one Windows 10 21H2 the first step of it, `CreateForMonitor`, threw a C++ exception out of GraphicsCapture.dll
+/// instead of returning an error, which nothing here can catch: the program ended each time glass was switched on. On Windows 11 the
+/// session itself is still asked, as before.
+fn may_have_exclusion_list() -> bool {
+    use windows::Foundation::Metadata::ApiInformation;
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // (version 14 of the contract came with the first Windows 11; a question that cannot be answered counts as "yes")
+    *HAS.get_or_init(|| ApiInformation::IsApiContractPresentByMajor(&HSTRING::from("Windows.Foundation.UniversalApiContract"), 14).unwrap_or(true))
+}
+
 /// Reads `graphicsCaptureWithoutBorder`. READ only (`CheckAccess`): `RequestAccessAsync` may put a consent prompt on the screen and is
 /// never called.
 pub(super) fn access() -> Access {
+    if !may_have_exclusion_list() {
+        return Access::Not("this Windows has no capture session that leaves windows out (it needs Windows 11 24H2)".into());
+    }
     let status = AppCapability::Create(&HSTRING::from("graphicsCaptureWithoutBorder")).and_then(|c| c.CheckAccess());
     match status {
         Ok(AppCapabilityAccessStatus::Allowed) => Access::Allowed,

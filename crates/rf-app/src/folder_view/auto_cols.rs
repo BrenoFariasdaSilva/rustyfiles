@@ -18,10 +18,13 @@
 //! WHAT IT COSTS: nothing per frame beyond comparing a key. The widths are measured again when the listing, the language, the date
 //! or size style, the font or the repository's status changes. Dates and sizes are measured from the widest forms their formatters
 //! can give, not from the entries; the type column looks at the extensions of at most [`SCAN`] entries; the tag column asks the tag
-//! store for this folder's own items, and the Git column asks the status which states this folder's items have.
+//! store for this folder's own items, and the Git column asks the status which states this folder's items have. A listing arrives in
+//! batches, and each batch used to pay for all of that again: the scan now only looks at the entries that arrived since the last
+//! frame, and a text whose width cannot have changed (a date form, a size form, a heading, a type label, a Git state) is measured
+//! once and kept, so a batch frame measures only what is new in it. The widths are the same at every step of the load.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 use gpui::*;
 use rf_core::format;
@@ -111,22 +114,67 @@ pub(super) struct Kinds {
     pub longest_more: Option<Arc<str>>,
 }
 
+impl Kinds {
+    /// One more entry. Extensions are shared `Arc`s (one per extension and listing thread), so the ones already kept are
+    /// recognised by address first; the text is compared too, for an extension another thread interned.
+    fn add(&mut self, dir: bool, ext: &Arc<str>) {
+        if dir {
+            self.dir = true;
+        } else if self.exts.iter().any(|x| Arc::ptr_eq(x, ext) || **x == **ext) {
+        } else if self.exts.len() < KINDS {
+            self.exts.push(ext.clone());
+        } else if self.longest_more.as_ref().is_none_or(|l| ext.chars().count() > l.chars().count()) {
+            self.longest_more = Some(ext.clone());
+        }
+    }
+}
+
 /// Looks at (is a folder, extension) of the entries. Pure.
 pub(super) fn kinds<'a>(entries: impl Iterator<Item = (bool, &'a Arc<str>)>) -> Kinds {
     let mut k = Kinds::default();
-    let mut seen: HashSet<&str> = HashSet::new();
     for (dir, ext) in entries {
-        if dir {
-            k.dir = true;
-        } else if seen.contains(&**ext) {
-        } else if seen.len() < KINDS {
-            seen.insert(ext);
-            k.exts.push(ext.clone());
-        } else if k.longest_more.as_ref().is_none_or(|l| ext.chars().count() > l.chars().count()) {
-            k.longest_more = Some(ext.clone());
-        }
+        k.add(dir, ext);
     }
     k
+}
+
+/// What one pass over the listing finds for the type and size columns, kept between frames so a streamed batch only pays for
+/// its own entries: the kinds and archive parts of the first [`SCAN`] entries, and the biggest size of all of them (a folder
+/// counts as 100 GB, as the size column's one-unit form has always reckoned it).
+#[derive(Debug, Default)]
+pub(super) struct Scan {
+    kinds: Kinds,
+    parts: Vec<&'static str>,
+    most: u64,
+    /// How many entries have been looked at.
+    seen: usize,
+}
+
+impl Scan {
+    /// Looks at the entries past the ones already seen, and says how many that was. The caller says the earlier ones
+    /// still stand as they were.
+    fn extend(&mut self, entries: &[rf_core::Entry]) -> usize {
+        for (i, e) in entries[self.seen..].iter().enumerate() {
+            self.most = self.most.max(if e.is_dir() { 100 << 30 } else { e.size });
+            if self.seen + i >= SCAN {
+                continue;
+            }
+            self.kinds.add(e.is_dir(), &e.ext);
+            if let Some(part) = icons::part_of_archive(e)
+                && !self.parts.contains(&part)
+            {
+                self.parts.push(part);
+            }
+        }
+        let looked = entries.len() - self.seen;
+        self.seen = entries.len();
+        looked
+    }
+
+    /// Whether the type column has nothing to show.
+    fn types_empty(&self) -> bool {
+        !self.kinds.dir && self.kinds.exts.is_empty() && self.kinds.longest_more.is_none() && self.parts.is_empty()
+    }
 }
 
 /// Fixed timestamp well in the past (2024-12-28 22:58:00 UTC) for the date probe in [`Key`] and the full-date sample.
@@ -176,6 +224,92 @@ fn folder_tagged<'a>(store: &'a rf_core::tags::TagStore, dir: Option<&std::path:
     }
 }
 
+/// What the texts that do not come from the listing depend on. The hour is in it because the date forms are taken from now:
+/// they are measured again at most once an hour, as they were when a listing change happened to come after the clock moved.
+#[derive(Clone, Debug, PartialEq)]
+struct StaticKey {
+    probes: [String; 2],
+    date_format: crate::settings::DatePref,
+    language: usize,
+    size_step: Option<usize>,
+    calc_link: bool,
+    font: SharedString,
+    rem: u32,
+    hour: i64,
+}
+
+/// The measured widths of those texts: the widest date form, the widest size form (in no one unit), the seven headings in
+/// `col_widths` order, and the sort number beside a heading's arrow.
+#[derive(Clone, Copy, Debug)]
+struct Statics {
+    date_w: f32,
+    size_w: f32,
+    headings: [f32; 7],
+    sort_number: f32,
+}
+
+/// A type label whose width is kept: a file's extension, the folder label, or a split archive part's.
+#[derive(Debug, PartialEq)]
+enum Label {
+    Ext(Arc<str>),
+    Dir,
+    Part(&'static str),
+}
+
+/// The scan of a listing and which listing it belongs to. It may only grow while batches are added to that listing:
+/// the view counts a new listing whenever the entries are replaced or changed in place (`FolderView::entries_listing`),
+/// and that, or a shorter listing, starts the scan again. The listing is told apart by that count, not by where the
+/// entries sit in memory: keeping a `Weak` to them made every batch move the list to a new allocation
+/// (`Arc::make_mut`), so the scan never grew. A shell folder's listing is replaced item by item as it is read again,
+/// so it is scanned whole every time.
+#[derive(Debug)]
+struct ScanState {
+    listing: u64,
+    scan: Scan,
+}
+
+/// The scan for this listing, and how many entries it looked at this time.
+fn scan_of<'a>(state: &'a mut Option<ScanState>, entries: &[rf_core::Entry], listing: u64, shell: bool) -> (&'a Scan, usize) {
+    let grows = !shell && state.as_ref().is_some_and(|s| s.listing == listing && entries.len() >= s.scan.seen);
+    if !grows {
+        *state = Some(ScanState { listing, scan: Scan::default() });
+    }
+    let state = state.as_mut().expect("just set");
+    let looked = state.scan.extend(entries);
+    (&state.scan, looked)
+}
+
+/// The width of a type label, measured once while the font, size and language stand (the cache is emptied when they change).
+fn label_w(labels: &mut Vec<(Label, f32)>, label: Label, text: impl FnOnce() -> String, width: &impl Fn(&str, Pixels) -> f32, size: Pixels) -> f32 {
+    if let Some((_, w)) = labels.iter().find(|(l, _)| *l == label) {
+        return *w;
+    }
+    let w = width(&text(), size);
+    labels.push((label, w));
+    w
+}
+
+/// What the last measurement was made for, and the pieces of it that a new batch does not change.
+#[derive(Debug)]
+pub(super) struct Cache {
+    key: Key,
+    statics: Option<(StaticKey, Statics)>,
+    scan: Option<ScanState>,
+    labels: Vec<(Label, f32)>,
+    /// The size column in one unit: the biggest size it was measured for, the unit, and the width.
+    step_w: Option<(u64, Option<usize>, f32)>,
+    /// The tag column: the folder, how many tagged items and which tags, the tag names as they stand, and the width.
+    tag_w: Option<(Option<PathBuf>, usize, u64, u64, f32)>,
+    /// The Git column: the status, the folder, and the width.
+    git_w: Option<(Weak<rf_win::git::GitStatus>, PathBuf, f32)>,
+}
+
+impl Cache {
+    fn new(key: Key) -> Self {
+        Self { key, statics: None, scan: None, labels: Vec::new(), step_w: None, tag_w: None, git_w: None }
+    }
+}
+
 impl FolderView {
     /// Measures the automatic columns when something they depend on changed (see the module's text). Called at the start of a frame
     /// that draws the details list.
@@ -185,9 +319,9 @@ impl FolderView {
         let date_format = prefs.date_format;
         let style = window.text_style();
         let rem = f32::from(window.rem_size());
-        let dir = if self.is_search() { None } else { self.location().path() };
+        let dir = if self.is_search() { None } else { self.location().path().map(Path::to_path_buf) };
         let store = &cx.global::<crate::tags::Tags>().0;
-        let tagged = folder_tagged(store, dir, self.col_prefs(cx).tags);
+        let tagged = folder_tagged(store, dir.as_deref(), self.col_prefs(cx).tags);
         let tags_sig = tagged.iter().fold(0u64, |h, t| t.tags.iter().fold(h.rotate_left(7) ^ 0x9E37, |h, id| h.wrapping_mul(31).wrapping_add(u64::from(*id))));
         let key = Key {
             listing: self.entries_gen,
@@ -202,9 +336,10 @@ impl FolderView {
             rem: rem.to_bits(),
             tags: (tagged.len(), tags_sig),
         };
-        if self.auto_key.as_ref() == Some(&key) {
+        if self.auto_cache.as_ref().is_some_and(|c| c.key == key) {
             return;
         }
+        let mut cache = self.auto_cache.take().unwrap_or_else(|| Cache::new(key.clone()));
         let (sm, xs) = (px(rem * 0.875), px(rem * 0.75));
         let font = style.font();
         let ts = window.text_system();
@@ -217,61 +352,126 @@ impl FolderView {
         };
         let widest = |texts: &[String], size: Pixels| texts.iter().map(|s| width(s, size)).fold(0., f32::max);
         let heading = |label: &str| width(label, xs);
-
-        // dates: the widest forms the formatter gives in the style that is set (a full date; the longest "… ago" forms)
         let now = chrono::Utc::now().timestamp_millis();
-        let dates: Vec<String> = [PROBE_TIME_MS, now - 59 * 60_000, now - 23 * 3_600_000, now - 6 * DAY].into_iter().map(format::datetime).collect();
-        let date_w = widest(&dates, sm);
-        // sizes: four digits, three with a unit, a decimal point; and the "calculate" link of a folder, which is drawn smaller
-        let sizes: Vec<String> = match key.size_step {
-            None => [1023, 1023 << 10, 104_752_742, 10_726_932_152, 1023 << 30].iter().map(|b| format::size(*b)).collect(),
-            // in one unit the biggest size is the widest; a folder's is not known yet, so there is room for one of 100 GB
-            Some(_) => {
-                let most = self.entries.iter().map(|e| if e.is_dir() { 100 << 30 } else { e.size }).max().unwrap_or(0);
-                vec![format::size_in_step(most, key.size_step)]
+
+        // the texts that do not come from the listing, measured once while what they depend on stands
+        let static_key = StaticKey {
+            probes: key.probes.clone(),
+            date_format,
+            language: key.language,
+            size_step: key.size_step,
+            calc_link: key.calc_link,
+            font: key.font.clone(),
+            rem: key.rem,
+            hour: now.div_euclid(3_600_000),
+        };
+        if cache.statics.as_ref().map(|(k, _)| k) != Some(&static_key) {
+            // dates: the widest forms the formatter gives in the style that is set (a full date; the longest "… ago" forms)
+            let dates: Vec<String> = [PROBE_TIME_MS, now - 59 * 60_000, now - 23 * 3_600_000, now - 6 * DAY].into_iter().map(format::datetime).collect();
+            // sizes: four digits, three with a unit, a decimal point; and the "calculate" link of a folder, which is drawn smaller
+            let sizes: Vec<String> = match key.size_step {
+                None => [1023, 1023 << 10, 104_752_742, 10_726_932_152, 1023 << 30].iter().map(|b| format::size(*b)).collect(),
+                Some(_) => Vec::new(),
+            };
+            let statics = Statics {
+                date_w: widest(&dates, sm),
+                size_w: widest(&sizes, sm).max(if key.calc_link { width(t!("Boyutu hesapla"), xs) } else { 0. }),
+                headings: [
+                    heading(t!("Değiştirme tarihi")),
+                    heading(t!("Oluşturma tarihi")),
+                    heading(t!("Tür")),
+                    heading(t!("Boyut")),
+                    heading(t!("Dosya etiketi")),
+                    heading(t!("Git durumu")),
+                    heading(t!("Eşitleme durumu")),
+                ],
+                sort_number: ["1", "2", "3"].iter().map(|n| width(n, px(10.))).fold(0., f32::max),
+            };
+            cache.statics = Some((static_key, statics));
+            cache.labels.clear();
+            cache.step_w = None;
+            cache.tag_w = None;
+            cache.git_w = None;
+        }
+        let statics = cache.statics.as_ref().expect("just measured").1;
+        let (date_w, headings, sort_number) = (statics.date_w, statics.headings, statics.sort_number);
+
+        let Cache { scan: scan_state, labels, step_w, tag_w: tag_cache, git_w: git_cache, .. } = &mut cache;
+        // types and the biggest size: what this listing has, looking only at what arrived since the last frame
+        let shell = matches!(self.location(), rf_core::Location::Shell { .. });
+        let (scan, _) = scan_of(scan_state, &self.entries, self.entries_listing, shell);
+        let mut type_w = 0.;
+        for ext in scan.kinds.exts.iter().chain(scan.kinds.longest_more.iter()) {
+            type_w = f32::max(type_w, label_w(labels, Label::Ext(ext.clone()), || icons::type_label_of(false, ext), &width, sm));
+        }
+        if scan.kinds.dir {
+            type_w = f32::max(type_w, label_w(labels, Label::Dir, || icons::type_label_of(true, ""), &width, sm));
+        }
+        for part in &scan.parts {
+            type_w = f32::max(type_w, label_w(labels, Label::Part(*part), || icons::part_label(part), &width, sm));
+        }
+        let types_empty = scan.types_empty();
+        // in one unit the biggest size is the widest; a folder's is not known yet, so there is room for one of 100 GB
+        let size_w = match key.size_step {
+            None => statics.size_w,
+            Some(_) => match step_w {
+                Some((most, step, w)) if *most == scan.most && *step == key.size_step => *w,
+                _ => {
+                    let w = width(&format::size_in_step(scan.most, key.size_step), sm)
+                        .max(if key.calc_link { width(t!("Boyutu hesapla"), xs) } else { 0. });
+                    *step_w = Some((scan.most, key.size_step, w));
+                    w
+                }
+            },
+        };
+        // tags: the dots (8 px and a gap each) and the first tag's name, while the folder's tags and their names stand
+        let defs_sig = store.defs.iter().fold(0u64, |h, d| {
+            d.name.bytes().fold(h.rotate_left(7) ^ u64::from(d.id), |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b)))
+        });
+        let tag_w = match tag_cache {
+            Some((d, n, sig, defs, w)) if d.as_deref() == dir.as_deref() && *n == tagged.len() && *sig == tags_sig && *defs == defs_sig => *w,
+            _ => {
+                let w = tagged
+                    .iter()
+                    .map(|t| {
+                        let name = t.tags.first().and_then(|id| store.def(*id)).map(|d| width(&crate::i18n::td(&d.name), sm)).unwrap_or(0.);
+                        t.tags.len() as f32 * 12. + name
+                    })
+                    .fold(0., f32::max);
+                *tag_cache = Some((dir.clone(), tagged.len(), tags_sig, defs_sig, w));
+                w
             }
         };
-        let size_w = widest(&sizes, sm).max(if key.calc_link { width(t!("Boyutu hesapla"), xs) } else { 0. });
-        // types: what this listing has
-        let k = kinds(self.entries.iter().take(SCAN).map(|e| (e.is_dir(), &e.ext)));
-        let mut types: Vec<String> = k.exts.iter().chain(k.longest_more.iter()).map(|ext| icons::type_label_of(false, ext)).collect();
-        if k.dir {
-            types.push(icons::type_label_of(true, ""));
-        }
-        let parts: std::collections::BTreeSet<&str> = self.entries.iter().take(SCAN).filter_map(|e| icons::part_of_archive(e)).collect();
-        types.extend(parts.into_iter().map(icons::part_label));
-        let type_w = widest(&types, sm);
-        // tags: the dots (8 px and a gap each) and the first tag's name
-        let tag_w = tagged
-            .iter()
-            .map(|t| {
-                let name = t.tags.first().and_then(|id| store.def(*id)).map(|d| width(&crate::i18n::td(&d.name), sm)).unwrap_or(0.);
-                t.tags.len() as f32 * 12. + name
-            })
-            .fold(0., f32::max);
         // git: the states this folder's items have now (a new state is a new status, and the column is measured again)
-        let git_w = match (&self.git, dir) {
-            (Some(g), Some(d)) => rf_win::git::states_in(g, d).into_iter().map(|s| width(super::git_label(s), sm)).fold(0., f32::max),
+        let git_w = match (&self.git, dir.as_deref()) {
+            (Some(g), Some(d)) => match git_cache {
+                Some((status, gd, w)) if Weak::ptr_eq(status, &Arc::downgrade(g)) && gd.as_path() == d => *w,
+                _ => {
+                    let w = rf_win::git::states_in(g, d).into_iter().map(|s| width(super::git_label(s), sm)).fold(0., f32::max);
+                    *git_cache = Some((Arc::downgrade(g), d.to_path_buf(), w));
+                    w
+                }
+            },
             _ => 0.,
         };
-        let sort_number = ["1", "2", "3"].iter().map(|n| width(n, px(10.))).fold(0., f32::max);
         let tags_any = dir.is_none() || !tagged.is_empty();
 
         let fit_explorer = |width: f32, minimum: f32| if explorer_look { width.max(minimum) } else { width };
         self.auto_cols = AutoCols {
             w: [
-                Some(fit_explorer(fit(date_w, heading(t!("Değiştirme tarihi")), AIR), EXPLORER_MIN[0])),
-                Some(fit_explorer(fit(date_w, heading(t!("Oluşturma tarihi")), AIR), EXPLORER_MIN[1])),
-                (!types.is_empty()).then(|| fit_explorer(fit(type_w, heading(t!("Tür")), AIR), EXPLORER_MIN[2])),
-                Some(fit_explorer(fit(size_w, heading(t!("Boyut")), 0.), EXPLORER_MIN[3])),
-                (!tagged.is_empty()).then(|| fit(tag_w, heading(t!("Dosya etiketi")), AIR)),
-                (key.git != 0).then(|| fit(git_w, heading(t!("Git durumu")), AIR)),
-                Some(fit_sync(heading(t!("Eşitleme durumu")), sort_number, rem)),
+                Some(fit_explorer(fit(date_w, headings[0], AIR), EXPLORER_MIN[0])),
+                Some(fit_explorer(fit(date_w, headings[1], AIR), EXPLORER_MIN[1])),
+                (!types_empty).then(|| fit_explorer(fit(type_w, headings[2], AIR), EXPLORER_MIN[2])),
+                Some(fit_explorer(fit(size_w, headings[3], 0.), EXPLORER_MIN[3])),
+                (!tagged.is_empty()).then(|| fit(tag_w, headings[4], AIR)),
+                (key.git != 0).then(|| fit(git_w, headings[5], AIR)),
+                Some(fit_sync(headings[6], sort_number, rem)),
             ],
             // (a place that is not a folder, and a search, keep the column as it was: its items are not "this folder's")
             tags_any,
         };
-        self.auto_key = Some(key);
+        cache.key = key;
+        self.auto_cache = Some(cache);
     }
 }
 
@@ -279,7 +479,7 @@ impl FolderView {
 mod tests {
     use std::sync::Arc;
 
-    use super::{AIR, ARROW, AutoCols, KINDS, Key, Kinds, NARROWEST, PAD, PROBE_TIME_MS, STOCK_W, WIDEST, automatic, fit, fit_sync, folder_tagged, kept, kinds, probes};
+    use super::{AIR, ARROW, AutoCols, KINDS, Key, Kinds, NARROWEST, PAD, PROBE_TIME_MS, STOCK_W, Scan, WIDEST, automatic, fit, fit_sync, folder_tagged, kept, kinds, probes, scan_of};
 
     fn sample_key(date_format: crate::settings::DatePref) -> Key {
         Key {
@@ -426,5 +626,77 @@ mod tests {
         assert_eq!(in_work[0].path, PathBuf::from("work/a.txt"));
         assert!(folder_tagged(&store, Some(Path::new("work")), false).is_empty(), "hidden tag column skips lookup");
         assert!(folder_tagged(&store, None, true).is_empty());
+    }
+
+    #[test]
+    fn an_extension_from_another_thread_is_not_counted_twice() {
+        // the same text in two different Arcs (interned on different listing threads) is one kind
+        let items = [(false, Arc::from("rs")), (false, Arc::from("rs")), (false, Arc::from("toml"))];
+        let k = kinds(items.iter().map(|(d, x)| (*d, x)));
+        assert_eq!(k.exts.iter().map(|x| &**x).collect::<Vec<_>>(), ["rs", "toml"]);
+    }
+
+    #[test]
+    fn a_scan_grown_batch_by_batch_finds_what_a_whole_scan_finds() {
+        use rf_core::{Entry, EntryKind};
+        let file = |name: &str, size: u64| Entry::new(name, EntryKind::File, size, 0, 0, 0);
+        let mut entries: Vec<Entry> = (0..700).map(|i| file(&format!("f{i}.{}", ["jpg", "png", "txt", "zip"][i % 4]), i as u64 * 1000)).collect();
+        entries.push(Entry::new("folder", EntryKind::Dir, 0, 0, 0, 0));
+        entries.push(file("backup.zip.001", 5));
+        entries.push(file("backup.zip.002", 6));
+        entries.extend((0..80).map(|i| file(&format!("g{i}.ext{i}"), 7)));
+        let mut grown = Scan::default();
+        let mut end = 0;
+        while end < entries.len() {
+            end = (end + 512).min(entries.len());
+            grown.extend(&entries[..end]);
+            let mut whole = Scan::default();
+            whole.extend(&entries[..end]);
+            assert_eq!(grown.kinds, whole.kinds, "kinds at {end}");
+            assert_eq!(grown.parts, whole.parts, "parts at {end}");
+            assert_eq!(grown.most, whole.most, "biggest size at {end}");
+            assert_eq!(grown.types_empty(), whole.types_empty());
+        }
+        assert!(grown.kinds.dir);
+        assert_eq!(grown.parts, ["zip"]);
+        assert_eq!(grown.most, 100 << 30, "a folder counts as 100 GB");
+    }
+
+    #[test]
+    fn a_scan_only_grows_within_the_same_load() {
+        use rf_core::{Entry, EntryKind};
+        let file = |name: &str, size: u64| Entry::new(name, EntryKind::File, size, 0, 0, 0);
+        let mut entries = vec![file("a.jpg", 1), file("b.png", 2)];
+        let mut state = None;
+        let (scan, looked) = scan_of(&mut state, &entries, 1, false);
+        assert_eq!(looked, 2, "the first frame looks at the whole listing");
+        assert_eq!(scan.kinds.exts.len(), 2);
+        // a streamed batch of the same listing: only the new entries are looked at, however often this repeats
+        let mut total = looked;
+        for batch in 0..10 {
+            entries.extend((0..512).map(|i| file(&format!("f{batch}-{i}.txt"), 3)));
+            let (_, looked) = scan_of(&mut state, &entries, 1, false);
+            assert_eq!(looked, 512, "a batch looks at its own entries and no others");
+            total += looked;
+        }
+        assert_eq!(total, entries.len(), "the whole load looked at each entry once");
+        let (scan, looked) = scan_of(&mut state, &entries, 1, false);
+        assert_eq!(looked, 0, "nothing new, nothing looked at");
+        assert_eq!(scan.kinds.exts.len(), 3);
+        // the listing was replaced or changed in place (the watcher, a reload, measured sizes): the view counts a new
+        // listing, and the scan starts again even at the same length, so a changed size is seen
+        entries[0].size = 999;
+        let (scan, looked) = scan_of(&mut state, &entries, 2, false);
+        assert_eq!(looked, entries.len(), "a new listing is scanned whole");
+        assert_eq!(scan.most, 999, "the changed size is in the scan");
+        // a shorter listing under the same count starts again too
+        let (scan, looked) = scan_of(&mut state, &entries[..3], 2, false);
+        assert_eq!(looked, 3);
+        assert_eq!(scan.seen, 3);
+        // a shell folder is scanned whole every time: its items are replaced as they are read again
+        let (_, looked) = scan_of(&mut state, &entries, 2, true);
+        assert_eq!(looked, entries.len());
+        let (_, looked) = scan_of(&mut state, &entries, 2, true);
+        assert_eq!(looked, entries.len(), "and again on the next frame");
     }
 }

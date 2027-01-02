@@ -9,13 +9,13 @@
 //! * a rule whose result would be matched by a rule of the same folder again (a loop) makes no
 //!   steps at all and is reported in [`Plan::loops`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use chrono::{Datelike, FixedOffset, Local};
 
-use super::rule::{Action, FileFact, FileKind, Rule, RuleProblem, clean_value, ext_of, stem_of, trim_name};
-use super::safety::{ProtectedPaths, Refusal, is_inside, is_partial_download, norm};
+use super::rule::{Action, FileFact, FileKind, PreparedFact, PreparedRule, Rule, RuleProblem, clean_value, ext_of, stem_of, trim_name};
+use super::safety::{ProtectedPaths, Refusal, is_inside, is_partial_download, norm, parent_slice};
 use crate::rename;
 
 /// The longest path the organizer makes, in UTF-16 units: Windows' extended-length maximum
@@ -185,22 +185,35 @@ impl Vars<'_> {
     }
 }
 
+/// Whether the template asks for `{year}`, `{month}` or `{day}`, read the way
+/// `expand_template` reads tokens (an unclosed brace is literal text) without building
+/// the expanded string just to throw it away.
 fn uses_date(template: &str) -> bool {
-    let mut used = false;
-    rename::expand_template(template, |tok| {
-        used |= matches!(tok, "year" | "month" | "day");
-        None
-    });
-    used
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else { return false };
+        if matches!(&after[..close], "year" | "month" | "day") {
+            return true;
+        }
+        rest = &after[close + 1..];
+    }
+    false
 }
 
 fn vars_for<'a>(f: &'a FileFact, ctx: &'a PlanContext, template: &str) -> Result<Vars<'a>, SkipReason> {
+    // The date is worked out only when the template asks for it: a `{name}` rename of a
+    // folder full of files paid a time-zone conversion per file for nothing.
     // Only 0 is unknown: a negative time is a real date before 1970 (issue 2615).
-    let t = if f.modified_ms != 0 { f.modified_ms } else { f.created_ms };
-    let date = if t != 0 { ymd(t, ctx.offset_secs) } else { None };
-    if date.is_none() && uses_date(template) {
-        return Err(SkipReason::NoDate);
-    }
+    let date = if uses_date(template) {
+        let t = if f.modified_ms != 0 { f.modified_ms } else { f.created_ms };
+        match if t != 0 { ymd(t, ctx.offset_secs) } else { None } {
+            Some(d) => Some(d),
+            None => return Err(SkipReason::NoDate),
+        }
+    } else {
+        None
+    };
     Ok(Vars { stem: stem_of(&f.name), ext: ext_of(&f.name), kind: &ctx.kind_labels[f.kind.index()], ymd: date })
 }
 
@@ -284,12 +297,23 @@ fn dest_root(rule: &Rule) -> Option<PathBuf> {
 struct Usable {
     idx: usize,
     root: String,
+    /// The rule's conditions cleaned and folded once for the whole plan.
+    prepared: PreparedRule,
+    /// Where the rule sends files, as far as it is fixed, already through `norm`: shortcuts to
+    /// it are left alone, and that is asked for every file the rule takes.
+    dest_root_norm: Option<String>,
 }
 
 struct Cand {
     fact: usize,
     rule: usize,
+    /// The rule's place in `usable`, for its root and the rules that share it.
+    usable: usize,
+    /// The file's path and its destination, each through `norm` once: the loop check and the
+    /// naming below both compare them, and the destination's text is what `taken` keeps.
+    src_norm: String,
     dest: Result<Dest, SkipReason>,
+    dest_norm: Option<String>,
 }
 
 /// Does `rule` see this file: it lies in the rule's folder (or below it, with subfolders on)?
@@ -299,6 +323,9 @@ fn covers(u: &Usable, rule: &Rule, parent: &str) -> bool {
 
 pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
     let mut out = Plan::default();
+    // The protected places, normalized once for the whole run: they do not change while it
+    // runs, and every file below is asked about against them.
+    let protected = ctx.protected.normed();
 
     let mut usable: Vec<Usable> = Vec::new();
     for (idx, r) in rules.iter().enumerate() {
@@ -307,52 +334,83 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
         }
         if let Err(p) = r.validate() {
             out.unusable.push((r.id, r.name.clone(), Unusable::Problem(p)));
-        } else if let Some(why) = ctx.protected.refuse(&r.folder, r.subfolders) {
-            out.unusable.push((r.id, r.name.clone(), Unusable::Refused(why)));
+        } else if !r.folder.is_absolute() {
+            out.unusable.push((r.id, r.name.clone(), Unusable::Refused(Refusal::NotAbsolute)));
         } else {
-            usable.push(Usable { idx, root: norm(&r.folder) });
+            let root = norm(&r.folder);
+            if let Some(why) = protected.refuse_norm(&root, r.subfolders) {
+                out.unusable.push((r.id, r.name.clone(), Unusable::Refused(why)));
+            } else {
+                usable.push(Usable { idx, root, prepared: r.prepare(), dest_root_norm: dest_root(r).map(|d| norm(&d)) });
+            }
         }
+    }
+    // The usable rules of each folder, for the loop check: it asks only about the rules that
+    // share the folder a result lands in, not about every rule for every file.
+    let mut by_root: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, u) in usable.iter().enumerate() {
+        by_root.entry(u.root.as_str()).or_default().push(i);
     }
 
     // 1. which rule takes which file, and where it wants it
+    let fold_names = usable.iter().any(|u| u.prepared.needs_folded());
     let mut cands: Vec<Cand> = Vec::new();
     for (fi, f) in facts.iter().enumerate() {
-        if f.hidden || is_partial_download(&f.name) || ctx.protected.is_app_file(&f.path) {
+        if f.hidden || is_partial_download(&f.name) {
             out.ignored += 1;
             continue;
         }
-        let parent = f.path.parent().map(norm).unwrap_or_default();
-        let Some(u) = usable.iter().find(|u| covers(u, &rules[u.idx], &parent) && rules[u.idx].matches(f, ctx.now_ms)) else { continue };
+        // The file's path through `norm` once: whether it is the app's own, which folder it
+        // sits in, and later whether it already is where the rule wants it.
+        let src_norm = norm(&f.path);
+        if protected.is_app_file_norm(&src_norm) {
+            out.ignored += 1;
+            continue;
+        }
+        let parent = parent_slice(&src_norm);
+        let folded = fold_names.then(|| PreparedFact::new(f));
+        let Some((ui, u)) = usable.iter().enumerate().find(|(_, u)| covers(u, &rules[u.idx], &parent) && u.prepared.matches(f, folded.as_ref(), ctx.now_ms)) else { continue };
         let rule = &rules[u.idx];
-        if let (Some(target), Some(root)) = (&f.link_target, dest_root(rule))
-            && is_inside(&norm(target), &norm(&root))
+        if let (Some(target), Some(root)) = (&f.link_target, &u.dest_root_norm)
+            && is_inside(&norm(target), root)
         {
             out.ignored += 1;
             continue;
         }
-        cands.push(Cand { fact: fi, rule: u.idx, dest: wanted(rule, f, ctx) });
+        let dest = wanted(rule, f, ctx);
+        let dest_norm = match &dest {
+            Ok(Dest::Move(p)) => Some(norm(p)),
+            _ => None,
+        };
+        cands.push(Cand { fact: fi, rule: u.idx, usable: ui, src_norm, dest, dest_norm });
     }
 
     // 2. loops: would a rule of the same folder take the result again?
     let mut looping: HashSet<usize> = HashSet::new();
     for c in &cands {
-        let (rule, f) = (&rules[c.rule], &facts[c.fact]);
-        let Ok(Dest::Move(dest)) = &c.dest else { continue };
-        if norm(dest) == norm(&f.path) {
+        // A rule already known to loop is reported once and makes no steps, so its other
+        // files are not cloned and checked again.
+        if looping.contains(&c.rule) {
             continue;
         }
-        let root = norm(&rule.folder);
-        let dest_dir = dest.parent().map(norm).unwrap_or_default();
-        if !is_inside(&dest_dir, &root) {
+        let f = &facts[c.fact];
+        let (Ok(Dest::Move(dest)), Some(dest_norm)) = (&c.dest, &c.dest_norm) else { continue };
+        if *dest_norm == c.src_norm {
+            continue;
+        }
+        let root = &usable[c.usable].root;
+        let dest_dir = parent_slice(dest_norm);
+        if !is_inside(&dest_dir, root) {
             continue;
         }
         let mut result = f.clone();
         result.path = dest.clone();
         result.name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         result.kind = (ctx.classify)(&ext_of(&result.name).to_lowercase());
-        let again = usable.iter().filter(|x| x.root == root).any(|x| {
-            let xr = &rules[x.idx];
-            (xr.subfolders || dest_dir == root) && xr.matches(&result, ctx.now_ms)
+        let folded = fold_names.then(|| PreparedFact::new(&result));
+        let again = by_root.get(root.as_str()).into_iter().flatten().any(|&x| {
+            let xr = &rules[usable[x].idx];
+            (xr.subfolders || &*dest_dir == root.as_str()) && usable[x].prepared.matches(&result, folded.as_ref(), ctx.now_ms)
         });
         if again {
             looping.insert(c.rule);
@@ -366,6 +424,9 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
 
     // 3. names that are free, in the order of the facts
     let mut taken: HashSet<String> = HashSet::new();
+    // The next clash number to try for a destination that has clashed before, so a thousand
+    // files wanting one name do not each walk the taken numbers again from the plain name.
+    let mut next_clash: HashMap<String, u32> = HashMap::new();
     for c in cands {
         if looping.contains(&c.rule) {
             continue;
@@ -387,28 +448,52 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
             }
             Dest::Move(p) => p,
         };
-        if norm(&base) == norm(&f.path) {
+        let dest_norm = c.dest_norm.expect("a move destination is normalized when it is planned");
+        if dest_norm == c.src_norm {
             out.in_place += 1;
             continue;
         }
         let dir = base.parent().map(Path::to_path_buf).unwrap_or_default();
-        if ctx.protected.refuse_dest(&dir).is_some() {
+        if protected.refuse_dest_norm(&parent_slice(&dest_norm)).is_some() {
             out.skipped.push(skip(SkipReason::ProtectedDest));
             continue;
         }
         let name = base.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut dest = base;
-        let mut n = 1u32;
+        let mut dest_norm = dest_norm;
+        let mut n = next_clash.get(&dest_norm).copied().unwrap_or(1);
+        // Kept only once a clash makes it worth remembering for the next file.
+        let mut base_norm = None;
+        if n > 1 {
+            base_norm = Some(dest_norm.clone());
+            dest = dir.join(numbered_name(&name, n));
+            dest_norm = norm(&dest);
+        }
         let ok = loop {
-            if !taken.contains(&norm(&dest)) && !(ctx.exists)(&dest) {
-                break true;
+            if n > MAX_CLASH {
+                break false;
+            }
+            // A name this plan has taken, or found taken on disk, is not asked about again:
+            // the plan is one point-in-time answer, and taken names only accumulate.
+            if !taken.contains(&dest_norm) {
+                if !(ctx.exists)(&dest) {
+                    break true;
+                }
+                taken.insert(dest_norm.clone());
+            }
+            if base_norm.is_none() {
+                base_norm = Some(dest_norm.clone());
             }
             n += 1;
             if n > MAX_CLASH {
                 break false;
             }
             dest = dir.join(numbered_name(&name, n));
+            dest_norm = norm(&dest);
         };
+        if let Some(base_norm) = base_norm {
+            next_clash.insert(base_norm, n + 1);
+        }
         if !ok {
             out.skipped.push(skip(SkipReason::TooManyClashes));
             continue;
@@ -417,7 +502,7 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
             out.skipped.push(skip(SkipReason::PathTooLong));
             continue;
         }
-        taken.insert(norm(&dest));
+        taken.insert(dest_norm);
         out.steps.push(step(Dest::Move(dest)));
     }
     out
@@ -614,6 +699,43 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    fn same_name_files_keep_the_numbering_and_use_a_gap_on_disk() {
+        let mut r = rule(1, "r", vec![ext(&["jpg"])], to_pics());
+        r.subfolders = true;
+        let facts: Vec<FileFact> = (0..5).map(|i| file(&format!(r"{DL}\alt{i}"), "a.jpg")).collect();
+        // the plain name, (2) and (4) are on disk: the gap at (3) is used, then numbering goes on
+        let existing = [format!(r"{PICS}\a.jpg"), format!(r"{PICS}\a (2).jpg"), format!(r"{PICS}\a (4).jpg")];
+        let existing: Vec<&str> = existing.iter().map(String::as_str).collect();
+        let p = run(&[r], &facts, &existing);
+        let dest: Vec<String> = moved(&p).into_iter().map(|(_, d)| d).collect();
+        assert_eq!(
+            dest,
+            [
+                format!(r"{PICS}\a (3).jpg"),
+                format!(r"{PICS}\a (5).jpg"),
+                format!(r"{PICS}\a (6).jpg"),
+                format!(r"{PICS}\a (7).jpg"),
+                format!(r"{PICS}\a (8).jpg"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_template_asks_for_the_date_only_with_a_date_token() {
+        assert!(uses_date("{year}-{name}"));
+        assert!(uses_date(r"{month}\{day}"));
+        assert!(!uses_date("{name}.{ext}"));
+        assert!(!uses_date("{kind}"));
+        // unknown tokens and an unclosed brace are literal text, as in expand_template
+        assert!(!uses_date("{yil} {name}"));
+        assert!(!uses_date("{year"));
+        assert!(!uses_date("{{year}}"));
+        assert!(!uses_date(""));
+    }
+
+    #[test]
     fn extensionless_and_dotted_names_are_numbered_sensibly() {
         assert_eq!(numbered_name("foto.jpg", 2), "foto (2).jpg");
         assert_eq!(numbered_name("LICENSE", 3), "LICENSE (3)");
@@ -718,6 +840,17 @@ mod tests {
         let p = run(&[r], &[file(DL, "IMG_1.jpg")], &[]);
         assert_eq!(p.steps.len(), 1);
         assert!(p.loops.is_empty());
+    }
+
+    #[test]
+
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    fn a_looping_rule_over_many_files_is_reported_once_and_makes_no_steps() {
+        let r = rule(1, "önek", vec![Condition::Name { op: NameOp::Contains, text: "img".into() }], Action::Rename { template: "Foto_{name}.{ext}".into() });
+        let facts: Vec<FileFact> = (0..1_000).map(|i| file(DL, &format!("IMG_{i}.jpg"))).collect();
+        let p = run(&[r], &facts, &[]);
+        assert!(p.steps.is_empty());
+        assert_eq!(p.loops, [(1, "önek".to_string())]);
     }
 
     #[test]

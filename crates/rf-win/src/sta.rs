@@ -50,8 +50,9 @@ static LAUNCH_THREADS: Mutex<Vec<&'static ShellThread>> = Mutex::new(Vec::new())
 const LAUNCH_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
 /// The thread of [`run_drag`]: a second one of the same kind, for drags only.
 static DRAG_THREAD: OnceLock<ShellThread> = OnceLock::new();
-/// The thread of [`run_preview`]: a dedicated STA for `preview_host` (preview handlers and MFPlay).
-static PREVIEW_THREAD: OnceLock<ShellThread> = OnceLock::new();
+/// The threads of [`run_preview`]: a dedicated STA for `preview_host` (preview handlers and MFPlay). The last one is the one in use;
+/// the ones before it were left behind ([`replace_preview_thread`]).
+static PREVIEW_THREADS: Mutex<Vec<&'static ShellThread>> = Mutex::new(Vec::new());
 /// The thread of [`run_clipboard`]: copy, cut and paste only.
 static CLIPBOARD_THREAD: OnceLock<ShellThread> = OnceLock::new();
 /// The thread of [`call_desktops`]: the window switcher's questions about virtual desktops only.
@@ -84,11 +85,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn drain(hwnd: HWND) {
     // (all STA threads share this window procedure: the window says whose queue it is)
     let mine = |t: &&ShellThread| t.hwnd.load(std::sync::atomic::Ordering::SeqCst) == hwnd.0 as isize;
-    let fixed = [DRAG_THREAD.get(), PREVIEW_THREAD.get(), CLIPBOARD_THREAD.get(), DESKTOPS_THREAD.get()].into_iter().flatten().find(mine);
+    let fixed = [DRAG_THREAD.get(), CLIPBOARD_THREAD.get(), DESKTOPS_THREAD.get()].into_iter().flatten().find(mine);
     let Some(t) = fixed
         .or_else(|| SHELL_THREADS.lock().iter().copied().find(mine))
         .or_else(|| MENU_THREADS.lock().iter().copied().find(mine))
         .or_else(|| LAUNCH_THREADS.lock().iter().copied().find(mine))
+        .or_else(|| PREVIEW_THREADS.lock().iter().copied().find(mine))
     else {
         return;
     };
@@ -268,7 +270,32 @@ pub fn run_drag(f: impl FnOnce(HWND) + Send + 'static) {
 /// from the UI window to its owned popup — and conversely a slow preview handler blocked unrelated
 /// shell work.
 pub fn run_preview(f: impl FnOnce(HWND) + Send + 'static) {
-    post(PREVIEW_THREAD.get_or_init(|| start("rf-preview-sta", false)), job(f));
+    // (posted under the lock: a job must not land in the queue of a thread that is just being left)
+    let mut threads = PREVIEW_THREADS.lock();
+    if threads.is_empty() {
+        threads.push(Box::leak(Box::new(start("rf-preview-sta", false))));
+    }
+    post(threads[threads.len() - 1], job(f));
+}
+
+/// Leaves the preview thread behind when it has been in one job for at least `busy_for`, and gives the jobs that wait there to a new
+/// one. `false`: it is not that busy, or too many were left already.
+///
+/// WHY (issue 9033): a preview handler that hangs while it loads held the only preview thread, and no file had a preview again until
+/// a restart. `preview_host` decides when; a busy thread alone says nothing, a video may take long to open.
+pub(crate) fn replace_preview_thread(busy_for: std::time::Duration) -> bool {
+    let mut threads = PREVIEW_THREADS.lock();
+    let Some(&old) = threads.last() else { return false };
+    if threads.len() >= MAX_SHELL_THREADS || !is_stuck(*old.busy_since.lock(), std::time::Instant::now(), busy_for) {
+        return false;
+    }
+    let fresh = start_async("rf-preview-sta", false);
+    threads.push(fresh);
+    let waiting = std::mem::take(&mut *old.queue.lock());
+    for job in waiting {
+        post(fresh, job);
+    }
+    true
 }
 
 /// Runs `f` on the clipboard thread: a thread like the shell thread (OLE, a message pump, a hidden owner window that `f` receives,
@@ -689,6 +716,32 @@ mod tests {
         assert_eq!(name.as_deref(), Some("rf-preview-sta"));
     }
 
+    /// Issue 9033. In one job of its own: nothing else of these tests may sit on the preview thread for so long.
+    #[test]
+    fn a_preview_thread_that_hangs_gives_its_jobs_to_a_new_one() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, starts) = std::sync::mpsc::channel();
+        super::run_preview(move |_| {
+            let _ = started.send(std::thread::current().id());
+            let _ = held.recv_timeout(Duration::from_secs(30));
+        });
+        let old = starts.recv_timeout(Duration::from_secs(30)).unwrap();
+        for n in 0..2 {
+            let tx = tx.clone();
+            super::run_preview(move |_| tx.send((n, std::thread::current().id())).unwrap());
+        }
+        assert!(!super::replace_preview_thread(Duration::from_secs(3600)), "not busy for that long");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(super::replace_preview_thread(Duration::from_millis(50)));
+        for n in 0..2 {
+            let (which, on) = rx.recv_timeout(Duration::from_secs(10)).expect("the waiting job ran");
+            assert_eq!(which, n, "in their order");
+            assert_ne!(on, old);
+        }
+        let _ = release.send(());
+    }
+
     #[test]
     fn a_call_that_takes_too_long_gives_none_and_the_thread_lives_on() {
         let slow = super::call(Duration::from_millis(30), || std::thread::sleep(Duration::from_millis(300)));
@@ -699,24 +752,19 @@ mod tests {
 
     #[test]
     fn a_timed_out_call_that_has_not_started_yet_is_skipped() {
-        let t = super::start_async("rf-sta-cancel-test", false);
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        super::post(t, super::job(move |_| {
-            let _ = held.recv_timeout(Duration::from_secs(5));
-        }));
-        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ran_job = ran.clone();
-        assert_eq!(
-            super::call_on(t, Duration::from_millis(40), false, move || {
-                ran_job.store(true, std::sync::atomic::Ordering::Release);
-                7
-            }),
-            None
-        );
-        let _ = release.send(());
-        // Follow-up job runs after the canceled one was popped and skipped.
-        assert_eq!(super::call_on(t, Duration::from_secs(5), false, || 9), Some(9));
-        assert!(!ran.load(std::sync::atomic::Ordering::Acquire), "timed-out queued call must be skipped");
+        // (no thread and no window: the queue runs when the test says so, after the call was given up)
+        let t = super::ShellThread {
+            hwnd: std::sync::atomic::AtomicIsize::new(0),
+            queue: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            busy_since: parking_lot::Mutex::new(None),
+            doing: parking_lot::Mutex::new(""),
+        };
+        let ran = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (skipped, next) = (ran.clone(), ran.clone());
+        assert_eq!(super::call_on(&t, Duration::from_millis(40), false, move || skipped.lock().push("timed out")), None);
+        super::post(&t, super::job(move |_| next.lock().push("next")));
+        super::run_queue(&t, super::HWND::default());
+        assert_eq!(*ran.lock(), ["next"], "the call that timed out in the queue is skipped, the job after it runs");
     }
 
     /// Issue 6856: a job that lets messages through while it waits (a dialog, a COM call) runs the jobs that come in meanwhile. After

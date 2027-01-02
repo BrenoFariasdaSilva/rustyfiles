@@ -8,6 +8,9 @@
 //! for pins that share a program, and only a match counts: a program opened with a document, or by another program, has arguments no
 //! pin names, and is matched as before.
 //!
+//! Two products can also run without any id: then all their windows are one group, named after the program. Such a group is split by
+//! what started each process before the pins are compared with it.
+//!
 //! The arguments of other programs can hold private things. They are compared here and not kept, logged or passed on.
 
 use std::borrow::Cow;
@@ -22,9 +25,10 @@ use crate::tasklist::Task;
 /// What a pin starts, and the id of the running group that was started that way.
 pub type Claims = Vec<(Launch, String)>;
 
-/// The groups that were started by one of several pins of the same program. Blocks (it asks the processes, and reads the shortcuts
-/// the first time): call off the interface thread. Nearly always there is nothing to ask: no two pins share a program.
-pub fn claims(pins: &[PinnedApp], groups: &[(String, Vec<Task>)]) -> Claims {
+/// The groups that were started by one of several pins of the same program. A group named after that program is split first when its
+/// processes were started by different pins. Blocks (it asks the processes, and reads the shortcuts the first time): call off the
+/// interface thread. Nearly always there is nothing to ask: no two pins share a program.
+pub fn claims(pins: &[PinnedApp], groups: &mut Vec<(String, Vec<Task>)>) -> Claims {
     claims_with(pins, groups, pin_args, |pid| {
         let line = super::identity::command_line_of(pid)?;
         // (the first word is the program)
@@ -47,7 +51,7 @@ pub fn with_ids<'a>(pins: Cow<'a, [PinnedApp]>, claims: &Claims) -> Cow<'a, [Pin
 /// [`claims`] with the reading of a pin's and of a process's arguments given. Pure.
 fn claims_with(
     pins: &[PinnedApp],
-    groups: &[(String, Vec<Task>)],
+    groups: &mut Vec<(String, Vec<Task>)>,
     pin_args: impl Fn(&Launch) -> Option<Vec<String>>,
     process_args: impl Fn(u32) -> Option<Vec<String>>,
 ) -> Claims {
@@ -58,8 +62,8 @@ fn claims_with(
     }
     // how many arguments a pin and a group have in common, the pin and the group
     let mut found: Vec<(usize, &Launch, &str)> = Vec::new();
-    for (key, tasks) in groups {
-        // (a group named after its program can hold windows of both pins, and one with a pin of its own is not in question)
+    for (key, tasks) in groups.iter() {
+        // (a group named after its program can hold windows of both pins: see `split_by_pin`; one with a pin of its own is not in question)
         let theirs: Vec<&&PinnedApp> = sharing.iter().filter(|p| p.exe.as_deref() != Some(key.as_str()) && pin_matches(p, key, tasks)).collect();
         if theirs.is_empty() || pins.iter().any(|p| p.aumid.as_deref() == Some(key.as_str())) {
             continue;
@@ -83,7 +87,67 @@ fn claims_with(
             out.push((launch.clone(), key.to_string()));
         }
     }
+    let mut n = 0;
+    while n < groups.len() {
+        let theirs: Vec<&PinnedApp> = sharing.iter().copied().filter(|p| p.exe.as_deref() == Some(groups[n].0.as_str()) && !out.iter().any(|(l, _)| *l == p.launch)).collect();
+        if !theirs.is_empty() && !pins.iter().any(|p| p.aumid.as_deref() == Some(groups[n].0.as_str())) {
+            let group = std::mem::take(&mut groups[n]);
+            let parts = split_by_pin(&theirs, group, &pin_args, &process_args, &mut out);
+            let count = parts.len();
+            groups.splice(n..=n, parts);
+            n += count;
+        } else {
+            n += 1;
+        }
+    }
     out
+}
+
+/// A group named after the program that the pins `theirs` share, split into the windows each of them started; `out` gets what is
+/// surely a pin's. AutoCAD and Advance Steel give their processes no id on some PCs, so both are the group `acad.exe`, and AutoCAD
+/// alone went to the first of the two pins (issue 7732). Windows no pin started stay under the program's own name while a pin is left
+/// for them, else with the first pin's, so they never become an icon of their own. Pure.
+fn split_by_pin(
+    theirs: &[&PinnedApp],
+    (key, tasks): (String, Vec<Task>),
+    pin_args: impl Fn(&Launch) -> Option<Vec<String>>,
+    process_args: impl Fn(u32) -> Option<Vec<String>>,
+    out: &mut Claims,
+) -> Vec<(String, Vec<Task>)> {
+    let args: Vec<Option<Vec<String>>> = theirs.iter().map(|p| pin_args(&p.launch)).collect();
+    let mut owners: HashMap<u32, Option<usize>> = HashMap::new();
+    for t in &tasks {
+        owners.entry(t.pid).or_insert_with(|| {
+            let started = process_args(t.pid)?;
+            // the pin that says most about how it starts; the first one among equals
+            let fits = args.iter().enumerate().filter_map(|(i, a)| a.as_ref().filter(|a| started_by(a, &started)).map(|a| (i, a.len())));
+            fits.max_by_key(|&(i, len)| (len, std::cmp::Reverse(i))).map(|(i, _)| i)
+        });
+    }
+    let owner = |t: &Task| owners.get(&t.pid).copied().flatten();
+    let claimed: Vec<usize> = (0..theirs.len()).filter(|i| owners.values().any(|o| *o == Some(*i))).collect();
+    let Some(&first) = claimed.first() else { return vec![(key, tasks)] };
+    // (the part that keeps the program's name: the windows no pin started, or the first pin's)
+    let rest_alone = claimed.len() < theirs.len() && tasks.iter().any(|t| owner(t).is_none());
+    let mut parts: Vec<(String, Vec<Task>)> = Vec::new();
+    for t in tasks {
+        let o = owner(&t).or((!rest_alone).then_some(first));
+        let name = match o {
+            // (still a path to whoever looks at it, and it still ends in the program's file name)
+            Some(i) if rest_alone || i != first => format!("{i}>{key}"),
+            _ => key.clone(),
+        };
+        if let Some(i) = o
+            && !out.iter().any(|(l, _)| *l == theirs[i].launch)
+        {
+            out.push((theirs[i].launch.clone(), name.clone()));
+        }
+        match parts.iter_mut().find(|(k, _)| *k == name) {
+            Some((_, windows)) => windows.push(t),
+            None => parts.push((name, vec![t])),
+        }
+    }
+    parts
 }
 
 /// Whether a process with the arguments `process` was started by a pin with the arguments `pin`: the same ones, or those and more (a
@@ -137,7 +201,7 @@ mod tests {
     }
 
     /// The claims when each process was started with these arguments.
-    fn claimed(pins: &[PinnedApp], groups: &[(String, Vec<Task>)], started: &[(u32, &str)]) -> Claims {
+    fn claimed(pins: &[PinnedApp], groups: &mut Vec<(String, Vec<Task>)>, started: &[(u32, &str)]) -> Claims {
         let pin_args = |l: &Launch| if let Launch::Exe { args, .. } = l { Some(words(args)) } else { None };
         claims_with(pins, groups, pin_args, |pid| started.iter().find(|(p, _)| *p == pid).map(|(_, args)| words(args)))
     }
@@ -157,12 +221,12 @@ mod tests {
         let pins = products();
         let steel = (2, "/language en-US /product ADVS /p <<ADVS>>");
         // only the second product runs: the first pin stays idle
-        let groups = vec![group(STEEL_ID, 2)];
-        let claims = claimed(&pins, &groups, &[steel]);
+        let mut groups = vec![group(STEEL_ID, 2)];
+        let claims = claimed(&pins, &mut groups, &[steel]);
         assert_eq!(shown(&pins, groups, &claims), vec![("AutoCAD".to_string(), vec![]), ("Advance Steel".to_string(), vec![2])]);
         // both run, the second one listed first
-        let groups = vec![group(STEEL_ID, 2), group(ACAD_ID, 1)];
-        let claims = claimed(&pins, &groups, &[steel, (1, "/product ACAD /language en-US")]);
+        let mut groups = vec![group(STEEL_ID, 2), group(ACAD_ID, 1)];
+        let claims = claimed(&pins, &mut groups, &[steel, (1, "/product ACAD /language en-US")]);
         assert_eq!(shown(&pins, groups, &claims), vec![("AutoCAD".to_string(), vec![1]), ("Advance Steel".to_string(), vec![2])]);
     }
 
@@ -170,8 +234,8 @@ mod tests {
     fn a_window_no_pin_started_goes_to_the_pin_that_is_left() {
         // AutoCAD was opened with a drawing, so its arguments are no pin's
         let pins = products();
-        let groups = vec![group(STEEL_ID, 2), group(ACAD_ID, 1)];
-        let claims = claimed(&pins, &groups, &[(2, "/language en-US /product ADVS /p <<ADVS>>"), (1, r"C:\plans\house.dwg")]);
+        let mut groups = vec![group(STEEL_ID, 2), group(ACAD_ID, 1)];
+        let claims = claimed(&pins, &mut groups, &[(2, "/language en-US /product ADVS /p <<ADVS>>"), (1, r"C:\plans\house.dwg")]);
         assert_eq!(claims.len(), 1);
         assert_eq!(shown(&pins, groups, &claims), vec![("AutoCAD".to_string(), vec![1]), ("Advance Steel".to_string(), vec![2])]);
     }
@@ -179,8 +243,8 @@ mod tests {
     #[test]
     fn a_process_that_does_not_tell_its_arguments_is_matched_by_its_program() {
         let pins = products();
-        let groups = vec![group(STEEL_ID, 2)];
-        let claims = claimed(&pins, &groups, &[]);
+        let mut groups = vec![group(STEEL_ID, 2)];
+        let claims = claimed(&pins, &mut groups, &[]);
         assert!(claims.is_empty());
         assert_eq!(shown(&pins, groups, &claims)[0], ("AutoCAD".to_string(), vec![2]), "As before: the first pin of the program");
     }
@@ -188,18 +252,51 @@ mod tests {
     #[test]
     fn nothing_is_asked_when_no_two_pins_share_a_program() {
         let asked = |_: u32| -> Option<Vec<String>> { panic!("A process was asked for its arguments") };
-        let groups = [group(STEEL_ID, 2)];
-        assert!(claims_with(&products()[..1], &groups, |_| Some(Vec::new()), asked).is_empty());
-        // windows without an id of their own are one group for both pins
-        assert!(claims_with(&products(), &[group(ACAD, 1)], |_| Some(Vec::new()), asked).is_empty());
+        let mut groups = vec![group(STEEL_ID, 2), group(ACAD, 1)];
+        assert!(claims_with(&products()[..1], &mut groups, |_| Some(Vec::new()), asked).is_empty());
+    }
+
+    /// Advance Steel's pin stands first, as in the report: AutoCAD alone went to it.
+    #[test]
+    fn windows_without_an_id_go_to_the_pin_that_started_them() {
+        let mut pins = products();
+        pins.reverse();
+        let (acad, steel) = ("/product ACAD /language en-US", "/language en-US /product ADVS /p <<ADVS>>");
+        let both = |a: &[isize], s: &[isize]| vec![("Advance Steel".to_string(), s.to_vec()), ("AutoCAD".to_string(), a.to_vec())];
+        let one = |started: &[(u32, &str)]| {
+            let tasks = started.iter().flat_map(|(pid, _)| group(ACAD, *pid).1).collect();
+            let mut groups = vec![(ACAD.to_string(), tasks)];
+            let claims = claimed(&pins, &mut groups, started);
+            shown(&pins, groups, &claims)
+        };
+        assert_eq!(one(&[(1, acad)]), both(&[1], &[]), "AutoCAD alone");
+        assert_eq!(one(&[(2, steel)]), both(&[], &[2]), "Advance Steel alone");
+        assert_eq!(one(&[(1, acad), (2, steel)]), both(&[1], &[2]));
+        assert_eq!(one(&[(2, steel), (1, acad)]), both(&[1], &[2]));
+        // a drawing opened with a double click: the pin that is left, or the first one when both run
+        let drawing = (3, r"C:\plans\house.dwg");
+        assert_eq!(one(&[drawing, (2, steel)]), both(&[3], &[2]));
+        assert_eq!(one(&[(1, acad), drawing, (2, steel)]), both(&[1], &[3, 2]));
+        assert_eq!(one(&[drawing]), both(&[], &[3]), "As before: the first pin of the program");
+    }
+
+    #[test]
+    fn a_split_group_leaves_no_window_without_a_pin() {
+        let pins = products();
+        let tasks = (1..=3).flat_map(|pid| group(ACAD, pid).1).collect();
+        let mut groups = vec![(ACAD.to_string(), tasks)];
+        let claims = claimed(&pins, &mut groups, &[(1, "/product ACAD /language en-US"), (2, "/language en-US /product ADVS /p <<ADVS>>")]);
+        assert_eq!(groups.iter().map(|(_, t)| t.len()).sum::<usize>(), 3);
+        let items = merge(&with_ids((&pins[..]).into(), &claims), groups, 0);
+        assert!(items.iter().all(|i| !matches!(i, DockItem::App(a) if !a.pinned)), "No icon beside the two pins");
     }
 
     #[test]
     fn the_pin_with_more_matching_arguments_wins() {
         let pins = [pin("Plain", ""), pin("Work", "--profile work"), pin("Work, safe", "--profile work --safe")];
-        let groups = [group("app.work", 1), group("app.plain", 2)];
+        let mut groups = vec![group("app.work", 1), group("app.plain", 2)];
         let started = [(1, r"--profile work --safe C:\a.txt"), (2, "")];
-        let claims = claimed(&pins, &groups, &started);
+        let claims = claimed(&pins, &mut groups, &started);
         assert_eq!(claims, vec![(pins[2].launch.clone(), "app.work".to_string()), (pins[0].launch.clone(), "app.plain".to_string())]);
     }
 

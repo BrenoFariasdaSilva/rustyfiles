@@ -16,6 +16,8 @@ pub fn start(_roots: Vec<PathBuf>, _dir: PathBuf) {
     let ready = crate::on_path("baloosearch6") && crate::on_path("timeout");
     STATUS.store(if ready { 1 } else { 2 }, Ordering::Release);
 }
+/// (KDE's index follows the drives itself)
+pub fn drives_arrived(_letters: &[char], _roots: Vec<PathBuf>, _dir: &Path) {}
 pub fn stop() { STATUS.store(0, Ordering::Release); }
 /// (the index is KDE's: no saved one of ours goes out of date)
 pub fn forget_made_otherwise(_dir: &Path, _left_out: &[String]) {}
@@ -81,7 +83,7 @@ fn candidates(pattern: &str, under: &Path, hidden: bool, max: usize) -> Option<V
         .arg(limit.to_string()).arg("--").args(words)
         .stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     if !output.status.success() { return None; }
-    let excluded = EXCLUDED.read().clone();
+    let excluded = EXCLUDED.read();
     let mut paths = Vec::new();
     for line in output.stdout.split(|b| *b == b'\n') {
         let Ok(name) = std::str::from_utf8(line) else { continue };

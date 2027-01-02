@@ -77,7 +77,7 @@ impl Viewer for DocumentViewer {
                 Doc::Markdown(md) => md,
                 Doc::Html(html) => super::markdown::html_page_as_text(&html),
             };
-            Ok(Markdown::parse(&source, super::markdown::open_link))
+            Ok(Markdown::parse(&rf_convert::heading_signs(&source), super::markdown::open_link, super::markdown::raised))
         }));
         Prepared::new((900.0, 760.0), super::file_name(&f.path))
     }

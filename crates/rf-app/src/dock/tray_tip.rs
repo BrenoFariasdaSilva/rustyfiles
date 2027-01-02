@@ -425,6 +425,9 @@ impl Render for TipView {
         let fill = glass_watch::dock_panel_fill(dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
         let lines = rules::lines_in_height(f32::from(window.viewport_size().height));
         let font = host::dock_font(cx);
+        // (cut only what does not fit: the toolkit adds up the letters one by one to decide that, and joined Persian or Arabic letters
+        // are narrower than that, so a date the window was measured for ended in "…", issue 8949)
+        let cut = measure(&self.text, font.as_deref(), window).is_none_or(|(_, needed)| needed > lines);
         div()
             .size_full()
             .when_some(font, |d, f| d.font_family(f))
@@ -433,7 +436,7 @@ impl Render for TipView {
             .text_size(px(TEXT_PX))
             .px(px(rules::PAD_X))
             .py(px(rules::PAD_Y))
-            .child(div().w_full().line_height(px(rules::LINE_H)).line_clamp(lines).text_ellipsis().child(self.text.clone()))
+            .child(div().w_full().line_height(px(rules::LINE_H)).line_clamp(lines).when(cut, |d| d.text_ellipsis()).child(self.text.clone()))
             .into_any_element()
     }
 }

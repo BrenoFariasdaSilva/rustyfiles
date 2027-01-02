@@ -281,6 +281,7 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
     }
     // (the compact tray, before the first layout)
     ts::set_compact(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_compact));
+    ts::set_wide(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_wide));
     ts::set_two_rows(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_two_rows));
     ts::set_chevron_left(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_chevron_left));
     let all_icons = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_all_icons);
@@ -354,9 +355,9 @@ pub fn shutdown(cx: &mut App) {
 
 /// The "compact tray" switch as the settings have it now (they were read again). When it changed, the strip is laid out again: its
 /// cells are narrower or wider, more or fewer icons fit, and the island gets its new width.
-pub fn apply_compact(on: bool, two_rows: bool, chevron_left: bool, cx: &mut App) {
+pub fn apply_compact(on: bool, wide: bool, two_rows: bool, chevron_left: bool, cx: &mut App) {
     // (all are set: `|` and not `||`)
-    let changed = ts::set_compact(on) | ts::set_two_rows(two_rows) | ts::set_chevron_left(chevron_left);
+    let changed = ts::set_compact(on) | ts::set_wide(wide) | ts::set_two_rows(two_rows) | ts::set_chevron_left(chevron_left);
     if !changed || !cx.has_global::<TrayState>() {
         return;
     }
@@ -737,7 +738,10 @@ pub fn strip_element(pal: Palette, turn: f32, cx: &App) -> Option<AnyElement> {
             .when(dragging == Some(key), |d| d.opacity(0.35))
             .child(picture_of(st, i, ts::ICON * k, host::monitor_work(cx).map_or(1.0, |(s, _)| s), pal, shadow));
         let [hx, hy, hw, hh] = ts::hit_cell_box_with_chevron(j, st.lay.chevron);
-        let hit = div().id(("tray-hit", j)).absolute().when(!vertical, |d| d.left(px(hx * k)).top(px(hy * k)).w(px(hw * k)).h(px(hh * k))).when(vertical, |d| d.top(px(hx * k)).left(px(hy * k)).h(px(hw * k)).w(px(hh * k))).cursor_pointer();
+        let tip = rules::clean(&st.icons()[i].tip);
+        let hit = div().id(("tray-hit", j));
+        let hit = if tip.is_empty() { hit } else { rf_ui::a11y::button(hit, tip) };
+        let hit = hit.absolute().when(!vertical, |d| d.left(px(hx * k)).top(px(hy * k)).w(px(hw * k)).h(px(hh * k))).when(vertical, |d| d.top(px(hx * k)).left(px(hy * k)).h(px(hw * k)).w(px(hh * k))).cursor_pointer();
         row = row.child(cell).child(wire(hit, Source::Strip(j)));
     }
     // where a dragged icon would land
@@ -783,7 +787,8 @@ pub fn strip_element(pal: Palette, turn: f32, cx: &App) -> Option<AnyElement> {
             .when(pressed == Some(Source::Chevron), |d| d.bg(press_bg))
             .child(Icon::new(chevron_icon).rotate(radians(chevron_angle)).size(px(14. * k)).text_color(pal.text_secondary().hsla()));
         let [hx, hy, hw, hh] = ts::hit_chevron_box(n);
-        let hit = div().id(("tray-chevron-hit", n)).absolute().when(!vertical, |d| d.left(px(hx * k)).top(px(hy * k)).w(px(hw * k)).h(px(hh * k))).when(vertical, |d| d.top(px(hx * k)).left(px(hy * k)).h(px(hw * k)).w(px(hh * k))).cursor_pointer();
+        let hit = rf_ui::a11y::toggle_button(div().id(("tray-chevron-hit", n)), if overflow_rect(cx).is_some() { crate::t!("Gizle") } else { crate::t!("Gizli simgeleri göster") }, overflow_rect(cx).is_some())
+            .absolute().when(!vertical, |d| d.left(px(hx * k)).top(px(hy * k)).w(px(hw * k)).h(px(hh * k))).when(vertical, |d| d.top(px(hx * k)).left(px(hy * k)).h(px(hw * k)).w(px(hh * k))).cursor_pointer();
         row = row.child(chevron).child(wire(hit, Source::Chevron));
     }
     Some(
@@ -869,6 +874,14 @@ pub fn overflow_size(cx: &App) -> (f32, f32) {
 }
 
 /// The picture of the overflow panel's cell `k`.
+/// The tip of the icon in cell `k` of the overflow panel, cleaned as its tooltip is; empty when it gave none.
+pub fn overflow_tip(k: usize, cx: &App) -> String {
+    match cx.try_global::<TrayState>().and_then(|st| st.lay.overflow.get(k).map(|&i| (st, i))) {
+        Some((st, i)) => st.icons().get(i).map_or_else(String::new, |icon| rules::clean(&icon.tip)),
+        None => String::new(),
+    }
+}
+
 pub fn overflow_picture(k: usize, size: f32, pal: Palette, cx: &App) -> AnyElement {
     match cx.try_global::<TrayState>().and_then(|st| st.lay.overflow.get(k).map(|&i| (st, i))) {
         Some((st, i)) => picture_of(st, i, size, host::monitor_work(cx).map_or(1.0, |(s, _)| s), pal, super::icon_shadow::opacity(pal, cx)),

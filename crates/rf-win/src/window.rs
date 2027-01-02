@@ -12,6 +12,8 @@ pub fn set_topmost(hwnd: isize, on: bool) -> windows::core::Result<()> {
     unsafe { SetWindowPos(HWND(hwnd as *mut _), Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }
 }
 
+pub fn set_title(hwnd: isize, title: &str) { use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW; let wide: Vec<u16> = title.encode_utf16().chain([0]).collect(); unsafe { let _ = SetWindowTextW(HWND(hwnd as *mut _), windows::core::PCWSTR(wide.as_ptr())); } }
+
 pub fn is_topmost(hwnd: isize) -> bool {
     let ex = unsafe { GetWindowLongPtrW(HWND(hwnd as *mut _), GWL_EXSTYLE) };
     ex as u32 & WS_EX_TOPMOST.0 != 0
@@ -398,6 +400,35 @@ pub fn set_owner(hwnd: isize, owner: isize) {
     unsafe {
         SetWindowLongPtrW(HWND(hwnd as *mut _), GWLP_HWNDPARENT, owner);
     }
+}
+
+/// Whether the program behind `hwnd` hides it by cloaking it. (The shell's own cloaking, a window on another virtual desktop, is not
+/// this.)
+fn cloaked_by_app(hwnd: isize) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let mut state = 0u32;
+    // SAFETY: a plain query into a local; a window that is gone gives an error and leaves it 0.
+    let _ = unsafe { DwmGetWindowAttribute(HWND(hwnd as *mut _), DWMWA_CLOAKED, &mut state as *mut u32 as *mut _, size_of::<u32>() as u32) };
+    state & DWM_CLOAKED_APP != 0
+}
+
+/// Shows a window of ours that its cloaked owner keeps out of sight, and says whether it had to.
+///
+/// WHY (issue 8237): Dia asks for the Save dialog from its about:blank download window. Its log had the picker in front and above that
+/// owner, and nobody saw it. MEASURED (2026-12-30, Windows 11 26300): a window is cloaked together with its owner, also when it gets
+/// that owner afterwards; taking the owner off does not bring it back, uncloaking it after that does. So the picker lets go of the
+/// owner here and stands on its own.
+pub fn show_without_cloaked_owner(hwnd: isize) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let owner = owner_of(hwnd);
+    if owner == 0 || !cloaked_by_app(owner) || !cloaked_by_app(hwnd) {
+        return false;
+    }
+    set_owner(hwnd, 0);
+    let off = windows::core::BOOL(0);
+    // SAFETY: `hwnd` is a window of this process and the value is a BOOL, as the attribute asks.
+    let _ = unsafe { DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_CLOAK, &off as *const _ as _, size_of_val(&off) as u32) };
+    true
 }
 
 /// Puts `hwnd` above the window that owns it, without activating anything.
@@ -824,6 +855,65 @@ pub fn root_window_at_screen_excluding(x: i32, y: i32, skip: isize) -> isize {
     0
 }
 
+/// Whether any part of `hwnd` can be seen: not hidden, minimized or cloaked (another virtual desktop), and not wholly under other
+/// windows. A layered window above may be see-through and covers nothing. Windows has no message for being covered, so this is asked
+/// now and then: one pass over the windows above.
+pub fn in_sight(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgnIndirect, DeleteObject, HRGN, NULLREGION, RGN_DIFF};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsIconic, IsWindowVisible, WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    use windows::core::BOOL;
+
+    /// The visible frame, without the invisible resize border; none for a window that is not on the screen.
+    fn frame(h: HWND) -> Option<RECT> {
+        let (mut cloaked, mut r) = (0u32, RECT::default());
+        // SAFETY: plain queries into locals; a window that is gone gives errors.
+        unsafe {
+            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                return None;
+            }
+            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32);
+            DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut r as *mut RECT).cast(), size_of::<RECT>() as u32).ok()?;
+        }
+        (cloaked == 0).then_some(r)
+    }
+
+    struct Walk {
+        of: HWND,
+        left: HRGN,
+        covered: bool,
+    }
+
+    unsafe extern "system" fn each(h: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam is the address of the `Walk` below, alive during EnumWindows.
+        unsafe {
+            let walk = &mut *(lparam.0 as *mut Walk);
+            if h == walk.of {
+                return BOOL(0);
+            }
+            if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) == 0
+                && let Some(r) = frame(h)
+            {
+                let over = CreateRectRgnIndirect(&r);
+                walk.covered = CombineRgn(Some(walk.left), Some(walk.left), Some(over), RGN_DIFF) == NULLREGION;
+                let _ = DeleteObject(over.into());
+            }
+            BOOL(i32::from(!walk.covered))
+        }
+    }
+
+    let of = HWND(hwnd as *mut _);
+    let Some(own) = frame(of) else { return false };
+    // SAFETY: `walk` lives through EnumWindows, which goes from the top window down and calls back on this thread only.
+    unsafe {
+        let mut walk = Walk { of, left: CreateRectRgnIndirect(&own), covered: false };
+        let _ = EnumWindows(Some(each), LPARAM(&mut walk as *mut Walk as isize));
+        let _ = DeleteObject(walk.left.into());
+        !walk.covered
+    }
+}
+
 /// Whether `h` is see-through for the pointer at the screen point: fully transparent there, or a hole in its shape, like an invisible
 /// overlay another program keeps over the whole screen. Windows answers for this one window and sends it no message, so a program
 /// that hangs holds nothing up. Only the client area can be asked about; the frame and the title bar always count as solid.
@@ -1059,6 +1149,39 @@ mod window_at_point_tests {
     }
 
     #[test]
+    fn a_window_is_out_of_sight_when_minimized_hidden_or_wholly_covered() {
+        use super::in_sight;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWMINNOACTIVE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+        let make = |x: i32, w: i32| unsafe {
+            let inst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap();
+            let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let h = CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP, x, -30000, w, 8, None, None, Some(inst.into()), None).unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            h
+        };
+        let below = make(40, 8);
+        let id = below.0 as isize;
+        let alone = in_sight(id);
+        let left = make(40, 5);
+        let partly = in_sight(id);
+        let right = make(45, 5);
+        let covered = in_sight(id);
+        unsafe { SetWindowPos(right, None, 46, -30000, 5, 8, SWP_NOACTIVATE | SWP_NOZORDER) }.unwrap();
+        let gap = in_sight(id);
+        let mut states = Vec::new();
+        for how in [SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE] {
+            let _ = unsafe { ShowWindow(below, how) };
+            states.push(in_sight(id));
+        }
+        for h in [right, left, below] {
+            let _ = unsafe { DestroyWindow(h) };
+        }
+        assert_eq!((alone, partly, covered, gap), (true, true, false, true), "two windows side by side cover it, with a gap they do not");
+        assert_eq!(states, [false, true, false], "hidden, shown again, minimized");
+        assert!(!in_sight(id), "a window that is gone");
+    }
+
+    #[test]
     fn a_see_through_window_on_top_covers_nothing_and_a_solid_one_does() {
         let below = small_window(true).0 as isize;
         let overlay = small_window(false).0 as isize;
@@ -1095,6 +1218,34 @@ mod window_at_point_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 8237: a window goes out of sight with its cloaked owner and stands on its own afterwards; one whose owner is seen keeps it.
+    #[test]
+    fn a_window_hidden_by_its_cloaked_owner_is_shown_without_it() {
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
+        let make = || {
+            let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let h = unsafe { CreateWindowExW(ex, windows::core::w!("STATIC"), None, WS_POPUP, -30000, -30000, 10, 10, None, None, None, None) }.unwrap();
+            let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+            h
+        };
+        let (owner, ours) = (make(), make());
+        let (o, w) = (owner.0 as isize, ours.0 as isize);
+        set_owner(w, o);
+        assert!(!show_without_cloaked_owner(w), "the owner is there to see");
+        assert_eq!(owner_of(w), o);
+        let on = windows::core::BOOL(1);
+        unsafe { DwmSetWindowAttribute(owner, DWMWA_CLOAK, &on as *const _ as _, size_of_val(&on) as u32) }.unwrap();
+        assert!(cloaked_by_app(w), "Windows hides it with its owner");
+        assert!(show_without_cloaked_owner(w));
+        assert!(!cloaked_by_app(w) && owner_of(w) == 0);
+        assert!(!show_without_cloaked_owner(w), "nothing left to do");
+        unsafe {
+            let _ = DestroyWindow(ours);
+            let _ = DestroyWindow(owner);
+        }
+    }
     use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE;
 
     #[test]

@@ -75,14 +75,50 @@ fn addresses(a: Option<mail_parser::AddressList>) -> String {
         .join(", ")
 }
 
+/// Text that does not say which encoding it is in, where it is clearly no UTF-8: mails from old programs, in the code page of their
+/// PC. (A UTF-8 text with a few broken letters in it stays one.)
+fn old_text(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).is_err().then(|| String::from_utf8_lossy(bytes))?;
+    let broken = text.chars().filter(|c| *c == char::REPLACEMENT_CHARACTER).count();
+    let letters = text.chars().filter(|c| !c.is_ascii()).count() - broken;
+    (broken > letters).then(|| rf_core::textload::detect_and_decode(bytes).0)
+}
+
+/// The text of a part, in the encoding it names, else as [`old_text`] reads it.
+fn part_text<'a>(p: &mail_parser::MessagePart<'a>) -> Option<std::borrow::Cow<'a, str>> {
+    let (text, problems) = p.text_checked()?;
+    let named = p.content_type().is_some_and(|c| c.has_attribute("charset")) && !problems.contains(mail_parser::DecodeProblems::UNKNOWN_CHARSET);
+    if !named && let Some(old) = old_text(&p.decoded()) {
+        return Some(old.into());
+    }
+    Some(text)
+}
+
 pub(crate) fn parse(bytes: &[u8]) -> Option<Mail> {
-    let m = mail_parser::MessageParser::default().parse(bytes)?;
+    // The subject and the names can be in an old code page too, written as they are.
+    let head_end = (0..bytes.len()).find(|&i| bytes[i..].starts_with(b"\n\n") || bytes[i..].starts_with(b"\n\r\n")).unwrap_or(bytes.len());
+    let (head, rest) = bytes.split_at(head_end);
+    let with_head = old_text(head).map(|head| [head.as_bytes(), rest].concat());
+    let m = mail_parser::MessageParser::default().parse(with_head.as_deref().unwrap_or(bytes))?;
     let date = m.date().map(|d| {
         let ms = d.to_timestamp() * 1000;
         rf_core::format::datetime_full(ms)
     });
+    // Some programs send an empty plain text beside the HTML one: the message is only in the HTML then.
+    let all_in_html = m.text_body().all(|p| p.in_html_body() || p.text().is_some_and(|t| t.trim().is_empty()));
+    let parts: Vec<_> = if all_in_html { m.html_body().collect() } else { m.text_body().collect() };
     // (a picture in the middle of a plain mail splits its text into parts, and they are all the message)
-    let body = m.text_bodies().map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let body = parts
+        .iter()
+        .filter_map(|p| match p.kind() {
+            mail_parser::PartKind::Text => part_text(p),
+            mail_parser::PartKind::Html => part_text(p).map(|html| mail_parser::decoders::html::html_to_text(&html).into()),
+            _ => None,
+        })
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     Some(Mail {
         subject: m.subject().unwrap_or_default().into(),
         from: addresses(m.from()).into(),
@@ -284,6 +320,24 @@ The meeting moved to Friday.\r\n\
         assert_eq!(&*super::parse(both.as_bytes()).expect("parses").body, "Hello");
     }
 
+    /// Mails from China, Japan, Taiwan and Korea are often in the encodings used there before UTF-8.
+    #[test]
+    fn mails_in_east_asian_encodings_are_readable() {
+        let mails: [(&str, &str, &[u8], &str); 6] = [
+            ("iso-2022-jp", "GyRCJTMlcyVLJUElTxsoQg==", b"\x1b$B%3%s%K%A%O\x1b(B", "コンニチハ"),
+            ("Shift_JIS", "g1KDk4Nqg2CDbg==", b"\x83\x52\x83\x93\x83\x6a\x83\x60\x83\x6e", "コンニチハ"),
+            ("gb2312", "xOO6ww==", b"\xc4\xe3\xba\xc3", "你好"),
+            ("gb18030", "xOO6ww==", b"\xc4\xe3\xba\xc3", "你好"),
+            ("big5", "p0Gmbg==", b"\xa7\x41\xa6\x6e", "你好"),
+            ("euc-kr", "vsiz5w==", b"\xbe\xc8\xb3\xe7", "안녕"),
+        ];
+        for (charset, subject, body, text) in mails {
+            let head = format!("From: a@example.com\r\nSubject: =?{charset}?B?{subject}?=\r\nContent-Type: text/plain; charset={charset}\r\n\r\n");
+            let m = super::parse(&[head.as_bytes(), body].concat()).expect("parses");
+            assert_eq!((&*m.subject, &*m.body), (text, text), "{charset}");
+        }
+    }
+
     #[test]
     fn loader_populates_mail_and_rtl_paragraphs_and_cleanup_clears_it() {
         let path = std::env::temp_dir().join(format!("rf-email-load-{}.eml", std::process::id()));
@@ -308,6 +362,20 @@ Content-Type: text/plain; charset=utf-8\r\n\
         assert!(viewer.loaded.is_none());
     }
 
+    /// Newsletters and some mail programs send a plain text with nothing in it beside the HTML one.
+    #[test]
+    fn a_mail_with_an_empty_plain_text_shows_its_html_text() {
+        let alternative = "--a\r\nContent-Type: text/plain\r\n\r\n \r\n\r\n--a\r\nContent-Type: text/html\r\n\r\n<p>Your order is on its way.</p>\r\n--a--\r\n";
+        let raw = format!("Subject: Order\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n{alternative}");
+        assert_eq!(&*super::parse(raw.as_bytes()).expect("parses").body, "Your order is on its way.");
+        // the line a mailing list adds below is not the whole message
+        let raw = format!(
+            "Subject: Order\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n{alternative}\
+\r\n--b\r\nContent-Type: text/plain\r\n\r\nSent to the list\r\n--b--\r\n"
+        );
+        assert_eq!(&*super::parse(raw.as_bytes()).expect("parses").body, "Your order is on its way.\n\nSent to the list");
+    }
+
     #[test]
     fn loader_reports_io_and_unreadable_errors() {
         let mut viewer = EmailViewer::default();
@@ -325,5 +393,29 @@ Content-Type: text/plain; charset=utf-8\r\n\
 
         viewer.cleanup();
         assert!(viewer.loaded.is_none());
+    }
+
+    /// Old mail programs wrote the letters of their code page as they are, without saying which one it is.
+    #[test]
+    fn mails_that_do_not_name_their_encoding_are_readable() {
+        let mails: [(&[u8], &[u8], &str, &str); 4] = [
+            (b"Toplant\xfd saati de\xf0i\xfeti", b"Merhaba Ay\xfee, toplant\xfd saati de\xf0i\xfeti, yar\xfdn g\xf6r\xfc\xfe\xfcr\xfcz.", "Toplantı saati değişti", "Merhaba Ayşe, toplantı saati değişti, yarın görüşürüz."),
+            (b"\xc2\xf1\xf2\xf0\xe5\xf7\xe0 \xe7\xe0\xe2\xf2\xf0\xe0", b"\xc7\xe4\xf0\xe0\xe2\xf1\xf2\xe2\xf3\xe9\xf2\xe5, \xc0\xed\xed\xe0! \xc2\xf1\xf2\xf0\xe5\xf7\xe0 \xef\xe5\xf0\xe5\xed\xee\xf1\xe8\xf2\xf1\xff \xed\xe0 \xe7\xe0\xe2\xf2\xf0\xe0.", "Встреча завтра", "Здравствуйте, Анна! Встреча переносится на завтра."),
+            (b"Besprechung f\xfcr M\xfcller", b"Hallo J\xfcrgen, die Besprechung f\xe4llt aus. Sch\xf6ne Gr\xfc\xdfe", "Besprechung für Müller", "Hallo Jürgen, die Besprechung fällt aus. Schöne Grüße"),
+            (b"\xbb\xe1\xd2\xe9\xca\xb1\xbc\xe4", b"\xc4\xe3\xba\xc3\xa3\xac\xbb\xe1\xd2\xe9\xb8\xc4\xb5\xbd\xc3\xf7\xcc\xec\xcf\xc2\xce\xe7\xc8\xfd\xb5\xe3\xa3\xac\xc7\xeb\xd7\xbc\xca\xb1\xb2\xce\xbc\xd3\xa1\xa3", "会议时间", "你好，会议改到明天下午三点，请准时参加。"),
+        ];
+        for (raw_subject, raw_body, subject, body) in mails {
+            let mail = |kind: &[u8]| [b"From: ", raw_subject, b" <a@example.com>\r\nSubject: ", raw_subject, b"\r\n", kind, b"\r\n", raw_body, b"\r\n"].concat();
+            for kind in ["", "Content-Type: text/plain\r\n", "Content-Type: text/html\r\n", "Content-Type: text/plain; charset=x-unknown\r\n"] {
+                let m = super::parse(&mail(kind.as_bytes())).expect("parses");
+                assert_eq!((&*m.subject, &*m.body), (subject, body), "{kind}");
+                assert_eq!(m.from, format!("{subject} <a@example.com>"));
+            }
+        }
+        // one that names its encoding is read in that, and a broken letter does not turn a UTF-8 mail into another encoding
+        let named = super::parse(b"Subject: x\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\n\xfe\xfd").expect("parses");
+        assert_eq!(&*named.body, "þý");
+        let broken = super::parse(&["Subject: çay\r\n\r\nşeker, süt ve ".as_bytes(), b"\xc3"].concat()).expect("parses");
+        assert_eq!((&*broken.subject, &*broken.body), ("çay", "şeker, süt ve \u{fffd}"));
     }
 }

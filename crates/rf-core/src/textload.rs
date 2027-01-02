@@ -42,8 +42,12 @@ fn detect_with_hint(head: &[u8], hint: Option<&[u8]>) -> (&'static Encoding, usi
     // BOM'suz UTF-16: ASCII ağırlıklı metinde her iki bayttan biri 0
     if head.len() >= 4 {
         let pairs = head.len() / 2;
-        let odd0 = head.chunks_exact(2).filter(|p| p[1] == 0 && p[0] != 0).count();
-        let even0 = head.chunks_exact(2).filter(|p| p[0] == 0 && p[1] != 0).count();
+        // both zero columns counted in the one pass over the head
+        let (mut odd0, mut even0) = (0usize, 0usize);
+        for p in head.chunks_exact(2) {
+            odd0 += usize::from(p[1] == 0 && p[0] != 0);
+            even0 += usize::from(p[0] == 0 && p[1] != 0);
+        }
         if odd0 * 10 > pairs * 4 && even0 * 10 < pairs {
             return (UTF_16LE, 0);
         }
@@ -70,6 +74,13 @@ fn guess(bytes: &[u8], hint: Option<&[u8]>) -> &'static Encoding {
     d.guess(hint, true)
 }
 
+/// Whether the lines of a text end with a CR alone, as on an old Mac and in Excel for Mac's "CSV (Macintosh)": its beginning has CRs
+/// and no LF. (One at the very end of the beginning can be half of a CRLF.) Such a text was shown as one long line (#8587).
+fn ends_lines_with_cr(enc: &'static Encoding, head: &[u8]) -> bool {
+    let before_end = &head[..head.len().saturating_sub(1)];
+    enc != UTF_16LE && enc != UTF_16BE && memchr::memchr(b'\r', before_end).is_some() && memchr::memchr(b'\n', head).is_none()
+}
+
 /// Baytları tanınan kodlamayla çözer.
 pub fn detect_and_decode(bytes: &[u8]) -> (String, &'static str) {
     let head = &bytes[..bytes.len().min(SNIFF)];
@@ -81,7 +92,7 @@ pub fn detect_and_decode(bytes: &[u8]) -> (String, &'static str) {
         enc = guess(bytes, hint);
     }
     let (s, _) = enc.decode_without_bom_handling(&bytes[bom..]);
-    (s.into_owned(), enc.name())
+    (if ends_lines_with_cr(enc, head) { s.replace('\r', "\n") } else { s.into_owned() }, enc.name())
 }
 
 /// Satır satır okunan metin dosyası. Satır başları arka planda dizinlenir; dizinlenmiş her
@@ -98,6 +109,8 @@ pub struct TextFile {
     late: OnceLock<&'static Encoding>,
     /// Everything indexed so far is plain English letters, which are the same in every code page.
     plain: AtomicBool,
+    /// [`ends_lines_with_cr`]
+    cr: bool,
     start: u64,
     len: u64,
     /// Satır başlarının bayt konumları (ilk öğe veri başlangıcı).
@@ -128,6 +141,7 @@ impl TextFile {
             hint,
             late: OnceLock::new(),
             plain: AtomicBool::new(enc == UTF_8 && bom == 0 && head.is_ascii()),
+            cr: ends_lines_with_cr(enc, &head),
             start: bom as u64,
             len,
             starts: RwLock::new(vec![bom as u64]),
@@ -200,11 +214,18 @@ impl TextFile {
         self.look_for_old_letters(&buf, next >= self.len);
         let mut found = Vec::new();
         match self.wide() {
+            None if self.cr => found.extend(memchr::memchr2_iter(b'\r', b'\n', &buf).map(|i| from + i as u64 + 1)),
             None => found.extend(memchr::memchr_iter(b'\n', &buf).map(|i| from + i as u64 + 1)),
             Some(le) => {
                 for i in memchr::memchr_iter(b'\n', &buf) {
                     let pos = from + i as u64;
-                    let (lo, other) = if le { (pos, i + 1) } else { (pos - 1, i.wrapping_sub(1)) };
+                    let (lo, other) = if le {
+                        (pos, i + 1)
+                    } else if let Some(prev) = i.checked_sub(1) {
+                        (pos - 1, prev)
+                    } else {
+                        continue;
+                    };
                     if (lo - self.start) % 2 == 0 && buf.get(other) == Some(&0) {
                         found.push(lo + 2);
                     }
@@ -316,11 +337,24 @@ pub fn break_long_lines(text: String, max: usize) -> String {
         if i > 0 {
             out.push('\n');
         }
-        for (n, c) in line.chars().enumerate() {
-            if n > 0 && n % max == 0 {
-                out.push('\n');
+        // Most lines need no wrapping even when another line in the text does. ASCII
+        // lines can also be split by byte offsets without decoding each character.
+        if line.len() <= max {
+            out.push_str(line);
+        } else if line.is_ascii() {
+            for start in (0..line.len()).step_by(max) {
+                if start > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&line[start..start.saturating_add(max).min(line.len())]);
             }
-            out.push(c);
+        } else {
+            for (n, c) in line.chars().enumerate() {
+                if n > 0 && n % max == 0 {
+                    out.push('\n');
+                }
+                out.push(c);
+            }
         }
     }
     out
@@ -362,6 +396,30 @@ mod tests {
         let mut utf8 = "plain\n".repeat(20_000) + "çay ve şeker";
         utf8.push('ş');
         assert_eq!(detect_and_decode(utf8.as_bytes()), (utf8.clone(), "UTF-8"));
+    }
+
+    #[test]
+    fn lines_that_end_with_a_cr_alone_are_lines() {
+        let path = std::env::temp_dir().join(format!("rf-textload-cr-{}.txt", std::process::id()));
+        let lines = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let f = TextFile::open(&path).unwrap();
+            f.index_all();
+            (0..f.line_count()).map(|i| f.line(i).unwrap()).collect::<Vec<_>>()
+        };
+        // Excel for Mac's "CSV (Macintosh)" (#8587), in an old code page too
+        assert_eq!(lines(b"Name;City\rAna;Porto\rIvo;Split\r"), ["Name;City", "Ana;Porto", "Ivo;Split"]);
+        assert_eq!(lines(b"\xfe\xfd\xf0 a\rb"), ["şığ a", "b"]);
+        assert_eq!(lines(&b"0123456789\r".repeat(10_000)).len(), 10_000);
+        // the whole text has the same lines
+        assert_eq!(detect_and_decode(b"Name;City\rAna;Porto\r").0, "Name;City\nAna;Porto\n");
+        // a text with other line breaks keeps its CRs, also one whose first line break stands where the beginning ends
+        assert_eq!(lines(b"10%\r20%\r100%\r\ndone\n"), ["10%\r20%\r100%", "done"]);
+        assert_eq!(detect_and_decode(b"a\r\nb\r\n").0, "a\r\nb\r\n");
+        let long = [vec![b'x'; SNIFF - 1], b"\r\nb\r\n".to_vec()].concat();
+        assert_eq!(lines(&long).len(), 2);
+        assert!(detect_and_decode(&long).0.ends_with("x\r\nb\r\n"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -501,6 +559,44 @@ mod tests {
         assert_eq!(f.line_count(), 3);
         assert_eq!(f.line(2).unwrap(), "üç");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn line_index_utf16be_starting_with_lf_byte_does_not_panic() {
+        let path = std::env::temp_dir().join(format!("rf-textload16be-{}.txt", std::process::id()));
+        let mut bytes = vec![b'\n', 0x00];
+        for b in b"abcdefghijkl" {
+            bytes.extend_from_slice(&[0x00, *b]);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let f = TextFile::open(&path).unwrap();
+        assert_eq!(f.encoding_name(), "UTF-16BE");
+        f.index_all();
+        assert_eq!(f.line_count(), 1);
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wrapping_ascii_and_short_lines_preserves_the_character_reference() {
+        for text in ["short\n0123456789\r\n終わり\n", "\nabcdef\n\n", "a\r\nbbbbbbbbbbb\r\n", "é🙂é🙂\nshort\nabcdefghijklmnop", ""] {
+            for max in 1..=12 {
+                let expected = if text.lines().all(|line| line.len() <= max) {
+                    text.to_string()
+                } else {
+                    let mut out = String::new();
+                    for (i, line) in text.lines().enumerate() {
+                        if i > 0 { out.push('\n'); }
+                        for (n, c) in line.chars().enumerate() {
+                            if n > 0 && n % max == 0 { out.push('\n'); }
+                            out.push(c);
+                        }
+                    }
+                    out
+                };
+                assert_eq!(break_long_lines(text.to_string(), max), expected, "{text:?} max {max}");
+            }
+        }
     }
 
     #[test]

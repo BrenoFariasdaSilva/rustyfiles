@@ -104,6 +104,14 @@ impl Location {
         Some(Location::Search { root: root?, query: query.trim().to_string() })
     }
 
+    /// The link [`from_search_ms`](Self::from_search_ms) reads this search back from: a second launch hands it to the running window.
+    /// A `+` is escaped because it is read as a space (issue #8550: a search for "c++" became one for "c", and one in `D:\C++` looked
+    /// in a folder that is not there).
+    pub fn search_ms_link(root: &Path, query: &str) -> String {
+        let enc = |s: &str| s.replace('%', "%25").replace('&', "%26").replace('+', "%2B");
+        format!("search-ms:query={}&crumb=location:{}", enc(query), enc(&root.to_string_lossy()))
+    }
+
     /// The same place with its path tidied (see [`clean_path`]).
     pub fn cleaned(self) -> Location {
         match self {
@@ -650,9 +658,8 @@ pub fn clean_path(p: &Path) -> PathBuf {
     if cfg!(windows) && is_cloud(p) {
         return CloudPath::parse(p).map_or_else(|| p.to_path_buf(), |c| c.address());
     }
-    let lower = s.to_ascii_lowercase();
     let verbatim = s.starts_with("\\\\?\\") || s.starts_with("\\\\.\\");
-    if s.contains("://") || lower.starts_with("shell:") || s.starts_with("::") || verbatim {
+    if s.contains("://") || s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("shell:")) || s.starts_with("::") || verbatim {
         return p.to_path_buf();
     }
     // On Linux and macOS `/` is the separator and `\` may be part of a name: turning `/home/me`
@@ -662,6 +669,9 @@ pub fn clean_path(p: &Path) -> PathBuf {
         return clean_unix_path(s);
     } else if !s.starts_with("\\\\") && !(s.len() >= 2 && s.as_bytes()[1] == b':') {
         return p.to_path_buf(); // relative: nothing to anchor `..` to
+    }
+    if is_clean_windows_path(s) {
+        return p.to_path_buf();
     }
     let s = s.replace('/', "\\");
     // the prefix: `C:` or a UNC `\\server\share`
@@ -705,10 +715,39 @@ pub fn clean_path(p: &Path) -> PathBuf {
     PathBuf::from(out)
 }
 
+/// Whether a Windows path is already in the tidied form `clean_path` would return.
+fn is_clean_windows_path(s: &str) -> bool {
+    if s.contains('/') {
+        return false;
+    }
+    let rest = if let Some(body) = s.strip_prefix("\\\\") {
+        if body.is_empty() {
+            return false;
+        }
+        body
+    } else if s.len() >= 3 && s.as_bytes()[0].is_ascii_uppercase() && s.as_bytes()[1] == b':' && s.as_bytes()[2] == b'\\' {
+        &s[3..]
+    } else {
+        return false;
+    };
+    // No empty, "." or ".." component, and no trailing separator unless it is the root.
+    rest.is_empty() || rest.split('\\').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
 /// [`clean_path`] for an absolute Unix path: doubled `/` collapse, `.` and `..` resolve
 /// lexically (`..` stops at `/`), and there's no trailing `/` except on the root.
 #[cfg(unix)]
 fn clean_unix_path(s: &str) -> PathBuf {
+    if s == "/"
+        || (!s.ends_with('/')
+            && !s.contains("//")
+            && !s.contains("/./")
+            && !s.contains("/../")
+            && !s.ends_with("/.")
+            && !s.ends_with("/.."))
+    {
+        return PathBuf::from(s);
+    }
     let mut parts: Vec<&str> = Vec::new();
     for c in s.split('/') {
         match c {
@@ -843,6 +882,20 @@ mod search_ms_tests {
         assert_eq!(Location::from_search_ms("search-ms:crumb=location:C:%5C"), None);
         assert_eq!(Location::from_search_ms("search-ms:query=x"), None);
         assert_eq!(Location::from_search_ms(r"C:\Users"), None);
+    }
+
+    #[test]
+    fn a_search_handed_to_the_running_window_keeps_its_words_and_folder() {
+        // the first launch reads the link, the running window reads the one made from it (#8550)
+        for link in [
+            "search-ms:query=c%2B%2B&crumb=location:D%3A%5CBooks",
+            "search-ms:query=rapor&crumb=location:D%3A%5CC%2B%2B",
+            "search-ms:query=100%25%20R%26D&crumb=location:D%3A%5Cmy%2520folder",
+        ] {
+            let Some(Location::Search { root, query }) = Location::from_search_ms(link) else { panic!("{link}") };
+            let handed = Location::search_ms_link(&root, &query);
+            assert_eq!(Location::from_search_ms(&handed), Some(Location::Search { root, query }), "{link} was handed on as {handed}");
+        }
     }
 }
 

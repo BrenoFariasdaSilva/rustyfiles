@@ -11,6 +11,7 @@
 use crate::t;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rf_ui::input::{InputEvent, InputState, NextField, PreviousField};
 use rf_ui::{Icon, IconName as L, tokens::icon};
@@ -84,13 +85,26 @@ fn card_width(name_w: f32, free: f32) -> f32 {
 
 /// The width of the longest of `names` in the list. Only the few with the most letters are measured: a selection can hold thousands.
 fn longest_name(names: &[String], window: &Window, cx: &App) -> f32 {
-    let mut longest: Vec<(usize, &String)> = names.iter().map(|n| (n.chars().count(), n)).collect();
-    longest.sort_unstable_by_key(|(len, _)| std::cmp::Reverse(*len));
     let mut style = window.text_style();
     style.font_family = cx.global::<rf_ui::Theme>().font_family.clone();
     style.font_weight = FontWeight::MEDIUM;
     let text_sm = window.rem_size() * 0.875;
-    longest.iter().take(8).map(|(_, n)| f32::from(window.text_system().layout_line(n.as_str(), text_sm, &[style.to_run(n.len())], None).width)).fold(0., f32::max)
+    longest_eight(names).iter().map(|n| f32::from(window.text_system().layout_line(n.as_str(), text_sm, &[style.to_run(n.len())], None).width)).fold(0., f32::max)
+}
+
+/// The eight names with the most letters, longest first, ties in list order: kept as the names are
+/// read instead of sorting all of them to measure eight. Pure.
+fn longest_eight(names: &[String]) -> Vec<&String> {
+    let mut longest: Vec<(usize, &String)> = Vec::with_capacity(9);
+    for name in names {
+        let len = name.chars().count();
+        if longest.len() < 8 || len > longest.last().unwrap().0 {
+            let at = longest.partition_point(|(kept, _)| *kept >= len);
+            longest.insert(at, (len, name));
+            longest.truncate(8);
+        }
+    }
+    longest.into_iter().map(|(_, name)| name).collect()
 }
 
 pub struct BulkRename {
@@ -99,7 +113,9 @@ pub struct BulkRename {
     /// The width of the longest name ([`longest_name`]).
     name_w: f32,
     items: Vec<RenameItem>,
-    siblings: Vec<String>,
+    /// Lowercase sibling names for the collision check, built once when they are read and
+    /// shared with every recompute (a keystroke used to clone and re-lowercase them all).
+    siblings: Arc<HashSet<String>>,
     tab: Tab,
     find: Entity<InputState>,
     replace: Entity<InputState>,
@@ -212,7 +228,7 @@ impl BulkRename {
         let names: Vec<String> =
             paths.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let items: Vec<RenameItem> = names.iter().map(|n| RenameItem::new(n.clone(), false, 0)).collect();
-        let siblings: Vec<String> = Vec::new();
+        let siblings: Arc<HashSet<String>> = Arc::default();
         let (paths2, dir2, names2) = (paths.clone(), dir.clone(), names.clone());
         let meta = cx.background_spawn(async move {
             let items: Vec<RenameItem> = paths2
@@ -227,14 +243,18 @@ impl BulkRename {
                 })
                 .collect();
             let batch: HashSet<String> = names2.iter().map(|n| n.to_lowercase()).collect();
-            let siblings: Vec<String> = std::fs::read_dir(&dir2)
-                .map(|rd| {
-                    rd.flatten()
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .filter(|n| !batch.contains(&n.to_lowercase()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let siblings: Arc<HashSet<String>> = Arc::new(
+                std::fs::read_dir(&dir2)
+                    .map(|rd| {
+                        rd.flatten()
+                            .filter_map(|e| {
+                                let k = e.file_name().to_string_lossy().to_lowercase();
+                                (!batch.contains(&k)).then_some(k)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            );
             (items, siblings)
         });
         cx.spawn(async move |this, cx| {
@@ -572,8 +592,7 @@ fn targets_first(moves: Vec<rename::Step>, orig: &std::collections::HashMap<Stri
 }
 
 fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
-    h_flex()
-        .id(id)
+    rf_ui::a11y::checkbox(h_flex().id(id), label, on)
         .gap_2()
         .items_center()
         .cursor_pointer()
@@ -594,8 +613,7 @@ fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Sta
 }
 
 fn chip(id: impl Into<ElementId>, label: &'static str, on: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::toggle_button(div().id(id), label, on)
         .px_3()
         .py_1()
         .rounded(theme::RADIUS_SM)
@@ -607,8 +625,7 @@ fn chip(id: impl Into<ElementId>, label: &'static str, on: bool, p: &Palette) ->
 }
 
 fn button(id: &'static str, label: &'static str, primary: bool, enabled: bool, p: &Palette) -> Stateful<Div> {
-    div()
-        .id(id)
+    rf_ui::a11y::button(div().id(id), label)
         .h(px(32.))
         .px_4()
         .flex()
@@ -656,8 +673,7 @@ impl Render for BulkRename {
                     .child(div().text_xs().text_color(p.text_secondary).child(crate::i18n::items(self.names.len()))),
             )
             .child(
-                div()
-                    .id("br-close")
+                rf_ui::a11y::button(div().id("br-close"), t!("Kapat"))
                     .size(px(28.))
                     .flex()
                     .items_center()
@@ -917,6 +933,7 @@ impl Render for BulkRename {
             format!("{} {}", crate::i18n::items(changed), t!("değişecek"))
         };
 
+        let about = format!("{}\n{status}", crate::i18n::items(self.names.len()));
         let footer = h_flex()
             .px_4()
             .py_3()
@@ -950,7 +967,7 @@ impl Render for BulkRename {
                 .children(self.errors.iter().take(6).map(|e| div().child(crate::i18n::td(e))))
         });
 
-        v_flex()
+        rf_ui::a11y::dialog(v_flex().id("bulk-rename"), t!("Toplu yeniden adlandır"), Some(about.into()))
             .overflow_hidden()
             .map(|d| match self.surface {
                 // (the window has the size, the round corners and the shadow)
@@ -994,7 +1011,7 @@ impl Render for BulkRename {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{CARD_W, Tab, TabFocus, can_bulk_rename, card_width, next_row, rename_all, retyped, shown_name, tab_focus_target};
+    use super::{CARD_W, Tab, TabFocus, can_bulk_rename, card_width, longest_eight, next_row, rename_all, retyped, shown_name, tab_focus_target};
     use rf_core::rename::RenameItem;
 
     /// Issue 7318: what a row of the Manual tab holds when the extension is renamed too, and when not.
@@ -1016,6 +1033,11 @@ mod tests {
         assert_eq!(card_width(500., 1920.), 1140.);
         assert_eq!(card_width(1500., 1920.), 1872.);
         assert_eq!(card_width(500., 600.), CARD_W);
+        let names: Vec<String> = ["a", "abcd", "ab", "abcde", "abc", "abcdef", "abcdefg", "abcdefgh", "abcdefghi", "abcdefghij", "abcdefghijk"]
+            .iter().map(|n| n.to_string()).collect();
+        let longest: Vec<&str> = longest_eight(&names).iter().map(|n| n.as_str()).collect();
+        assert_eq!(longest, ["abcdefghijk", "abcdefghij", "abcdefghi", "abcdefgh", "abcdefg", "abcdef", "abcde", "abcd"]);
+        assert!(longest_eight(&[]).is_empty());
     }
 
     #[test]

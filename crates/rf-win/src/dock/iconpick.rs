@@ -181,6 +181,25 @@ pub fn manifest_logo(xml: &str, app_id: &str) -> Option<ManifestLogo> {
         .find_map(|(attr, base_px)| visual.attribute(attr).filter(|v| !v.trim().is_empty()).map(|v| ManifestLogo { relative: v.trim().to_string(), base_px }))
 }
 
+/// Whether application `app_id` of an `AppxManifest.xml` can be started as administrator: a desktop program in a package can, an app
+/// that lives in Windows' app container (Calculator, the Store) cannot, and Windows answers the ask with "This file does not have an
+/// app associated with it" (issue 8108). `None` when the manifest does not list the app.
+pub fn manifest_elevates(xml: &str, app_id: &str) -> Option<bool> {
+    let doc = roxmltree::Document::parse_with_options(xml, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).ok()?;
+    let app = doc.descendants().find(|n| n.is_element() && n.tag_name().name() == "Application" && n.attribute("Id").is_some_and(|id| id.eq_ignore_ascii_case(app_id)))?;
+    // (`TrustLevel` and `RuntimeBehavior` are in a namespace of their own, the newer way to say the same)
+    let says = |name: &str, value: &str| app.attributes().any(|a| a.name() == name && a.value().eq_ignore_ascii_case(value));
+    Some(says("EntryPoint", "Windows.FullTrustApplication") || says("TrustLevel", "mediumIL"))
+}
+
+/// Whether application `app_id` of an `AppxManifest.xml` can be given files at all: it declares some file type. Which ones is left to
+/// Windows. `None` when the manifest does not list the app.
+pub fn manifest_opens_files(xml: &str, app_id: &str) -> Option<bool> {
+    let doc = roxmltree::Document::parse_with_options(xml, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).ok()?;
+    let app = doc.descendants().find(|n| n.is_element() && n.tag_name().name() == "Application" && n.attribute("Id").is_some_and(|id| id.eq_ignore_ascii_case(app_id)))?;
+    Some(app.descendants().any(|n| n.tag_name().name() == "Extension" && n.attribute("Category") == Some("windows.fileTypeAssociation")))
+}
+
 /// A manifest's logo path split into its folder, its name without extension and its extension (`Assets\Square44x44Logo.png`).
 pub fn split_logo_path(relative: &str) -> Option<(String, String, String)> {
     let (dir, file) = relative.rsplit_once(['\\', '/']).unwrap_or(("", relative));
@@ -403,6 +422,31 @@ mod tests {
     </Application>
   </Applications>
 </Package>"#;
+
+    #[test]
+    fn only_desktop_programs_in_a_package_can_run_as_administrator() {
+        assert_eq!(manifest_elevates(MANIFEST, "app"), Some(true), "Notepad is one");
+        let store = r#"<Package xmlns:uap10="u"><Applications><Application Id="App" EntryPoint="Calculator.App"/><Application Id="New" uap10:TrustLevel="mediumIL"/><Application Id="Box" uap10:TrustLevel="appContainer"/></Applications></Package>"#;
+        assert_eq!(manifest_elevates(store, "App"), Some(false), "Calculator");
+        assert_eq!(manifest_elevates(store, "New"), Some(true));
+        assert_eq!(manifest_elevates(store, "Box"), Some(false));
+        assert_eq!(manifest_elevates(store, "Missing"), None);
+        assert_eq!(manifest_elevates("not xml at all <", "App"), None);
+    }
+
+    /// Issue 8893: an app in a package with no file types was closed by Windows when it was given a file.
+    #[test]
+    fn an_app_without_file_types_is_not_given_files() {
+        let xml = r#"<Package xmlns:uap="u"><Applications>
+            <Application Id="Notes"><Extensions><uap:Extension Category="windows.protocol"/><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="t"/></uap:Extension></Extensions></Application>
+            <Application Id="Chat"><Extensions><uap:Extension Category="windows.protocol"/></Extensions></Application>
+            <Application Id="Bare"/></Applications></Package>"#;
+        assert_eq!(manifest_opens_files(xml, "notes"), Some(true));
+        assert_eq!(manifest_opens_files(xml, "Chat"), Some(false), "another app of the package has some, this one has none");
+        assert_eq!(manifest_opens_files(xml, "Bare"), Some(false));
+        assert_eq!(manifest_opens_files(xml, "Missing"), None);
+        assert_eq!(manifest_opens_files("not xml at all <", "Chat"), None);
+    }
 
     #[test]
     fn the_manifest_names_the_logo_of_the_application_asked_for() {

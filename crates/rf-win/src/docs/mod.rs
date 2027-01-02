@@ -11,6 +11,7 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use rf_convert::Level;
 
 /// What a file was turned into.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +144,9 @@ struct Para {
     out: String,
     run: String,
     style: (bool, bool, bool),
+    /// Whether the end of `run`, from `level_from` on, stands above or below the line.
+    level: Level,
+    level_from: usize,
 }
 
 impl Para {
@@ -152,11 +156,27 @@ impl Para {
 
     /// [`Para::text`] for a run that can also be struck through (a UYAP document says so of its deleted words).
     fn styled(&mut self, t: &str, bold: bool, italic: bool, strike: bool) {
-        if (bold, italic, strike) != self.style {
+        self.at_level(t, Level::Line, (bold, italic, strike));
+    }
+
+    /// [`Para::text`] for text above or below the line, which is written in signs: a raised 2 is `²`. It stays in the run around it,
+    /// as its bold marks would stand against theirs.
+    fn at_level(&mut self, t: &str, level: Level, style: (bool, bool, bool)) {
+        if style != self.style {
             self.flush();
-            self.style = (bold, italic, strike);
+            self.style = style;
+        }
+        if level != self.level {
+            self.end_level();
+            self.level = level;
         }
         self.run.push_str(t);
+    }
+
+    fn end_level(&mut self) {
+        let text = self.run.split_off(self.level_from);
+        self.run.push_str(&self.level.signs(&text));
+        self.level_from = self.run.len();
     }
 
     /// Ends the line, unless it has just begun.
@@ -172,6 +192,8 @@ impl Para {
         if self.run.is_empty() {
             return;
         }
+        self.end_level();
+        self.level_from = 0;
         let run = std::mem::take(&mut self.run);
         let core = run.trim();
         if core.is_empty() {
@@ -261,6 +283,26 @@ fn on(props: Option<roxmltree::Node>, name: &str) -> bool {
     props.and_then(|p| child(p, name)).is_some_and(|b| !matches!(attr(b, "val"), Some("0" | "false" | "none")))
 }
 
+/// Whether the text of a run stands above or below the line. Word and Excel name it (`vertAlign`), PowerPoint says how far
+/// (`baseline="30000"`, or `30%`).
+fn run_level(props: Option<roxmltree::Node>) -> Level {
+    match props.and_then(|p| child(p, "vertAlign")).and_then(|v| attr(v, "val")) {
+        Some("superscript") => Level::Above,
+        Some("subscript") => Level::Below,
+        Some(_) => Level::Line,
+        None => match props.and_then(|p| attr(p, "baseline")).and_then(|b| b.trim_end_matches('%').parse::<f32>().ok()) {
+            Some(b) if b > 0.0 => Level::Above,
+            Some(b) if b < 0.0 => Level::Below,
+            _ => Level::Line,
+        },
+    }
+}
+
+/// The text of a `t` in an Office file, in signs when its run is raised or lowered.
+fn run_text(t: roxmltree::Node) -> Option<String> {
+    Some(run_level(t.parent().and_then(|r| child(r, "rPr"))).signs(t.text()?))
+}
+
 /// Heading level of a paragraph style ("Heading2", Word's Turkish "Balk2", "Title").
 fn heading_level(style: &str) -> Option<usize> {
     let s = style.to_ascii_lowercase();
@@ -283,7 +325,7 @@ fn in_equation(n: roxmltree::Node) -> bool {
 fn texts(n: roxmltree::Node) -> Vec<String> {
     let text = |d: roxmltree::Node| match d.tag_name().name() {
         "oMath" => Some(rf_convert::equation_text(d)),
-        "t" if !in_equation(d) => d.text().map(str::to_string),
+        "t" if !in_equation(d) => run_text(d),
         _ => None,
     };
     n.descendants().filter_map(text).collect()
@@ -305,10 +347,10 @@ fn docx_para(p: roxmltree::Node) -> (String, Option<usize>, bool) {
             continue;
         }
         let rp = child(r, "rPr");
-        let (bold, italic) = (on(rp, "b"), on(rp, "i"));
+        let (bold, italic, level) = (on(rp, "b"), on(rp, "i"), run_level(rp));
         for c in r.children() {
             match c.tag_name().name() {
-                "t" => para.text(c.text().unwrap_or(""), bold, italic),
+                "t" => para.at_level(c.text().unwrap_or(""), level, (bold, italic, false)),
                 "tab" => para.text("\t", bold, italic),
                 "br" | "cr" => para.text("\n", bold, italic),
                 _ => {}
@@ -589,7 +631,7 @@ fn xlsx_sheet(xml: &str, shared: &[String]) -> Result<(Vec<Vec<String>>, bool)> 
             let raw = child(c, "v").and_then(|v| v.text()).unwrap_or("");
             let value = match attr(c, "t") {
                 Some("s") => raw.parse::<usize>().ok().and_then(|i| shared.get(i)).cloned().unwrap_or_default(),
-                Some("inlineStr") => c.descendants().filter(|t| t.tag_name().name() == "t").filter_map(|t| t.text()).collect(),
+                Some("inlineStr") => c.descendants().filter(|t| t.tag_name().name() == "t").filter_map(run_text).collect(),
                 Some("b") => if raw == "1" { "TRUE" } else { "FALSE" }.to_string(),
                 None | Some("n") => shown_number(raw),
                 _ => raw.to_string(),
@@ -638,7 +680,7 @@ fn xlsx(path: &Path) -> Result<String> {
                 .filter(|n| n.tag_name().name() == "si")
                 .map(|si| {
                     // (phonetic guides of East Asian text are not part of the cell's text)
-                    si.descendants().filter(|t| t.tag_name().name() == "t" && !t.ancestors().any(|a| a.tag_name().name() == "rPh")).filter_map(|t| t.text()).collect()
+                    si.descendants().filter(|t| t.tag_name().name() == "t" && !t.ancestors().any(|a| a.tag_name().name() == "rPh")).filter_map(run_text).collect()
                 })
                 .collect()
         }
@@ -708,16 +750,29 @@ fn pptx(path: &Path) -> Result<String> {
 
 // ---------------------------------------------------------------- OpenDocument
 
+/// The text styles of an OpenDocument file that say how high their text stands, by name.
+type OdfLevels = std::collections::HashMap<String, Level>;
+
+fn odf_levels(doc: &roxmltree::Document, levels: &mut OdfLevels) {
+    for style in doc.descendants().filter(|n| n.tag_name().name() == "style" && attr(*n, "family") == Some("text")) {
+        let position = child(style, "text-properties").and_then(|p| attr(p, "text-position"));
+        if let (Some(name), Some(position)) = (attr(style, "name"), position) {
+            levels.insert(name.to_string(), Level::of_text_position(position));
+        }
+    }
+}
+
 /// The text of a paragraph. Tabs, line breaks and spaces after one another are elements of their own; a footnote, a comment or a text
 /// box inside it has paragraphs of its own, which come after this one. `depth`: how many elements further down are read (no document has
-/// that many inside one another; a file made to have them would run out of the thread's stack here).
-fn odf_text(n: roxmltree::Node, depth: usize, out: &mut String) {
+/// that many inside one another; a file made to have them would run out of the thread's stack here). `levels`: the text styles that
+/// raise or lower their text, and `level` is the one here.
+fn odf_text(n: roxmltree::Node, depth: usize, levels: &OdfLevels, level: Level, out: &mut String) {
     if depth == 0 {
         return;
     }
     for c in n.children() {
         match c.tag_name().name() {
-            _ if c.is_text() => out.push_str(c.text().unwrap_or("")),
+            _ if c.is_text() => out.push_str(&level.signs(c.text().unwrap_or(""))),
             "p" | "h" => {}
             "tab" => out.push('\t'),
             "line-break" => out.push('\n'),
@@ -726,10 +781,14 @@ fn odf_text(n: roxmltree::Node, depth: usize, out: &mut String) {
             "annotation" => {}
             "note-citation" => {
                 out.push('[');
-                odf_text(c, depth - 1, out);
+                odf_text(c, depth - 1, levels, Level::Line, out);
                 out.push(']');
             }
-            _ => odf_text(c, depth - 1, out),
+            "span" => {
+                let level = attr(c, "style-name").and_then(|s| levels.get(s)).copied().unwrap_or(level);
+                odf_text(c, depth - 1, levels, level, out)
+            }
+            _ => odf_text(c, depth - 1, levels, level, out),
         }
     }
 }
@@ -738,6 +797,14 @@ fn odf(path: &Path) -> Result<String> {
     let mut zip = open_zip(path)?;
     let xml = zip_text(&mut zip, "content.xml").context(crate::tr::tr("Belgede metin bulunamadı"))?;
     let doc = roxmltree::Document::parse(&xml).context(crate::tr::tr("Belge okunamadı"))?;
+    // the named styles are in a part of their own, the ones set by hand are in the document's
+    let mut levels = OdfLevels::new();
+    if let Some(styles) = zip_text(&mut zip, "styles.xml")
+        && let Ok(styles) = roxmltree::Document::parse(&styles)
+    {
+        odf_levels(&styles, &mut levels);
+    }
+    odf_levels(&doc, &mut levels);
     let mut out = String::new();
     for n in doc.descendants() {
         let name = n.tag_name().name();
@@ -750,7 +817,7 @@ fn odf(path: &Path) -> Result<String> {
             continue;
         }
         let mut text = String::new();
-        odf_text(n, 64, &mut text);
+        odf_text(n, 64, &levels, Level::Line, &mut text);
         let block = if name == "h" {
             let level = attr(n, "outline-level").and_then(|l| l.parse::<usize>().ok()).unwrap_or(1).clamp(1, 6);
             format!("{} {}", "#".repeat(level), esc(text.trim()))
@@ -820,6 +887,7 @@ fn rtf(bytes: &[u8]) -> String {
     struct State {
         bold: bool,
         italic: bool,
+        level: Level,
         skip: bool,
         /// How many characters follow a `\uN` for readers that don't know Unicode.
         uc: usize,
@@ -830,7 +898,7 @@ fn rtf(bytes: &[u8]) -> String {
         deleted: bool,
     }
     let mut stack: Vec<State> = Vec::new();
-    let mut st = State { bold: false, italic: false, skip: false, uc: 1, font: None, hidden: false, deleted: false };
+    let mut st = State { bold: false, italic: false, level: Level::Line, skip: false, uc: 1, font: None, hidden: false, deleted: false };
     let mut codepage = 1252u32;
     // the code pages of the fonts that name a script: WordPad writes the bytes of a Russian text in the one of its font, whatever the
     // document says at its start
@@ -850,7 +918,7 @@ fn rtf(bytes: &[u8]) -> String {
                 if pending_skip > 0 {
                     pending_skip -= 1;
                 } else {
-                    para.text($s, st.bold, st.italic);
+                    para.at_level($s, st.level, (st.bold, st.italic, false));
                 }
             }
         };
@@ -918,7 +986,10 @@ fn rtf(bytes: &[u8]) -> String {
                         "tab" | "cell" => put!("\t"),
                         "b" => st.bold = num != Some(0),
                         "i" => st.italic = num != Some(0),
-                        "plain" => (st.bold, st.italic, st.font, st.hidden, st.deleted) = (false, false, None, false, false),
+                        "super" => st.level = if num != Some(0) { Level::Above } else { Level::Line },
+                        "sub" => st.level = if num != Some(0) { Level::Below } else { Level::Line },
+                        "nosupersub" => st.level = Level::Line,
+                        "plain" => (st.bold, st.italic, st.level, st.font, st.hidden, st.deleted) = (false, false, Level::Line, None, false, false),
                         "v" => st.hidden = num != Some(0),
                         "deleted" => st.deleted = num != Some(0),
                         "deff" => default_font = num.unwrap_or(0),
@@ -1245,6 +1316,48 @@ mod tests {
         assert_eq!(md, "## 1. Half\n\n- y = (x+1)/2\n\n");
     }
 
+    /// 10² is not 102, and H₂O is not H2O.
+    #[test]
+    fn raised_and_lowered_text_is_shown_in_signs() {
+        let md = |name: &str, kind: Kind, files: &[(&str, &str)]| {
+            let p = tmp(name);
+            zip_of(&p, files);
+            let Doc::Markdown(md) = read(&p, kind, &|s| s.to_string()).unwrap() else { panic!() };
+            md
+        };
+        let run = |props: &str, t: &str| format!("<w:r><w:rPr>{props}</w:rPr><w:t>{t}</w:t></w:r>");
+        let (above, below) = (r#"<w:vertAlign w:val="superscript"/>"#, r#"<w:vertAlign w:val="subscript"/>"#);
+        let water = format!("{}{}{}", run("", "H"), run(below, "2"), run("", "O"));
+        // (the sign and the digits were typed apart: two runs)
+        let power = format!("{}{}{}", run("", "10"), run(above, "-"), run(above, "3"));
+        let bold = format!("{}{}", run("<w:b/>", "5 m"), run(&format!("<w:b/>{above}"), "2"));
+        let first = format!("{}{}{}", run("", "1"), run(above, "st"), run(r#"<w:vertAlign w:val="baseline"/>"#, "2"));
+        let xml = format!(
+            r#"<w:document xmlns:w="w"><w:body><w:p>{water}</w:p><w:p>{power}</w:p><w:p>{bold}</w:p><w:p>{first}</w:p><w:tbl><w:tr><w:tc><w:p>{}</w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+            run(above, "3")
+        );
+        assert_eq!(md("raised.docx", Kind::Docx, &[("word/document.xml", &xml)]), "H₂O\n\n10⁻³\n\n**5 m²**\n\n1st2\n\n| ³ |\n| --- |\n\n");
+
+        let slide = r#"<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>CO</a:t></a:r><a:r><a:rPr baseline="-25000"/><a:t>2</a:t></a:r></a:p><a:p><a:r><a:t>m</a:t></a:r><a:r><a:rPr baseline="30%"/><a:t>2</a:t></a:r><a:r><a:rPr baseline="0"/><a:t>2</a:t></a:r></a:p></p:sld>"#;
+        assert_eq!(md("raised.pptx", Kind::Pptx, &[("ppt/slides/slide1.xml", slide)]), "## 1. CO₂\n\n- m²2\n\n");
+
+        let strings = r#"<sst xmlns="x"><si><r><t>m</t></r><r><rPr><vertAlign val="superscript"/></rPr><t>3</t></r></si></sst>"#;
+        let sheet = r#"<worksheet xmlns="x"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>"#;
+        assert_eq!(md("raised.xlsx", Kind::Xlsx, &[("xl/sharedStrings.xml", strings), ("xl/worksheets/sheet1.xml", sheet)]), "## 1\n\n| m³ |\n| --- |\n\n");
+
+        let style = |name: &str, position: &str| format!(r#"<s:style s:name="{name}" s:family="text"><s:text-properties s:text-position="{position}"/></s:style>"#);
+        let content = format!(
+            r#"<o:document-content xmlns:o="o" xmlns:t="t" xmlns:s="s">{}{}{}<t:p>x<t:span t:style-name="T1">2</t:span> + x<t:span t:style-name="T2">1</t:span> = 10<t:span t:style-name="Up">4<t:span t:style-name="T3">5</t:span></t:span></t:p></o:document-content>"#,
+            style("T1", "super 58%"),
+            style("T2", "-33% 58%"),
+            style("T3", "0% 100%")
+        );
+        let styles = format!(r#"<o:document-styles xmlns:o="o" xmlns:s="s">{}</o:document-styles>"#, style("Up", "33% 58%"));
+        assert_eq!(md("raised.odt", Kind::Odf, &[("content.xml", &content), ("styles.xml", &styles)]), "x² + x₁ = 10⁴5\n\n");
+
+        assert_eq!(rtf(br"{\rtf1\ansi 10{\super 23}, H{\sub 2}O, \b m\super 2\nosupersub  a\b0\super n\plain 2\par 3\super 4\super0 5}"), "10²³, H₂O, **m² a**ⁿ2\n\n3⁴5\n\n");
+    }
+
     #[test]
     fn a_saved_web_page_shows_the_page_and_not_the_mail_around_it() {
         // as Edge and Chrome save it
@@ -1369,7 +1482,7 @@ mod tests {
         let text = |n: usize| {
             let xml = deep(n);
             let mut out = String::new();
-            odf_text(roxmltree::Document::parse(&xml).unwrap().root_element(), 64, &mut out);
+            odf_text(roxmltree::Document::parse(&xml).unwrap().root_element(), 64, &OdfLevels::new(), Level::Line, &mut out);
             out
         };
         assert_eq!(text(40), "öncesonra");

@@ -101,8 +101,23 @@ fn item_of(me: &Me, cmd: ItemCmd, paths: &[PathBuf], cx: &App) -> Item {
         }
         ItemCmd::Extract => crate::ctx_menu::extract_item(paths, cx),
         ItemCmd::SetBackground => crate::ctx_menu::background_item(paths.first().cloned().unwrap_or_default()),
+        // the same Ferry submenu a file window has (issue 8104)
+        ItemCmd::Ferry => Item::sub(t!("Ferry ile gönder"), icon(L::Send), crate::ferry::menu_items(paths, cx)),
         ItemCmd::Properties => Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)),
     }
+}
+
+/// "Run as administrator" as the side button of Open, as a file window's menu has it. WHY: on the desktop, where most program
+/// shortcuts are, it was only under "Show more options" (a Discord report, 2027-01-01).
+fn run_as_admin_beside(open: Item, program: PathBuf) -> Item {
+    open.side(L::ShieldCheck, t!("Yönetici olarak çalıştır"), true, move |_, _| {
+        let p = program.clone();
+        rf_win::sta::run(move |owner| {
+            if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &ShellTarget::One(p), "runas", cursor()) {
+                log::warn!("desktop runas: {e:#}");
+            }
+        });
+    })
 }
 
 fn cursor() -> (i32, i32) {
@@ -129,6 +144,9 @@ const DESKTOP_MENU_DISPLAY: u32 = 2;
 const DESKTOP_MENU_PERSONALIZE: u32 = 3;
 const DESKTOP_MENU_OPEN_IN_RF: u32 = 4;
 const DESKTOP_MENU_PASTE: u32 = 5;
+/// The classic item menu's Ferry row (issue 8104) and the rows of the second menu it opens.
+const DESKTOP_MENU_FERRY: u32 = 6;
+const DESKTOP_MENU_FERRY_BASE: u32 = 10_000;
 /// The rows of the classic menu's View and Sort by: this plus the row's place in `classic_subs`' list.
 const DESKTOP_MENU_LAYOUT: u32 = 100;
 
@@ -242,6 +260,8 @@ impl DesktopView {
         let single = ids.len() == 1;
         let shift = shift_held();
         let menu_set = &cx.global::<crate::settings::Settings>().menu;
+        // (issue 8104: the classic menu gets the Ferry row too; a system icon has no file to send)
+        let ferry_paths: Vec<PathBuf> = if crate::ferry::running(cx) && ids.iter().all(|i| self.item(i).is_some_and(|it| !it.is_virtual())) { self.paths_of(&ids) } else { Vec::new() };
         if should_use_classic(menu_set.always_classic, menu_set.shift_classic, shift) {
             if let Some(target) = self.item_shell_target(&ids, user_only, single) {
                 let pt = cursor();
@@ -250,11 +270,12 @@ impl DesktopView {
                     ShellTarget::Items(paths) => crate::ctx_menu::native_hidden_filter(menu_set, paths, paths.first().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(""))),
                     ShellTarget::Background(dir) | ShellTarget::Desktop(dir) => crate::ctx_menu::native_hidden_filter(menu_set, &[], dir),
                 };
+                let extra: Vec<ExtraItem> = if ferry_paths.is_empty() { Vec::new() } else { vec![ExtraItem { id: DESKTOP_MENU_FERRY, label: t!("Ferry ile gönder").into(), enabled: true }] };
                 let (tx, rx) = oneshot::channel();
                 rf_win::sta::run_menu(move |owner| {
                     let r = match &target {
-                        ShellTarget::One(p) => rf_win::ctxmenu::show_for_one(owner, p, pt, shift, &[], hidden.as_deref()),
-                        ShellTarget::Items(paths) => rf_win::ctxmenu::show_for_items(owner, paths, pt, shift, &[], hidden.as_deref()),
+                        ShellTarget::One(p) => rf_win::ctxmenu::show_for_one(owner, p, pt, shift, &extra, hidden.as_deref()),
+                        ShellTarget::Items(paths) => rf_win::ctxmenu::show_for_items(owner, paths, pt, shift, &extra, hidden.as_deref()),
                         ShellTarget::Background(dir) => rf_win::ctxmenu::show_for_background(owner, dir, pt, shift, &[], hidden.as_deref()),
                         ShellTarget::Desktop(dir) => rf_win::ctxmenu::show_for_desktop(owner, dir, pt, shift, &[], &[], hidden.as_deref()),
                     };
@@ -266,6 +287,7 @@ impl DesktopView {
                 cx.spawn(async move |_, cx| {
                     let outcome = rx.await;
                     let _ = me.update(cx, |v, cx| match outcome {
+                        Ok(Some(MenuOutcome::Custom(DESKTOP_MENU_FERRY))) => v.ferry_menu(ferry_paths.clone(), cx),
                         Ok(Some(MenuOutcome::Rename)) => v.rename_from_menu(cx),
                         Ok(Some(MenuOutcome::Invoked(_))) => v.refresh(cx),
                         Ok(Some(MenuOutcome::OpenLocation(target))) => {
@@ -296,13 +318,20 @@ impl DesktopView {
             && self.item(&ids[0]).is_some_and(|it| !it.is_virtual() && rf_win::dock::startpins::takes(std::path::Path::new(&it.name), it.is_dir));
         let archives = ids.iter().all(|i| self.item(i).is_some_and(|it| rf_archive::is_supported(std::path::Path::new(&it.name))));
         let image = single && self.item(&ids[0]).is_some_and(|it| rf_win::fileactions::is_image(std::path::Path::new(&it.name)));
-        let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, archives, image, dock_pin, start_pin };
+        let ctx = ItemCtx { read_only: self.read_only(), bin_full, bin_locked: self.is_scratch(), compress: cx.global::<crate::settings::Settings>().menu.compress, archives, image, dock_pin, start_pin, ferry: crate::ferry::running(cx) };
+        let as_admin = self.admin_program(&ids);
         let items: Vec<Item> = item_menu(&kinds, ctx)
             .into_iter()
             .map(|row| match row {
                 Row::Sep => Item::Separator,
                 Row::More => Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None },
-                Row::Cmd(cmd, enabled) => item_of(&me, cmd, &self.paths_of(&ids), cx).enabled(enabled),
+                Row::Cmd(cmd, enabled) => {
+                    let row = item_of(&me, cmd, &self.paths_of(&ids), cx).enabled(enabled);
+                    match (cmd, &as_admin) {
+                        (ItemCmd::Open, Some(p)) => run_as_admin_beside(row, p.clone()),
+                        _ => row,
+                    }
+                }
             })
             .collect();
         let q = item_quick(&kinds, ctx);
@@ -312,7 +341,8 @@ impl DesktopView {
             Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), q.cut, act(&me, |v, _, cx| v.copy_selection(Transfer::Move, cx))).keys("Ctrl+X"),
             Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), q.copy, act(&me, |v, _, cx| v.copy_selection(Transfer::Copy, cx))).keys("Ctrl+C"),
             Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), q.rename, act(&me, |v, w, cx| v.begin_rename(w, cx))).keys("F2"),
-            Quick::new(L::Trash, t!("Sil  (Del)"), q.delete, act(&me, |v, w, cx| v.delete_selection(false, w, cx))).keys("Del"),
+            // (Shift held at the click deletes for good, as in a folder's menu)
+            Quick::new(L::Trash, t!("Sil  (Del)"), q.delete, act(&me, |v, w, cx| v.delete_selection(crate::ctx_menu::shift_down(), w, cx))).keys("Del"),
         ] };
         let view = fluent_menu::show_on_desktop(Menu { quick, items }, window.mouse_position(), window, cx);
 
@@ -326,6 +356,42 @@ impl DesktopView {
         }
     }
 
+    /// The one selected program, or shortcut to a program, that can be started as administrator.
+    fn admin_program(&self, ids: &[ItemId]) -> Option<PathBuf> {
+        let [id] = ids else { return None };
+        if self.item(id).is_none_or(|it| it.is_dir || it.is_virtual()) {
+            return None;
+        }
+        self.path_of(id).filter(|p| rf_win::fileactions::is_runnable(p) || rf_win::fileactions::is_program_shortcut(p))
+    }
+
+    /// The second menu of the classic menu's Ferry row: the devices nearby and Ferry's settings (issue 8104).
+    fn ferry_menu(&self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let peers = crate::ferry::peers(cx);
+        let mut items: Vec<ExtraItem> = peers.iter().enumerate().map(|(i, p)| ExtraItem { id: DESKTOP_MENU_FERRY_BASE + i as u32, label: p.name.clone(), enabled: true }).collect();
+        if items.is_empty() {
+            items.push(ExtraItem { id: DESKTOP_MENU_FERRY_BASE - 1, label: t!("Yakında cihaz yok").to_string(), enabled: false });
+        }
+        let settings_id = DESKTOP_MENU_FERRY_BASE + peers.len() as u32;
+        items.push(ExtraItem { id: settings_id, label: t!("Ferry ayarları…").to_string(), enabled: true });
+        let (tx, rx) = oneshot::channel::<Option<u32>>();
+        rf_win::sta::run(move |owner| {
+            let _ = tx.send(rf_win::ctxmenu::show_simple(owner, cursor(), &items));
+        });
+        cx.spawn(async move |_, cx| {
+            if let Ok(Some(id)) = rx.await {
+                cx.update(|cx| {
+                    if id == settings_id {
+                        crate::ferry::open_settings(cx);
+                    } else if let Some(peer) = id.checked_sub(DESKTOP_MENU_FERRY_BASE).and_then(|i| peers.get(i as usize)) {
+                        crate::ferry::send(peer, paths.clone(), cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// What "Show more options" holds when the shell's own commands are not offered: one line that says why (not "could not be loaded",
     /// which would read as a fault).
     fn shell_items_off(&self) -> Pending {
@@ -333,9 +399,22 @@ impl DesktopView {
         Pending::Ready(Rc::new(vec![Item::action(why, MenuIcon::None, |_, _| {}).enabled(false)]))
     }
 
+    /// Opens the menu of the empty desktop. The right click that brings the desktop to the front opens it too, so after a delete the
+    /// menu waits until the bin was looked at: it offered to undo a delete whose files were gone (issue 7819). A drive that is slow to
+    /// answer holds it up for a moment only.
+    pub(super) fn show_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(look) = crate::undo::forgetting_emptied(cx) else { return self.open_background_menu(window, cx) };
+        let limit = cx.background_executor().timer(std::time::Duration::from_millis(150));
+        cx.spawn_in(window, async move |this, cx| {
+            futures::future::select(look, limit).await;
+            let _ = this.update_in(cx, |v, window, cx| v.open_background_menu(window, cx));
+        })
+        .detach();
+    }
+
     /// The menu of the empty desktop, at the pointer. WHICH commands it holds, and in which groups, is `menu_plan::background_menu`'s
     /// (tested; it follows Windows 11's own menu); this draws them.
-    pub(super) fn show_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
         let read_only = self.read_only();
         let (size, room, sort, align, auto) = {
@@ -365,8 +444,8 @@ impl DesktopView {
             if let Some(dir) = self.backend.as_ref().and_then(|b| b.target_dir()) {
                 let pt = cursor();
                 let extra = vec![
-                    ExtraItem { id: DESKTOP_MENU_REFRESH, label: t!("Yenile\tCtrl+R").into(), enabled: true },
-                    ExtraItem { id: DESKTOP_MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: ctx.clipboard_files },
+                    ExtraItem { id: DESKTOP_MENU_REFRESH, label: crate::keymap_editor::native_label(t!("Yenile\tCtrl+R"), "Ctrl+R", cx), enabled: true },
+                    ExtraItem { id: DESKTOP_MENU_PASTE, label: crate::keymap_editor::native_label(t!("Yapıştır\tCtrl+V"), "Ctrl+V", cx), enabled: ctx.clipboard_files },
                     ExtraItem { id: DESKTOP_MENU_DISPLAY, label: t!("Görüntü ayarları").into(), enabled: true },
                     ExtraItem { id: DESKTOP_MENU_PERSONALIZE, label: t!("Kişiselleştir").into(), enabled: true },
                     ExtraItem { id: DESKTOP_MENU_OPEN_IN_RF, label: t!("rustyfiles'ta aç").into(), enabled: true },
@@ -480,6 +559,12 @@ impl DesktopView {
 
     /// Fills "Show more options" (and, for the background, the shell's templates under "New") when the shell has answered.
     fn load_shell(&mut self, menu: WeakEntity<MenuView>, target: ShellTarget, background: bool, own: Vec<BgCmd>, cx: &mut Context<Self>) {
+        let file_type = match &target {
+            ShellTarget::One(p) if !background => crate::ctx_menu::file_type_of(std::slice::from_ref(p)),
+            ShellTarget::Items(list) if !background => crate::ctx_menu::file_type_of(list),
+            _ => String::new(),
+        };
+        let _ = menu.update(cx, |m, _| m.expect_rows(if background { "desktop background" } else { "desktop items" }, file_type));
         let names = crate::ctx_menu::names_of_target(&target);
         let (tx, rx) = oneshot::channel();
         rf_win::sta::run_menu(move |owner| {

@@ -1,4 +1,4 @@
-use super::{InputState, Rows, visual};
+use super::{ImeTarget, InputState, Rows, visual};
 use crate::{Theme, scrollbar::Thumb, tokens::{BORDER, input, scroll}};
 use gpui::{App, AvailableSpace, Bounds, ContentMask, DecorationRun, Element, ElementId, ElementInputHandler, Entity, Font, LineLayout,
     GlobalElementId, Hsla, InspectorElementId, LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Style, TextAlign,
@@ -58,12 +58,52 @@ struct CaretRow {
     width: Pixels,
     /// (byte, x) in reading order, see [`visual::caret_stops`].
     stops: Vec<(usize, Pixels)>,
+    /// First and last stop byte. A row with no stops borrows its neighbours'
+    /// bounds, so both stay in order down the rows for binary search. The
+    /// search skips such a row.
+    lo: usize,
+    hi: usize,
 }
 
 struct Carets {
     rows: Vec<CaretRow>,
     /// The bytes the arrow keys stop at, from left to right in each row.
     path: Vec<usize>,
+}
+
+impl Carets {
+    /// The row and x for byte `i`: the first row holding it upstream, the last
+    /// downstream (a wrap byte is the last stop of one row and the first of
+    /// the next). Rows and stops are in document order, so both are binary
+    /// searches instead of a scan of every stop. A row with no stops never
+    /// ends the search. The search walks past it to a row that can hold the
+    /// byte.
+    fn find(&self, i: usize, upstream: bool) -> Option<(&CaretRow, Pixels)> {
+        fn stop<'a>(row: &'a CaretRow, i: usize) -> Option<(&'a CaretRow, Pixels)> {
+            let at = row.stops.partition_point(|s| s.0 < i);
+            row.stops.get(at).filter(|s| s.0 == i).map(|s| (row, s.1))
+        }
+        if upstream {
+            let mut r = self.rows.partition_point(|row| row.hi < i);
+            while let Some(row) = self.rows.get(r) {
+                if row.stops.is_empty() { r += 1; continue; }
+                if row.lo > i { return None; }
+                if let Some(found) = stop(row, i) { return Some(found); }
+                r += 1;
+            }
+            None
+        } else {
+            let mut r = self.rows.partition_point(|row| row.lo <= i);
+            while r > 0 {
+                r -= 1;
+                let row = &self.rows[r];
+                if row.stops.is_empty() { continue; }
+                if row.hi < i { return None; }
+                if let Some(found) = stop(row, i) { return Some(found); }
+            }
+            None
+        }
+    }
 }
 
 // A field has one ink colour. Keep GPUI's cached glyphs directly, without
@@ -229,7 +269,9 @@ impl Layout {
                     places.sort_by_key(|s| s.1);
                     out.path.extend(places.iter().map(|s| start + s.0).filter(|&at| seen.insert(at)));
                     for s in &mut stops { s.0 += start; }
-                    out.rows.push(CaretRow { y: y + self.metrics.line * n, width: *width, stops });
+                    let lo = stops.first().map_or(usize::MAX, |s| s.0);
+                    let hi = stops.last().map_or(0, |s| s.0);
+                    out.rows.push(CaretRow { y: y + self.metrics.line * n, width: *width, stops, lo, hi });
                 }
             };
             match &self.lines {
@@ -248,6 +290,14 @@ impl Layout {
                         }).collect());
                     }
                 }
+            }
+            let mut hi = 0;
+            for row in &mut out.rows {
+                if row.stops.is_empty() { row.hi = hi; } else { hi = row.hi; }
+            }
+            let mut lo = usize::MAX;
+            for row in out.rows.iter_mut().rev() {
+                if row.stops.is_empty() { row.lo = lo; } else { lo = row.lo; }
             }
             Some(Box::new(out))
         }).as_deref()
@@ -282,9 +332,9 @@ impl Layout {
     fn position_on_row(&self, byte: usize, affinity: WrapAffinity) -> Point<Pixels> {
         let i = self.display(byte);
         if let Some(carets) = self.carets() {
-            let mut found = carets.rows.iter().filter_map(|row| row.stops.iter().find(|s| s.0 == i).map(|s| (row, s.1)));
-            let at = if affinity == WrapAffinity::Upstream { found.next() } else { found.last() };
-            if let Some((row, x)) = at { return self.origin + point(self.row_x(row) + x, row.y); }
+            if let Some((row, x)) = carets.find(i, affinity == WrapAffinity::Upstream) {
+                return self.origin + point(self.row_x(row) + x, row.y);
+            }
         }
         let lines = match &self.lines {
             Lines::Single { line, .. } => {
@@ -464,6 +514,23 @@ impl Layout {
     }
 }
 
+/// Records the latest IME target and reports whether the platform needs fresh
+/// candidate coordinates. Returns false when the target is unchanged so caret
+/// blinks and idle repaints never schedule extra frames.
+fn should_sync_ime(last: &mut Option<ImeTarget>, next: Option<ImeTarget>) -> bool {
+    match next {
+        Some(target) if *last != Some(target) => {
+            *last = Some(target);
+            true
+        }
+        Some(_) => false,
+        None => {
+            *last = None;
+            false
+        }
+    }
+}
+
 impl Element for Text {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -546,6 +613,20 @@ impl Element for Text {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             self.0.update(cx, |s, cx| {
                 let Some(l) = &s.layout else { return };
+                let next_ime = (active && bounds.size.width > Pixels::ZERO && bounds.size.height > Pixels::ZERO).then(|| {
+                    let head = s.value.head;
+                    let anchor = s.composition.as_ref().map_or(head, |c| c.marked.start);
+                    ImeTarget {
+                        anchor: l.bounds(anchor..anchor),
+                        caret: l.bounds(head..head),
+                        scale: window.scale_factor().to_bits(),
+                    }
+                });
+                if should_sync_ime(&mut s.ime_target, next_ime) {
+                    // Push the caret's coordinates after paint installs the input handler,
+                    // so the first IME composition does not open at (0, 0) or a previous field.
+                    window.invalidate_character_coordinates();
+                }
                 if active {
                     for (a, b) in s.value.carets() {
                         if a == b {
@@ -832,9 +913,88 @@ mod tests {
     }
 
     #[test]
+    fn caret_lookup_keeps_wrap_affinity_and_skips_empty_rows() {
+        let row = |y: f32, stops: &[(usize, f32)], lo: usize, hi: usize| CaretRow {
+            y: px(y), width: px(80.), stops: stops.iter().map(|&(b, x)| (b, px(x))).collect(), lo, hi,
+        };
+        // Byte 4 ends the first row and starts the second; the third row is empty.
+        let carets = Carets { path: Vec::new(), rows: vec![
+            row(0., &[(0, 80.), (2, 40.), (4, 0.)], 0, 4),
+            row(20., &[(4, 80.), (6, 40.), (8, 0.)], 4, 8),
+            row(40., &[], 10, 8),
+            row(60., &[(10, 80.), (12, 40.)], 10, 12),
+        ] };
+        let at = |i, upstream| carets.find(i, upstream).map(|(r, x)| (r.y, x));
+        assert_eq!(at(4, true), Some((px(0.), px(0.))), "upstream stays on the row above");
+        assert_eq!(at(4, false), Some((px(20.), px(80.))), "downstream takes the row below");
+        assert_eq!(at(0, true), Some((px(0.), px(80.))));
+        assert_eq!(at(8, false), Some((px(20.), px(0.))));
+        assert_eq!(at(10, true), Some((px(60.), px(80.))));
+        assert_eq!(at(12, false), Some((px(60.), px(40.))));
+        assert_eq!(at(3, true), None);
+        assert_eq!(at(3, false), None);
+        assert_eq!(at(9, true), None);
+        assert_eq!(at(9, false), None);
+        for i in 0..=13 {
+            for upstream in [true, false] {
+                let mut found = carets.rows.iter()
+                    .filter_map(|row| row.stops.iter().find(|s| s.0 == i).map(|s| (row.y, s.1)));
+                let want = if upstream { found.next() } else { found.last() };
+                assert_eq!(at(i, upstream), want, "byte {i} upstream {upstream}");
+            }
+        }
+    }
+
+    #[test]
+    fn caret_lookup_walks_past_an_empty_row_to_the_row_before_it() {
+        let row = |y: f32, stops: &[(usize, f32)], lo: usize, hi: usize| CaretRow {
+            y: px(y), width: px(80.), stops: stops.iter().map(|&(b, x)| (b, px(x))).collect(), lo, hi,
+        };
+        // The empty row carries the bound of the row before it. Byte 4 is
+        // only in that row, so the search must not stop at the empty row.
+        let carets = Carets { path: Vec::new(), rows: vec![
+            row(0., &[(0, 80.), (2, 40.), (4, 0.)], 0, 4),
+            row(20., &[], 4, 4),
+            row(40., &[(6, 80.), (8, 40.)], 6, 8),
+        ] };
+        let at = |i, upstream| carets.find(i, upstream).map(|(r, x)| (r.y, x));
+        assert_eq!(at(4, false), Some((px(0.), px(0.))), "downstream finds the row before the empty row");
+        assert_eq!(at(4, true), Some((px(0.), px(0.))));
+        assert_eq!(at(6, false), Some((px(40.), px(80.))));
+        assert_eq!(at(6, true), Some((px(40.), px(80.))));
+        assert_eq!(at(5, false), None);
+        assert_eq!(at(5, true), None);
+        for i in 0..=9 {
+            for upstream in [true, false] {
+                let mut found = carets.rows.iter()
+                    .filter_map(|row| row.stops.iter().find(|s| s.0 == i).map(|s| (row.y, s.1)));
+                let want = if upstream { found.next() } else { found.last() };
+                assert_eq!(at(i, upstream), want, "byte {i} upstream {upstream}");
+            }
+        }
+    }
+
+    #[test]
     fn reveal_moves_only_far_enough_to_fit_the_caret() {
         assert_eq!(reveal(px(5.), px(12.), px(50.), px(20.), px(2.)), px(5.));
         assert_eq!(reveal(px(5.), px(50.), px(50.), px(20.), px(2.)), px(32.));
         assert_eq!(reveal(px(32.), px(2.), px(50.), px(20.), px(2.)), px(2.));
+    }
+
+    #[test]
+    fn ime_coordinates_sync_on_focus_and_changes_without_repeating_while_idle() {
+        let b1 = Bounds::new(point(px(100.), px(40.)), size(BORDER, px(20.)));
+        let b2 = Bounds::new(point(px(110.), px(40.)), size(BORDER, px(20.)));
+        let t1 = ImeTarget { anchor: b1, caret: b1, scale: 1.0f32.to_bits() };
+        let t2 = ImeTarget { anchor: b1, caret: b2, scale: 1.0f32.to_bits() };
+        let t3 = ImeTarget { anchor: b1, caret: b2, scale: 1.5f32.to_bits() };
+        let mut last = None;
+
+        assert!(should_sync_ime(&mut last, Some(t1)), "First active paint pushes the field's caret position");
+        assert!(!should_sync_ime(&mut last, Some(t1)), "Idle repaints and caret blinks do not reschedule IME sync");
+        assert!(should_sync_ime(&mut last, Some(t2)), "Caret movement updates IME coordinates");
+        assert!(should_sync_ime(&mut last, Some(t3)), "DPI scale changes update physical IME coordinates");
+        assert!(!should_sync_ime(&mut last, None), "Blur clears cached coordinates without pushing");
+        assert!(should_sync_ime(&mut last, Some(t3)), "Returning focus pushes coordinates again even at the same spot");
     }
 }

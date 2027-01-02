@@ -148,11 +148,59 @@ pub fn patch_ranked(
     for j in kept..fresh.len() {
         ranks[j] = rank_of_new(&fresh[j]);
     }
-    let mut v: Vec<u32> = sorted_old.iter().filter_map(|&i| remap.get(i as usize).copied().filter(|&j| j != u32::MAX)).collect();
-    for j in kept..fresh.len() {
-        let pos = v.partition_point(|&x| spec.compare_ranked(&fresh[x as usize], ranks[x as usize], &fresh[j], ranks[j]) == Ordering::Less);
-        v.insert(pos, j as u32);
+    let v: Vec<u32> = sorted_old.iter().filter_map(|&i| remap.get(i as usize).copied().filter(|&j| j != u32::MAX)).collect();
+    merge_new_entries(v, kept..fresh.len(), |a, b| {
+        spec.compare_ranked(&fresh[a as usize], ranks[a as usize], &fresh[b as usize], ranks[b as usize])
+    })
+}
+
+/// The kept entries' order (`kept_order`, already sorted by `cmp`) with the new entries
+/// (`new`, indices into the same list `cmp` reads) put in. A few new entries go in one by
+/// one by binary search, as before. A burst of them (the watcher reporting a folder full
+/// of new files at once) is sorted once and merged in, instead of every `Vec::insert`
+/// moving the tail of a 100,000-entry order again: O(n + k log k) rather than O(n·k) moved
+/// indices for k new entries.
+///
+/// A new entry goes after the entries it compares equal to: a tie the comparison cannot
+/// break keeps the listing's order, as a fresh sort gives. Sorting the new entries by `cmp`
+/// and then by index, and taking the kept entry first whenever it does not compare greater
+/// than the new one, gives exactly the one-by-one order.
+pub fn merge_new_entries(kept_order: Vec<u32>, new: std::ops::Range<usize>, cmp: impl Fn(u32, u32) -> Ordering) -> Vec<u32> {
+    if new.len() <= 64 {
+        let mut v = kept_order;
+        for j in new {
+            let pos = v.partition_point(|&x| cmp(x, j as u32) != Ordering::Greater);
+            v.insert(pos, j as u32);
+        }
+        return v;
     }
+    let mut fresh: Vec<u32> = new.map(|j| j as u32).collect();
+    fresh.sort_unstable_by(|&a, &b| cmp(a, b).then(a.cmp(&b)));
+    // The kept entries between two new ones move as one run. Where a run ends is found by
+    // galloping from where the last one ended (the runs are short when many entries arrive,
+    // and a comparison reads names, so few and nearby comparisons beat a binary search over
+    // the whole rest), and the run itself is one copy.
+    let mut v = Vec::with_capacity(kept_order.len() + fresh.len());
+    let mut done = 0;
+    for j in fresh {
+        let rest = &kept_order[done..];
+        let run = if rest.first().is_none_or(|&x| cmp(x, j) == Ordering::Greater) {
+            0
+        } else {
+            let mut lo = 1; // nothing in rest[..lo] compares greater than j
+            let mut step = 1;
+            while lo + step <= rest.len() && cmp(rest[lo + step - 1], j) != Ordering::Greater {
+                lo += step;
+                step *= 2;
+            }
+            let hi = (lo + step).min(rest.len());
+            lo + rest[lo..hi].partition_point(|&x| cmp(x, j) != Ordering::Greater)
+        };
+        v.extend_from_slice(&kept_order[done..done + run]);
+        done += run;
+        v.push(j);
+    }
+    v.extend_from_slice(&kept_order[done..]);
     v
 }
 
@@ -383,6 +431,37 @@ mod tests {
         let mut full: Vec<u32> = (0..4).collect();
         spec.sort_indices_ranked(&fresh, &ranks, &mut full);
         assert_eq!(v, full);
+    }
+
+    #[test]
+    fn a_burst_of_new_entries_lands_exactly_where_inserting_them_one_by_one_puts_them() {
+        // More new entries than the one-by-one limit, with names and ranks repeated so that
+        // many entries compare equal: a new entry goes after the ones it equals, in the
+        // listing's order. The rank rides in the size.
+        let entry = |i: usize| Entry::new(&format!("f{:02}", i % 40), EntryKind::File, (i % 5) as u64, 1, 1, 0);
+        let (kept, new) = (300, 250);
+        let fresh: Vec<Entry> = (0..kept + new).map(entry).collect();
+        let ranks: Vec<u32> = fresh.iter().map(|e| e.size as u32).collect();
+        let remap: Vec<u32> = (0..kept as u32).collect();
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            let spec = SortSpec { key: SortKey::Tag, dir, ..SortSpec::default() };
+            let mut old_sorted: Vec<u32> = (0..kept as u32).collect();
+            spec.sort_indices_ranked(&fresh, &ranks, &mut old_sorted);
+            let got = patch_ranked(&spec, &fresh, kept, &old_sorted, &remap, &ranks[..kept], |e| e.size as u32);
+            // the old way: each new entry inserted by binary search, in index order
+            let mut want = old_sorted;
+            for j in kept..fresh.len() {
+                let pos = want.partition_point(|&x| {
+                    spec.compare_ranked(&fresh[x as usize], ranks[x as usize], &fresh[j], ranks[j]) != Ordering::Greater
+                });
+                want.insert(pos, j as u32);
+            }
+            assert_eq!(got, want, "direction {dir:?}");
+            // and a fresh sort of the whole listing gives the same
+            let mut full: Vec<u32> = (0..fresh.len() as u32).collect();
+            spec.sort_indices_ranked(&fresh, &ranks, &mut full);
+            assert_eq!(got, full, "direction {dir:?}");
+        }
     }
 
     #[test]

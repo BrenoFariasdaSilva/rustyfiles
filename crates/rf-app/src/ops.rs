@@ -20,7 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::folder_view::{FolderView, RenameInput};
-use rf_win::ctxmenu::ExtraItem;
+use rf_win::ctxmenu::{ExtraItem, MENU_NEW_FOLDER, MENU_NEW_TEXT};
 
 #[cfg(windows)]
 use crate::hyperdrive::transfer::edit::{self, Edit};
@@ -135,8 +135,6 @@ const MENU_NEW_TAB: u32 = 1;
 const MENU_PIN: u32 = 2;
 const MENU_COPY_PATH: u32 = 3;
 const MENU_TERMINAL: u32 = 4;
-const MENU_NEW_FOLDER: u32 = 5;
-const MENU_NEW_TEXT: u32 = 6;
 const MENU_PASTE: u32 = 7;
 const MENU_TAG_BASE: u32 = 100;
 const MENU_EXTRACT_HERE: u32 = 10;
@@ -455,18 +453,6 @@ fn holder_rows(holders: &[rf_win::lockers::Locker]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// "photos.tar.gz" → "photos" (pure string work; the unique folder is chosen at extract time).
-pub(crate) fn archive_stem(p: &std::path::Path) -> String {
-    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let lower = name.to_lowercase();
-    for suf in [".tar.gz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tgz", ".tzst", ".txz", ".tbz2", ".tbz", ".zip", ".7z", ".rar", ".iso", ".tar", ".gz", ".xz", ".zst", ".bz2"] {
-        if lower.ends_with(suf) && name.len() > suf.len() && name.is_char_boundary(name.len() - suf.len()) {
-            return name[..name.len() - suf.len()].to_string();
-        }
-    }
-    name
-}
-
 /// What "Flatten folder" did, for undo / redo: every file's (old, new) path and the folders it
 /// removed.
 #[derive(Debug, Clone, Default)]
@@ -492,10 +478,13 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         if stopped() {
             return Ok(false);
         }
-        for e in std::fs::read_dir(exact(&d))?.flatten() {
+        for e in std::fs::read_dir(exact(&d))? {
             if stopped() {
                 return Ok(false);
             }
+            // an entry that cannot be read is not skipped: flattening past it reported
+            // success with that file still in its subfolder
+            let e = e?;
             let p = d.join(e.file_name());
             let ft = e.file_type()?;
             if ft.is_dir() && !ft.is_symlink() {
@@ -507,6 +496,13 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         }
     }
     let total = files.len() as u32;
+    // The names already at the top, read once: probing the disk for every number tried made many
+    // same-named files cost a metadata call per name already taken. A link that leads nowhere is
+    // in the listing all the same, so its name still counts as taken.
+    let name_key = |name: &str| if cfg!(windows) { name.to_lowercase() } else { name.to_string() };
+    let mut taken: std::collections::HashSet<String> = std::fs::read_dir(exact(dir))
+        .map(|entries| entries.flatten().map(|e| name_key(&e.file_name().to_string_lossy())).collect())
+        .unwrap_or_default();
     for (i, f) in files.iter().enumerate() {
         if stopped() {
             return Ok(false);
@@ -519,26 +515,43 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
             _ => (name.clone(), String::new()),
         };
         let mut n = 2;
-        // (a link that leads nowhere has its name all the same, and a rename would replace it)
-        while std::fs::symlink_metadata(exact(&dest)).is_ok() {
-            dest = dir.join(format!("{stem} ({n}){ext}"));
-            n += 1;
+        let mut dest_name = name.clone();
+        // A name that appeared since the listing was read: the move itself refuses it (asking first left a moment in which
+        // another program's new file was replaced), and the search goes on to the next number.
+        loop {
+            while !taken.insert(name_key(&dest_name)) {
+                dest_name = format!("{stem} ({n}){ext}");
+                dest = dir.join(&dest_name);
+                n += 1;
+            }
+            if stopped() {
+                return Ok(false);
+            }
+            match fileops::rename_no_replace(f, &dest) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                r => break r?,
+            }
         }
-        if stopped() {
-            return Ok(false);
-        }
-        std::fs::rename(exact(f), exact(&dest))?;
         rec.moves.push((f.clone(), dest));
     }
     // deepest first: a folder is empty once its children are gone
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    let mut left = None;
     for d in dirs {
         if stopped() {
             return Ok(false);
         }
-        if std::fs::remove_dir(exact(&d)).is_ok() {
-            rec.removed.push(d);
+        match std::fs::remove_dir(exact(&d)) {
+            Ok(()) => rec.removed.push(d),
+            // already gone is the state flatten wanted; anything else, a folder that is
+            // not empty above all, is a failure and not a finished flatten (told once the other
+            // emptied folders are gone too)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => left = left.or(Some(e)),
         }
+    }
+    if let Some(e) = left {
+        return Err(e.into());
     }
     (t.on_progress)(total, total, None);
     Ok(true)
@@ -642,6 +655,23 @@ async fn move_on_server(urls: Vec<String>, copies: Vec<PathBuf>, url: String, th
     });
     let _ = done.await;
     let _ = this.update(cx, |v, cx| v.refresh(cx));
+}
+
+/// A large FTP selection used to scan the whole listing for every file before a copy, cut, drag or delete could start.
+/// Small selections can check the entries directly without building a set of every folder in the listing.
+fn ftp_selection(entries: &[rf_core::Entry], paths: &[PathBuf]) -> Vec<(String, bool)> {
+    let folders = (paths.len() > 16).then(|| entries.iter().filter(|e| e.is_dir()).map(|e| &*e.name).collect::<std::collections::HashSet<_>>());
+    paths
+        .iter()
+        .map(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+            let is_dir = match &folders {
+                Some(names) => names.contains(name.as_ref()),
+                None => entries.iter().any(|e| e.is_dir() && *e.name == *name),
+            };
+            (p.to_string_lossy().replace('\\', "/"), is_dir)
+        })
+        .collect()
 }
 
 impl FolderView {
@@ -780,6 +810,46 @@ impl FolderView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
+    /// Linux: marks the selected files executable or removes their execute bits (issue 4512).
+    #[cfg(target_os = "linux")]
+    pub fn toggle_executable(&mut self, paths: Vec<PathBuf>, make: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.background_spawn(async move {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut errors = Vec::new();
+            let mut changed = Vec::new();
+            for p in &paths {
+                let current = match std::fs::metadata(p) {
+                    Ok(m) => m.permissions().mode(),
+                    Err(e) => {
+                        errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy()));
+                        continue;
+                    }
+                };
+                let mode = rf_win::security::executable_mode(current, make);
+                match rf_win::security::set_mode(p, mode) {
+                    Ok(()) => changed.push(p.clone()),
+                    Err(e) => errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy())),
+                }
+            }
+            (changed, errors)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (changed, errors) = task.await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                // (the ones that were changed are shown so even when others were refused)
+                if !changed.is_empty() {
+                    v.executable_changed(&changed, make, cx);
+                }
+                if errors.is_empty() {
+                    return;
+                }
+                log::warn!("executable: {}", errors.join("; "));
+                crate::prompt::notice(t!("Çalıştırma izni değiştirilemedi"), errors.join("\n"), window, cx);
+            });
+        })
+        .detach();
+    }
+
     /// Files' "Rotate left / right" on the selected images (JPEG: orientation tag only, others
     /// rotated losslessly through WIC). The list reloads; new thumbnails follow the new mtime.
     pub fn rotate_selection(&mut self, clockwise: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -844,14 +914,7 @@ impl FolderView {
 
     /// FTP items of this listing as (address, is a folder), for the server's own operations.
     pub(crate) fn ftp_items(&self, paths: &[PathBuf]) -> Vec<(String, bool)> {
-        paths
-            .iter()
-            .map(|p| {
-                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let is_dir = self.entries.iter().any(|e| *e.name == *name && e.is_dir());
-                (p.to_string_lossy().replace('\\', "/"), is_dir)
-            })
-            .collect()
+        ftp_selection(&self.entries, paths)
     }
 
     /// Delete on an FTP server: for good (it has no recycle bin), after asking; the server deletes, then the list is read again.
@@ -919,10 +982,17 @@ impl FolderView {
         .detach();
     }
 
-    /// Delete in a shell folder (a phone's): there is no recycle bin there, so it is for good, after asking; Windows' engine does it.
-    fn delete_in_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Deletes items in a shell folder. When every selected item has a file-system path (for example a saved `.search-ms`
+    /// search), it uses the regular delete path so normal Delete can go to the Recycle Bin (issue #8911). Items with no
+    /// file-system path (a phone over USB) stay on the permanent device delete path through Windows' engine.
+    fn delete_in_shell(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
         let items = self.selection_shell();
         if items.is_empty() {
+            return;
+        }
+        if let Some(paths) = shell_fs_paths(&items) {
+            let gone: std::collections::HashSet<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            self.delete_paths_then(paths, permanent, Some((cx.entity().downgrade(), gone)), window, cx);
             return;
         }
         let what = if items.len() == 1 { format!("\"{}\"", items[0].name) } else { crate::i18n::items(items.len()) };
@@ -1244,6 +1314,7 @@ impl FolderView {
 
     /// Deletes the selection, asking first per Settings → "Confirm before deleting".
     pub fn delete_selected(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_slow_click();
         #[cfg(windows)]
         if self.location().cloud_address().is_some() {
             let Some(target) = self.cloud_target() else { return };
@@ -1266,7 +1337,7 @@ impl FolderView {
             return;
         }
         if self.shell_dest().is_some() {
-            self.delete_in_shell(window, cx);
+            self.delete_in_shell(permanent, window, cx);
             return;
         }
         if !permanent && matches!(self.location(), rf_core::Location::Downloads) {
@@ -1296,6 +1367,10 @@ impl FolderView {
     /// Deletes `paths` the way the selection is deleted (the same question first, the same Status Center work). The sidebar's
     /// folder menu uses it for the folder it was opened on (issue 53).
     pub fn delete_paths(&mut self, paths: Vec<PathBuf>, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_paths_then(paths, permanent, None, window, cx);
+    }
+
+    fn delete_paths_then(&mut self, paths: Vec<PathBuf>, permanent: bool, after: Option<ShellDeleteAfter>, window: &mut Window, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
@@ -1344,11 +1419,12 @@ impl FolderView {
         // Total Commander's question (Settings → `tc_confirm_ops`) stands in for the app's own: the items listed, and where they go
         if self.tc_on && cx.global::<crate::settings::Settings>().tc_confirm_ops {
             let listed = paths.clone();
-            crate::tc_confirm::show_delete(&listed, permanent, move |cx| crate::status_center::delete(cx, paths.clone(), permanent), window, cx);
+            let after = after.clone();
+            crate::tc_confirm::show_delete(&listed, permanent, move |cx| crate::status_center::delete_then(cx, paths.clone(), permanent, after_delete(after.clone())), window, cx);
             return;
         }
         if !ask {
-            crate::status_center::delete(cx, paths, permanent);
+            crate::status_center::delete_then(cx, paths, permanent, after_delete(after));
             return;
         }
         let what = if paths.len() == 1 {
@@ -1368,7 +1444,7 @@ impl FolderView {
             None,
             vec![
                 crate::prompt::Button::new(t!("Sil"), if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
-                    crate::status_center::delete(cx, paths.clone(), permanent);
+                    crate::status_center::delete_then(cx, paths.clone(), permanent, after_delete(after.clone()));
                     Ok(())
                 }),
                 crate::prompt::Button::cancel(),
@@ -1622,6 +1698,14 @@ fn make_path(dir: &Path, name: &Path, folder: bool) -> (Option<PathBuf>, anyhow:
     (made, Ok(()))
 }
 
+/// `rename`, and once more when it found the item in use and `let_go` says the preview pane was showing it.
+fn again_without_preview(rename: impl Fn() -> anyhow::Result<bool>, let_go: impl FnOnce() -> bool) -> anyhow::Result<bool> {
+    match rename() {
+        Err(e) if e.is::<rf_win::fileops::InUse>() && let_go() => rename(),
+        r => r,
+    }
+}
+
 #[cfg(test)]
 mod make_path_tests {
     // (by name: `gpui::*` brings its own `test`)
@@ -1868,7 +1952,8 @@ impl FolderView {
         let mut quiet = true;
         if !new_name.is_empty() && new_name != old {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
-                let from = dir.join(&old);
+                // (`old` is another name than the listed one after a rename the listing has not taken yet)
+                let from = if old == *self.entry(ei).name { self.entry(ei).path_in(&dir) } else { dir.join(&old) };
                 let is_dir = self.entry(ei).is_dir();
                 let prev_renamed = self.renamed_overlay();
                 self.set_reselect_renamed(new_name.clone());
@@ -1910,7 +1995,15 @@ impl FolderView {
                         let (f3, n3) = (f2.clone(), n2.clone());
                         bg("rename", move || {
                             // (an FTP server's item: the server renames it, issue 223)
-                            let r = if ftp { rf_win::remote::rename(&f3.to_string_lossy(), &n3).map(|()| true).map_err(Into::into) } else { fileops::rename(&f3, &n3) };
+                            let r = if ftp {
+                                rf_win::remote::rename(&f3.to_string_lossy(), &n3).map(|()| true).map_err(Into::into)
+                            } else {
+                                // (the preview pane can be what holds it, as for a delete, issue 8239)
+                                again_without_preview(
+                                    || fileops::rename(&f3, &n3),
+                                    || rf_win::preview_host::release_paths(std::slice::from_ref(&f3), std::time::Duration::from_secs(2)),
+                                )
+                            };
                             let _ = tx.send(r);
                             Ok(true)
                         });
@@ -1974,15 +2067,16 @@ impl FolderView {
             None
         };
         let item = |id: u32, label: &str| ExtraItem { id, label: label.to_string(), enabled: true };
+        let keys = |label: &str, built_in: &str| crate::keymap_editor::native_label(label, built_in, cx);
         let shares = self.lists_shares();
         let extra: Vec<ExtraItem> = if background {
             vec![
                 // (Explorer's own Refresh row is its view's, not the folder's: the shell's menu for a folder's background comes
                 // without it, so with "Always the classic Windows menu" on there was no Refresh in any folder, issue 3696)
-                item(MENU_REFRESH, t!("Yenile\tCtrl+R")),
-                ExtraItem { enabled: !shares, ..item(MENU_NEW_FOLDER, t!("Yeni klasör\tCtrl+Shift+N")) },
+                item(MENU_REFRESH, &keys(t!("Yenile\tCtrl+R"), "Ctrl+R")),
+                ExtraItem { enabled: !shares, ..item(MENU_NEW_FOLDER, &keys(t!("Yeni klasör\tCtrl+Shift+N"), "Ctrl+Shift+N")) },
                 ExtraItem { enabled: !shares, ..item(MENU_NEW_TEXT, t!("Yeni metin belgesi")) },
-                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: !shares && (cloud_clipboard() || crate::archive_view::can_paste()) },
+                ExtraItem { id: MENU_PASTE, label: keys(t!("Yapıştır\tCtrl+V"), "Ctrl+V"), enabled: !shares && (cloud_clipboard() || crate::archive_view::can_paste()) },
                 item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0),
                 item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1),
                 item(MENU_COPY_PATH, t!("Yolu kopyala")),
@@ -1999,19 +2093,19 @@ impl FolderView {
                 v.push(item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0));
                 v.push(item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1));
             }
-            v.push(item(MENU_COPY_PATH, t!("Yolu kopyala\tCtrl+Shift+C")));
+            v.push(item(MENU_COPY_PATH, &keys(t!("Yolu kopyala\tCtrl+Shift+C"), "Ctrl+Shift+C")));
             v.push(item(MENU_COPY_NAME, t!("Adı kopyala")));
             if !single_dir {
                 v.push(item(MENU_COPY_STEM, t!("Adı uzantısız kopyala")));
             }
             if !self.is_search() && crate::bulk_rename::can_bulk_rename(&items) {
-                v.push(item(MENU_BULK_RENAME, t!("Toplu yeniden adlandır…\tF2")));
+                v.push(item(MENU_BULK_RENAME, &keys(t!("Toplu yeniden adlandır…\tF2"), "F2")));
             }
             if !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)) {
                 v.push(item(MENU_EXTRACT_HERE, t!("Buraya çıkar")));
                 v.push(item(MENU_EXTRACT_SMART, t!("Akıllı çıkar")));
                 if items.len() == 1 {
-                    v.push(item(MENU_EXTRACT_TO, &format!("{} {}{}", t!("Klasöre çıkar:"), archive_stem(&items[0]), std::path::MAIN_SEPARATOR)));
+                    v.push(item(MENU_EXTRACT_TO, &format!("{} {}{}", t!("Klasöre çıkar:"), rf_archive::own_dir_name(&items[0]), std::path::MAIN_SEPARATOR)));
                 } else {
                     v.push(item(MENU_EXTRACT_TO, t!("Her birini kendi klasörüne çıkar")));
                 }
@@ -2033,7 +2127,7 @@ impl FolderView {
             } else if cx.global::<crate::tags::Tags>().0.any_tagged(&items) {
                 v.push(item(MENU_CLEAR_TAGS, t!("Tüm etiketleri kaldır")));
             }
-            v.push(item(MENU_SHELF, t!("Rafa ekle\tCtrl+Shift+S")));
+            v.push(item(MENU_SHELF, &keys(t!("Rafa ekle\tCtrl+Shift+S"), "Ctrl+Shift+S")));
             // as in our own menu, where it is a submenu (issue 1074: "Send with Ferry" was missing with "Always the classic
             // Windows menu" on); here it opens a second menu with the devices, as "Tag…" does
             if crate::ferry::running(cx) && !items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
@@ -2692,6 +2786,7 @@ impl FolderView {
                         failed = Some(format!("{e:#}"));
                         break;
                     }
+                    rf_win::openrules::note_opened(f);
                 }
                 let _ = tx.send(failed);
             });
@@ -2747,6 +2842,86 @@ pub(crate) fn delete_asks(tc_question: bool, device: bool, permanent: bool, pref
 }
 
 #[cfg(test)]
+mod rename_preview_tests {
+    use super::again_without_preview;
+    use rf_win::fileops::InUse;
+
+    #[test]
+    fn a_rename_is_tried_again_only_when_the_preview_pane_was_holding_the_item() {
+        let tried = std::cell::Cell::new(0);
+        let held = |shown: bool| {
+            tried.set(0);
+            again_without_preview(
+                || {
+                    tried.set(tried.get() + 1);
+                    if tried.get() == 1 { Err(InUse.into()) } else { Ok(true) }
+                },
+                || shown,
+            )
+        };
+        assert!(held(true).is_ok() && tried.get() == 2);
+        assert!(held(false).is_err() && tried.get() == 1);
+    }
+}
+
+type ShellDeleteAfter = (WeakEntity<FolderView>, std::collections::HashSet<String>);
+
+/// File-system paths of selected shell-folder items when every item has one (for example a saved `.search-ms` search
+/// whose results live on disk). Returns `None` when the selection is empty or holds a device item with no file-system
+/// path, which stays on the device delete path (issue #8911).
+fn shell_fs_paths(items: &[rf_win::shellfolder::ShellChild]) -> Option<Vec<PathBuf>> {
+    (!items.is_empty() && items.iter().all(|c| c.fs_path.is_some()))
+        .then(|| items.iter().filter_map(|c| c.fs_path.clone()).collect())
+}
+
+fn after_delete(shell: Option<ShellDeleteAfter>) -> Option<crate::status_center::OnDone> {
+    shell.map(|(view, gone)| {
+        Box::new(move |ok, cx: &mut App| {
+            let _ = view.update(cx, |v, cx| if ok { v.remove_shell_items(&gone, cx) } else { v.refresh(cx) });
+        }) as crate::status_center::OnDone
+    })
+}
+
+#[cfg(test)]
+mod shell_delete_tests {
+    use std::path::PathBuf;
+
+    use rf_win::shellfolder::ShellChild;
+
+    use super::shell_fs_paths;
+
+    fn item(name: &str, parsing: &str, fs_path: Option<&str>) -> ShellChild {
+        ShellChild {
+            name: name.into(),
+            parsing: parsing.into(),
+            is_folder: false,
+            fs_path: fs_path.map(PathBuf::from),
+            size: Some(1),
+            modified_ms: Some(1),
+            created_ms: Some(1),
+        }
+    }
+
+    #[test]
+    fn saved_search_items_with_disk_paths_use_regular_delete_routing() {
+        let first = r"C:\Users\me\CrossDevice\Phone\storage\Pictures\Screenshots\one.jpg";
+        let second = r"C:\Users\me\CrossDevice\Phone\storage\Pictures\Screenshots\two.jpg";
+        let items = [item("one.jpg", first, Some(first)), item("two.jpg", second, Some(second))];
+        assert_eq!(shell_fs_paths(&items), Some(vec![PathBuf::from(first), PathBuf::from(second)]));
+    }
+
+    #[test]
+    fn device_only_or_mixed_shell_selections_stay_on_device_delete_routing() {
+        let phone = item("IMG_1.jpg", r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\phone\IMG_1.jpg", None);
+        let disk_path = r"C:\Users\me\CrossDevice\Phone\storage\Pictures\one.jpg";
+        let disk = item("one.jpg", disk_path, Some(disk_path));
+        assert_eq!(shell_fs_paths(&[]), None);
+        assert_eq!(shell_fs_paths(std::slice::from_ref(&phone)), None);
+        assert_eq!(shell_fs_paths(&[phone, disk]), None);
+    }
+}
+
+#[cfg(test)]
 mod delete_ask_tests {
     use super::delete_asks;
     use crate::settings::DeletePref;
@@ -2766,6 +2941,24 @@ mod delete_ask_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ftp_selections_keep_their_order_and_distinguish_names_that_differ_only_in_case() {
+        use rf_core::{Entry, EntryKind};
+        use std::path::Path;
+
+        let entries = [
+            Entry::new("Photos", EntryKind::Dir, 0, 0, 0, 0),
+            Entry::new("photos", EntryKind::File, 0, 0, 0, 0),
+            Entry::new("Örnek", EntryKind::Dir, 0, 0, 0, 0),
+        ];
+        let chosen = [("photos", false), ("Örnek", true), ("missing", false), ("Photos", true)];
+        for count in [0, 1, 4, 16, 17, 40] {
+            let paths: Vec<_> = chosen.iter().cycle().take(count).map(|(name, _)| Path::new("sftp://host/folder").join(name)).collect();
+            let expected: Vec<_> = chosen.iter().cycle().take(count).map(|(name, dir)| (format!("sftp://host/folder/{name}"), *dir)).collect();
+            assert_eq!(super::ftp_selection(&entries, &paths), expected);
+        }
+    }
+
     /// The windows tell the user from this error (it was only in the log, and Create shortcut looked dead in a read-only folder).
     #[test]
     fn a_shortcut_that_cannot_be_made_is_an_error() {
@@ -3111,6 +3304,28 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn a_flatten_that_leaves_a_folder_behind_reports_failure() {
+        // a file appears in the subfolder while flattening moves the collected ones out:
+        // the folder cannot be removed, and that is not a finished flatten
+        let root = std::env::temp_dir().join(format!("rf-flatten-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("a/one.txt"), b"1").unwrap();
+        let sub = root.join("a");
+        let t = fileops::Tracker::new(
+            Box::new(move |_, _, _| {
+                let _ = std::fs::write(sub.join("late.txt"), b"late");
+            }),
+            Default::default(),
+        );
+        let mut rec = Flattened::default();
+        assert!(flatten(&root, &t, &mut rec).is_err(), "the folder left behind is reported");
+        assert_eq!(rec.moves.len(), 1, "what did move is still recorded for undo");
+        assert!(root.join("a/late.txt").is_file());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

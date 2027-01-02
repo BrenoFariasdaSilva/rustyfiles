@@ -219,7 +219,7 @@ fn write_job(job: WriteJob) -> Result<(), String> {
         WriteJob::Columns(_, changes) => merge_records(bytes, changes),
     }.map_err(|e| format!("{}: {e}", path.display()))?;
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    rf_core::write_flushed(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -285,6 +285,8 @@ pub fn follow(cx: &mut App, pairs: &[(std::path::PathBuf, std::path::PathBuf)]) 
     if pairs.is_empty() {
         return;
     }
+    #[cfg(windows)]
+    follow_scopes(cx, &pairs);
     let layouts = store(cx);
     if rekey_pending(&mut layouts.map, &mut layouts.dirty, &pairs) && let Some(path) = file() {
         write_later(WriteJob::Rename(path, pairs.clone()));
@@ -1326,6 +1328,56 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_takes_its_layout_rules_and_pending_column_sizes_with_it() {
+        use crate::layout_scopes::{Edit, Pending, Rules, Scope::*, Target};
+        let dir = std::env::temp_dir().join(format!("rf-rules-move-{}", std::process::id()));
+        let path = dir.join("layout-scopes.json");
+        let save = |edit| write_job(WriteJob::Scopes(path.clone(), edit)).unwrap();
+        let at = |drive: &str, name: &str| Target::new(drive.into(), name).unwrap();
+        let a = at("one", "a");
+        let b = at("two", "b");
+        let child = at("one", "a/child");
+        save(Edit::set(&a, All, 0));
+        save(Edit::set(&a, Drive, 1));
+        save(Edit::set(&a, Tree, 2));
+        save(Edit::set(&child, Folder, 3));
+        save(Edit::set(&b, Folder, 4));
+        save(Edit::set(&at("one", "ab"), Folder, 5));
+        let pending = Pending::default();
+        pending.choose(5);
+        let choice = pending.take().unwrap();
+        let before = crate::layout_scopes::order();
+        save(Edit::set(&at("two", "b/later"), Folder, 4));
+        save(Edit::Move(HashMap::from([(a.clone(), b.clone()), (b.clone(), a.clone())]), before));
+        save(Edit::shortcut(at("two", "b/pending"), choice));
+        assert!(pending.finish(&at("one", "a/pending")).is_none());
+        let rules = Rules::decode(&std::fs::read(&path).unwrap()).unwrap();
+        let view = |target: &Target| rules.matching(target).next().unwrap().view;
+        assert_eq!(view(&a), 4);
+        assert_eq!(view(&child), 1);
+        assert_eq!(view(&at("one", "ab")), 5);
+        assert_eq!(view(&at("two", "b/child")), 3);
+        assert_eq!(view(&at("two", "b/new")), 2);
+        assert_eq!(view(&at("two", "b/pending")), 5);
+        assert_eq!(view(&at("two", "b/later")), 4);
+        assert_eq!(view(&at("two", "elsewhere")), 0);
+
+        let cols = crate::settings::ColumnPrefs {
+            order: vec!["size".into(), "type".into()], widths: [101, 202, 303, 404], name_width: 250, ..Default::default()
+        };
+        let old = r"c:\a\child".to_string();
+        let mut map = HashMap::from([(old.clone(), cols.clone())]);
+        let mut dirty = HashSet::from([old]);
+        let pairs = HashMap::from([(r"c:\a".to_string(), r"d:\b".to_string())]);
+        assert!(super::rekey_pending(&mut map, &mut dirty, &pairs));
+        let file = dir.join("folder-columns.json");
+        write_job(WriteJob::Columns(file.clone(), dirty.into_iter().map(|k| (k.clone(), map[&k].clone())).collect())).unwrap();
+        let reopened: HashMap<String, crate::settings::ColumnPrefs> = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(reopened, HashMap::from([(r"d:\b\child".into(), cols)]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_rename_moves_pending_changes_and_preserves_other_process_records() {
         let pairs = HashMap::from([(r"c:\a".into(), r"c:\b".into()), (r"c:\b".into(), r"c:\a".into())]);
         let mut map = HashMap::from([(r"c:\a\in".into(), 1), (r"c:\b".into(), 2), (r"c:\ab".into(), 3)]);
@@ -1377,6 +1429,68 @@ mod tests {
         assert!(map["c:\\users\\me\\downloads"].pinned);
         assert_eq!(map.len(), MAX + 1 - MAX / 2);
     }
+}
+
+#[cfg(windows)]
+type Lookup = std::cell::Cell<Option<crate::layout_scopes::Pending>>;
+
+#[cfg(windows)]
+#[derive(Default)]
+struct ScopeMoves {
+    lookups: Vec<(String, std::rc::Weak<Lookup>)>,
+    previous: Option<Task<()>>,
+}
+#[cfg(windows)]
+impl Global for ScopeMoves {}
+
+#[cfg(windows)]
+pub fn track_lookup(cx: &mut App, path: &Path, pending: crate::layout_scopes::Pending) -> std::rc::Rc<Lookup> {
+    let lookup = std::rc::Rc::new(Lookup::new(Some(pending)));
+    let lookups = &mut cx.default_global::<ScopeMoves>().lookups;
+    lookups.retain(|(_, weak)| weak.strong_count() != 0);
+    lookups.push((key(path), std::rc::Rc::downgrade(&lookup)));
+    lookup
+}
+
+#[cfg(windows)]
+fn follow_scopes(cx: &mut App, pairs: &HashMap<String, String>) {
+    use crate::layout_scopes::{Edit, Target};
+    if !accepting_scopes(cx) { return }
+    let moves = cx.default_global::<ScopeMoves>();
+    // A shortcut can still be waiting for a folder that no longer exists.
+    let choices: Vec<_> = moves.lookups.iter().filter_map(|(old, weak)| {
+        Some((new_key(old, pairs)?, weak.upgrade()?.take()?.take()?))
+    }).collect();
+    let previous = moves.previous.take();
+    let before = crate::layout_scopes::order();
+    let paths = pairs.clone();
+    let work = cx.background_spawn(async move {
+        // The old name is gone. Resolve the containing folder once per batch,
+        // even when another rename has already moved the destination again.
+        let mut parents = HashMap::new();
+        let mut target = |name: &str| -> Option<Target> {
+            let path = Path::new(name);
+            let parent = path.parent()?;
+            let (volume, relative) = parents.entry(parent.to_owned())
+                .or_insert_with(|| rf_win::drives::layout_volume(parent)).as_ref()?;
+            Target::new(volume.clone(), &format!(r"{}\{}", relative, path.file_name()?.to_str()?))
+        };
+        let pairs: HashMap<_, _> = paths.iter().filter_map(|(a, b)| Some((target(a)?, target(b)?))).collect();
+        let mut edits = Vec::new();
+        if !pairs.is_empty() { edits.push(Edit::Move(pairs, before)); }
+        for (path, choice) in choices {
+            if let Some(here) = target(&path) { edits.push(Edit::shortcut(here, choice)); }
+        }
+        edits
+    });
+    let task = cx.spawn(async move |cx| {
+        if let Some(previous) = previous { previous.await; }
+        let edits = work.await;
+        let _ = cx.update(|cx| {
+            for edit in edits { edit_scopes(cx, edit); }
+        });
+    });
+    cx.default_global::<ScopeMoves>().previous = Some(task);
 }
 
 /// One ordered snapshot for every window. Never overwrite unreadable preferences.

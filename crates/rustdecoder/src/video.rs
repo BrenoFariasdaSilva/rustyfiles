@@ -40,16 +40,22 @@ macro_rules! each {
 impl VideoDecoder {
     /// Opens the first video track of an MP4 / MOV / Matroska / WebM file with the decoder its codec needs.
     pub fn open(path: &Path) -> Result<Self> {
-        let movie = crate::container::read(&mut File::open(path)?)?;
+        Self::open_movie(path, &crate::container::read(&mut File::open(path)?)?)
+    }
+
+    /// [`VideoDecoder::open`] with the file's index read already (`movie` read from `path`).
+    /// WHY (issue 7608): reading the index of a Matroska file walks the whole file, seconds for a film, and each layer of the
+    /// opening (sound, this choice of a decoder, the decoder itself) used to walk it again.
+    pub fn open_movie(path: &Path, movie: &crate::mp4::Movie) -> Result<Self> {
         let track = movie.video().ok_or(Error::Invalid("no video track"))?;
         match track.codec {
-            Codec::H264 { .. } => Ok(Self::H264(H264Decoder::open(path)?)),
-            Codec::Hevc { .. } => Ok(Self::Hevc(HevcDecoder::open(path)?)),
-            Codec::Vp9 { .. } => Ok(Self::Vp9(Vp9Decoder::open(path)?)),
-            Codec::Av1 { .. } => Ok(Self::Av1(Av1Decoder::open(path)?)),
-            _ if &track.fourcc == b"mpg2" || &track.fourcc == b"mpg1" => Ok(Self::Mpeg2(crate::mpeg2dec::Mpeg2Decoder::open(path)?)),
-            _ if crate::prores::is_prores_fourcc(&track.fourcc) => Ok(Self::ProRes(ProResVideo::open(path)?)),
-            _ if crate::dnx::is_dnx_fourcc(&track.fourcc) => Ok(Self::Dnx(DnxVideo::open(path)?)),
+            Codec::H264 { .. } => Ok(Self::H264(H264Decoder::open_movie(path, movie)?)),
+            Codec::Hevc { .. } => Ok(Self::Hevc(HevcDecoder::open_movie(path, movie)?)),
+            Codec::Vp9 { .. } => Ok(Self::Vp9(Vp9Decoder::open_movie(path, movie)?)),
+            Codec::Av1 { .. } => Ok(Self::Av1(Av1Decoder::open_movie(path, movie)?)),
+            _ if &track.fourcc == b"mpg2" || &track.fourcc == b"mpg1" => Ok(Self::Mpeg2(crate::mpeg2dec::Mpeg2Decoder::open_movie(path, movie)?)),
+            _ if crate::prores::is_prores_fourcc(&track.fourcc) => Ok(Self::ProRes(ProResVideo::open_movie(path, movie)?)),
+            _ if crate::dnx::is_dnx_fourcc(&track.fourcc) => Ok(Self::Dnx(DnxVideo::open_movie(path, movie)?)),
             _ => Err(Error::Unsupported("video codec other than H.264, HEVC, VP9, AV1, ProRes and DNxHD / DNxHR")),
         }
     }

@@ -10,12 +10,17 @@ pub fn parse_lrc(text: &str) -> Vec<(f64, String)> {
         while let Some(body) = rest.strip_prefix('[') {
             let Some(end) = body.find(']') else { break };
             let tag = &body[..end];
+            let time = stamp(tag);
+            // After the time, words in brackets are part of the line: "[00:10.00][Chorus] la la".
+            if time.is_none() && !stamps.is_empty() {
+                break;
+            }
             rest = &body[end + 1..];
             if let Some(v) = tag.strip_prefix("offset:") {
                 offset = v.trim().parse::<f64>().unwrap_or(0.0) / 1000.0;
                 continue;
             }
-            if let Some(t) = stamp(tag) {
+            if let Some(t) = time {
                 stamps.push(t);
             }
         }
@@ -96,6 +101,12 @@ mod tests {
     fn the_times_of_single_words_are_not_part_of_the_line() {
         let l = parse_lrc("[00:12.00] <00:12.00> Bir <00:12.50> iki <00:13.10> üç\n[00:14.00]<00:14.00>Ma<00:14.20>vi\n[00:16.00]I <3 you <b>\n[00:20:50]son");
         assert_eq!(l, vec![(12.0, "Bir iki üç".into()), (14.0, "Mavi".into()), (16.0, "I <3 you <b>".into()), (20.5, "son".into())]);
+    }
+
+    #[test]
+    fn words_in_brackets_after_the_time_stay_in_the_line() {
+        let l = parse_lrc("[ar:x][00:01.00][00:09.00][Chorus]\n[00:03.00][Both] la la [x2]\n[00:05.00][Verse 2");
+        assert_eq!(l, vec![(1.0, "[Chorus]".into()), (3.0, "[Both] la la [x2]".into()), (5.0, "[Verse 2".into()), (9.0, "[Chorus]".into())]);
     }
 
     #[test]

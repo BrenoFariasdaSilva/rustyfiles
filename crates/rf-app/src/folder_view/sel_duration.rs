@@ -82,7 +82,7 @@ pub struct SelectionDuration {
 pub(super) fn is_media_ext(ext: &str) -> bool {
     const EXTS: &[&str] = &[
         // Video containers
-        "mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "mts", "m2ts", "ts", "mpg", "mpeg", "3gp", "3g2", "flv", "asf", "vob", "ogv", "mxf",
+        "mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "mts", "m2ts", "ts", "mpg", "mpeg", "3gp", "3g2", "lrf", "flv", "asf", "vob", "ogv", "mxf",
         // Audio containers
         "mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape", "alac", "mka", "wv",
     ];
@@ -156,7 +156,7 @@ fn hms_text(ticks: u64) -> Arc<str> {
 }
 
 fn has_fast_header_ext(path: &Path) -> bool {
-    const FAST_EXTS: &[&str] = &["mp4", "m4v", "mov", "m4a", "3gp", "3g2", "mkv", "webm", "mka"];
+    const FAST_EXTS: &[&str] = &["mp4", "m4v", "mov", "m4a", "3gp", "3g2", "lrf", "mkv", "webm", "mka"];
     path.extension().and_then(|e| e.to_str()).is_some_and(|ext| FAST_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 
@@ -643,7 +643,7 @@ mod tests {
     #[test]
     fn is_media_ext_matches_video_and_audio_and_skips_projects_and_docs() {
         for ext in [
-            "mp4", "MP4", "m4v", "mkv", "MkV", "mov", "avi", "wmv", "webm", "mts", "m2ts", "m2TS", "ts", "mpg", "mpeg", "3gp", "3g2", "flv", "asf", "vob",
+            "mp4", "MP4", "lrf", "LRF", "m4v", "mkv", "MkV", "mov", "avi", "wmv", "webm", "mts", "m2ts", "m2TS", "ts", "mpg", "mpeg", "3gp", "3g2", "flv", "asf", "vob",
             "ogv", "mxf", "mp3", "MP3", "flac", "FLAC", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape", "alac", "mka", "wv",
         ] {
             assert!(is_media_ext(ext), "expected {ext:?} to be recognized as media");

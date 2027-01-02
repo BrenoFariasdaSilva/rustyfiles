@@ -9,6 +9,7 @@
 //! | the desktop cover | places its windows again at once (bottom of the z-order without a shell desktop, directly above it with one) and reads the wallpaper by the route that fits: [`super::cover::shell_changed`] |
 //! | the media and volume keys | [`sync_keys`]: a hidden shell-hook window exists only while nobody owns the shell window |
 //! | the work area | [`sync_work_area`]: only with no shell, never beside Explorer; every monitor with a dock gets the monitor less its dock's band, and the islands stand on the screen's bottom edge (`RUSTYFILES_SET_WORKAREA=0` leaves the work area alone) |
+//! | the recent items | [`sync_saved_files`]: files chosen in Windows' own dialogs are noted by the host while Explorer is not the shell |
 //! | minimized windows | [`sync_minimized`]: with no shell window at all, Windows is told to hide minimized windows (`ARW_HIDE`) as a shell does, instead of drawing them as small title bars at the bottom left; put back when the host ends; `RUSTYFILES_KEEP_MINIMIZED=1` leaves it alone |
 //!
 //! COST. With Explorer running and nothing changing this module does nothing at all: no thread, no window, no timer. A change costs one
@@ -26,7 +27,7 @@ use rf_win::dock::layout::Rect;
 use rf_win::shellhost::ShellMode;
 use rf_win::shellhost::appcmd::{Shell, shell_now};
 use rf_win::shellhost::minimized::{self, MetricsApi, MinimizedKeeper, SystemMetrics};
-use rf_win::shellhost::shellhook::ShellHook;
+use rf_win::shellhost::shellhook::{self, ShellHook};
 use rf_win::shellhost::workarea::{Done, ShellState, SystemSetter, SystemShell, WorkAreaKeeper};
 
 use crate::settings::Settings;
@@ -84,11 +85,14 @@ pub fn holds_edges() -> bool {
     HOLDS.load(Ordering::Relaxed)
 }
 static MINIMIZED: Mutex<Option<MinimizedKeeper>> = Mutex::new(None);
+/// The watch on the files chosen in Windows' own dialogs, while Explorer is not the shell.
+static SAVED_FILES: Mutex<Option<rf_win::desktop::regnotify::RegWatch>> = Mutex::new(None);
 
 /// The host's start, after its windows exist: brings the parts in line with the mode it started in.
 pub fn start(cx: &mut App) {
     sync_keys(cx);
     sync_minimized();
+    sync_saved_files();
     sync_work_area(cx);
 }
 
@@ -101,8 +105,11 @@ pub fn on_shell_changed(mode: ShellMode, cx: &mut App) {
     super::cover::shell_changed(cx);
     // Win+E and Win+D follow who owns the shell window
     super::keylayer::shell_changed(cx);
+    // the volume indicator follows its setting while no shell draws Windows' own
+    crate::dock::hyperisland::on_settings(cx);
     sync_keys(cx);
     sync_minimized();
+    sync_saved_files();
     sync_work_area(cx);
 }
 
@@ -133,6 +140,7 @@ pub fn stop(cx: &mut App) {
     let _ = cx;
     let done = run_waiting("rf-live-stop", STOP_WAIT, || {
         *HOOK.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *SAVED_FILES.lock().unwrap_or_else(|p| p.into_inner()) = None;
         // minimized windows: the metrics from before are put back (only while there is still no shell, and only if they are still ours)
         if let Some(line) = minimized_stop(&mut MINIMIZED.lock().unwrap_or_else(|p| p.into_inner()), &SystemShell, &mut SystemMetrics) {
             log::info!("{line}");
@@ -165,20 +173,24 @@ fn keys_wanted(part_on: bool, shell: Shell) -> bool {
     part_on && shell == Shell::Nobody
 }
 
-/// Starts or ends the shell-hook window by whether nobody owns the shell window NOW. On a worker thread: the window is made on a thread
+/// Starts or ends the shell-hook window by whether nobody owns the shell window NOW, and says whether its keys are ours
+/// ([`keys_wanted`]). The window is there without the keys too: its thread registers the task manager window, without which Windows
+/// draws every minimized window as a small title bar at the bottom left (issue 4788: with the keys' switch off they all were). On a worker thread: the window is made on a thread
 /// of its own and waited for, and dropping it joins that thread.
 fn sync_keys(cx: &mut App) {
     let part_on = cx.try_global::<Settings>().is_some_and(|s| crate::dock::parts::runs(s, crate::dock::parts::Part::VolumeKeys));
     let spawned = std::thread::Builder::new().name("rf-keys-sync".into()).spawn(move || {
-        let want = keys_wanted(part_on, shell_now());
+        let shell = shell_now();
+        let keys = keys_wanted(part_on, shell);
         let mut g = HOOK.lock().unwrap_or_else(|p| p.into_inner());
-        match (want, g.is_some()) {
+        shellhook::take_keys(keys);
+        match (shell == Shell::Nobody, g.is_some()) {
             (true, false) => match ShellHook::start() {
                 Ok(h) => {
                     *g = Some(h);
-                    log::info!("shell host: no shell window - the media and volume keys are taken");
+                    log::info!("shell host: no shell window - the media and volume keys are {}", if keys { "taken" } else { "left alone, their part is off" });
                 }
-                Err(e) => log::warn!("shell host: the media keys could not be taken: {e:#}"),
+                Err(e) => log::warn!("shell host: the shell hook could not be started: {e:#}"),
             },
             (false, true) => {
                 *g = None;
@@ -212,6 +224,21 @@ fn sync_minimized() {
     });
     if let Err(e) = spawned {
         log::warn!("shell host: the minimized-windows thread did not start: {e}");
+    }
+}
+
+/// Without Explorer as the shell, the files chosen in Windows' own Open and Save dialogs are put in the recent items by the host
+/// (`rf_win::saved_files` says why); Explorer does it where it is the shell. On a worker thread: ending the watch joins its thread.
+fn sync_saved_files() {
+    let spawned = std::thread::Builder::new().name("rf-saved-sync".into()).spawn(|| {
+        let want = !rf_win::shell_switch::explorer_is_shell();
+        let mut g = SAVED_FILES.lock().unwrap_or_else(|p| p.into_inner());
+        if want != g.is_some() {
+            *g = want.then(rf_win::saved_files::watch);
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("shell host: the recent-items thread did not start: {e}");
     }
 }
 

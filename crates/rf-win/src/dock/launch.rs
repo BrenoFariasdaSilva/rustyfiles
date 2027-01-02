@@ -77,29 +77,30 @@ fn wait_for_program_window(front: isize, mut foreground: impl FnMut() -> isize, 
 /// applications in the Dock"). A program gets them as arguments after its own; a shortcut's program the same way, the shortcut's
 /// arguments first; a packaged app, and a shortcut that leads to one, through the activation manager's "open" for files. A
 /// shortcut whose program cannot be read (an installer's advertised shortcut) is opened by the shell with the files as its
-/// parameters.
-pub fn open_files(launch: &Launch, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
+/// parameters. `false` when the app takes no files: nothing was done.
+pub fn open_files(launch: &Launch, files: &[std::path::PathBuf]) -> anyhow::Result<bool> {
     anyhow::ensure!(!files.is_empty(), "no files");
     let_it_come_forward();
     let quoted = quote_all(files);
     match launch {
         Launch::Exe { path, args } => {
             only_names(path, args, files)?;
-            open_with_shell(path.as_os_str(), &after(args, &quoted), path.parent())
+            open_with_shell(path.as_os_str(), &after(args, &quoted), path.parent())?;
         }
-        Launch::Packaged(id) => open_packaged(id, files),
+        Launch::Packaged(id) => return open_packaged(id, files),
         Launch::Link(lnk) => {
             crate::shell::ensure_com();
             match super::pins::read_link(lnk) {
                 Some(f) if f.target.is_file() => {
                     only_names(&f.target, &f.args, files)?;
-                    open_with_shell(f.target.as_os_str(), &after(&f.args, &quoted), f.target.parent())
+                    open_with_shell(f.target.as_os_str(), &after(&f.args, &quoted), f.target.parent())?;
                 }
-                Some(f) if f.aumid.as_deref().is_some_and(|a| !a.is_empty()) => open_packaged(f.aumid.as_deref().unwrap_or_default(), files),
-                _ => open_with_shell(lnk.as_os_str(), &quoted, None),
+                Some(f) if f.aumid.as_deref().is_some_and(|a| !a.is_empty()) => return open_packaged(f.aumid.as_deref().unwrap_or_default(), files),
+                _ => open_with_shell(lnk.as_os_str(), &quoted, None)?,
             }
         }
     }
+    Ok(true)
 }
 
 /// An error for a file whose name the program would read as more than a name (`rf_core::launchguard`): a shell's icon.
@@ -159,14 +160,20 @@ fn quote_all(files: &[std::path::PathBuf]) -> String {
 
 /// A packaged app's "open" for files. On a thread of its own and not waited for: the activation manager can start the app and not
 /// return (see `crate::activate`); what it answers is logged.
-fn open_packaged(aumid: &str, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
+///
+/// An app that declares no file types is not asked (`false`): Windows answers that it does not support the contract, but first repairs
+/// the package's registration, which closes the running app and everything it started (issue 8893).
+fn open_packaged(aumid: &str, files: &[std::path::PathBuf]) -> anyhow::Result<bool> {
+    if !super::iconload::opens_files(aumid) {
+        return Ok(false);
+    }
     let (aumid, files) = (aumid.to_string(), files.to_vec());
     std::thread::Builder::new().name("dock-open-files".into()).spawn(move || {
         if let Err(e) = activate_for_files(&aumid, &files) {
             log::warn!("dock: {aumid} did not take the dropped files: {e:#}");
         }
     })?;
-    Ok(())
+    Ok(true)
 }
 
 fn activate_for_files(aumid: &str, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
@@ -383,10 +390,36 @@ pub(crate) fn restore_target_async(h: HWND) -> (HWND, bool, bool) {
     (target, true, accepted)
 }
 
-/// The visible window to give focus to after restoring `h`: for a Delphi `TApplication` window (which is 0x0), its last active
-/// visible owned form; for any other window, `h` itself.
+/// A certificate warning can open while another app has the keyboard. Clicking the Dock then gave
+/// the keyboard to the disabled window behind it. The warning may never have been active.
+fn enabled_dialog(owner: HWND) -> Option<HWND> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{GW_ENABLEDPOPUP, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, WS_EX_NOACTIVATE};
+
+    // SAFETY: these queries borrow no window data. A popup can close between calls.
+    unsafe {
+        if IsWindowEnabled(owner).as_bool() {
+            return None;
+        }
+        let dialog = GetWindow(owner, GW_ENABLEDPOPUP).ok()?;
+        if dialog == owner || !IsWindowVisible(dialog).as_bool() || !IsWindowEnabled(dialog).as_bool() || IsIconic(dialog).as_bool()
+            || GetWindowLongPtrW(dialog, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0 || crate::tasklist::cloaked(dialog)
+        {
+            return None;
+        }
+        let (mut app, mut popup) = (0, 0);
+        if GetWindowThreadProcessId(owner, Some(&mut app)) == 0 || GetWindowThreadProcessId(dialog, Some(&mut popup)) == 0
+            || app != popup || GetWindow(dialog, GW_OWNER).ok()? != owner || IsWindowEnabled(owner).as_bool()
+        {
+            return None;
+        }
+        Some(dialog)
+    }
+}
+
+/// Give a disabled window's dialog the keyboard. A Delphi TApplication keeps its own choice of form.
 pub(crate) fn focus_target(h: HWND) -> HWND {
-    let Some(app) = delphi_app_window(h) else { return h };
+    let Some(app) = delphi_app_window(h) else { return enabled_dialog(h).unwrap_or(h) };
     let popup = unsafe { GetLastActivePopup(app) };
     if !popup.is_invalid() && popup != app && unsafe { IsWindowVisible(popup).as_bool() } { popup } else { h }
 }
@@ -435,9 +468,10 @@ pub fn activate(hwnd: isize) {
         Way::AltTab => unsafe { windows::Win32::UI::WindowsAndMessaging::SwitchToThisWindow(restore_h, true) },
         Way::Front => crate::window::bring_to_front(focus_target(h).0 as isize),
     }
-    if taken {
-        see_it_on_top(hwnd);
-    }
+    // Not only after a restore: a full-screen game that is always on top while it has the keyboard gives that up a moment after losing
+    // it, and Windows then puts it above every ordinary window, the one just brought forward included. The app picked in the Dock
+    // stayed behind the game until the second click.
+    see_it_on_top(hwnd);
 }
 
 /// What [`see_it_on_top`] does at one of its looks. Pure.
@@ -458,8 +492,8 @@ fn lift(has_keyboard: bool, covered: bool, look: usize) -> Lift {
     }
 }
 
-/// Looks twice, a moment after a restore, whether the window that got the keyboard also came above the others, and lifts it when it did
-/// not. Issue 3446: some programs (Tauri windows) were left under the window that had been in front, with the raise that goes with the
+/// Looks twice, a moment after a window was brought forward, whether the window that got the keyboard also came above the others, and
+/// lifts it when it did not. Issue 3446: some programs (Tauri windows) were left under the window that had been in front, with the raise that goes with the
 /// foreground call already done; the same program run as administrator, whose restore goes the Alt+Tab way ([`way`]), always came up.
 pub(crate) fn see_it_on_top(hwnd: isize) {
     const LOOKS_MS: [u64; 2] = [80, 250];
@@ -473,7 +507,7 @@ pub(crate) fn see_it_on_top(hwnd: isize) {
             if what == Lift::Leave {
                 continue;
             }
-            log::warn!("dock: a restored window ({}) has the keyboard but stands under another ({}): {what:?}", class_of(h), over.map(class_of).unwrap_or_default());
+            log::warn!("dock: a window brought forward ({}) has the keyboard but stands under another ({}): {what:?}", class_of(h), over.map(class_of).unwrap_or_default());
             unsafe {
                 match what {
                     Lift::Raise => {
@@ -485,7 +519,7 @@ pub(crate) fn see_it_on_top(hwnd: isize) {
         }
     };
     if let Err(e) = std::thread::Builder::new().name("dock-restored-on-top".into()).spawn(look) {
-        log::debug!("dock: cannot look after the restored window: {e}");
+        log::debug!("dock: cannot look after the window brought forward: {e}");
     }
 }
 
@@ -538,7 +572,15 @@ pub(crate) fn should_fallback_minimize(form_shown: bool, form_minimized: bool, o
     form_shown && !form_minimized && owner_minimized
 }
 
-/// Minimises a task window, without waiting for it.
+/// Whether a window with this style can be minimized: one with a title bar and no minimize button cannot, as Windows' own taskbar has
+/// it too. Such a window is often owned by a hidden one, and then Windows shrinks it to its title bar and leaves that on the
+/// desktop (the Bluetooth file transfer wizard). A window without a title bar draws its own buttons, so its style says nothing.
+fn can_minimize(style: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_MINIMIZEBOX};
+    style & WS_CAPTION.0 != WS_CAPTION.0 || style & WS_MINIMIZEBOX.0 != 0
+}
+
+/// Minimises a task window, without waiting for it. One that has no minimize button stays as it is ([`can_minimize`]).
 pub fn minimize(hwnd: isize) {
     let h = HWND(hwnd as *mut _);
     if !unsafe { IsWindow(Some(h)).as_bool() } {
@@ -586,8 +628,17 @@ pub fn minimize(hwnd: isize) {
         }
         return;
     }
-    unsafe {
-        let _ = ShowWindowAsync(h, SW_MINIMIZE);
+    // SAFETY: a plain read of the window's style.
+    if !can_minimize(unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(h, windows::Win32::UI::WindowsAndMessaging::GWL_STYLE) } as u32) {
+        return;
+    }
+    // A window of a program that runs as administrator refuses this from us (error 5) and stayed in front without a word (issue 8507).
+    // The command its own title bar button sends is the second way.
+    if !unsafe { ShowWindowAsync(h, SW_MINIMIZE).as_bool() } {
+        let refused = windows::core::Error::from_thread();
+        if let Err(e) = unsafe { PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)) } {
+            log::warn!("dock: a window cannot be minimized: {refused}; as a command: {e}");
+        }
     }
 }
 
@@ -744,6 +795,36 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn clicking_a_disabled_window_focuses_its_visible_dialog_even_if_it_never_had_focus() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, WS_EX_NOACTIVATE, WS_POPUP};
+        use windows::core::w;
+
+        struct Pair(HWND);
+        impl Drop for Pair {
+            fn drop(&mut self) {
+                // SAFETY: destroying the owner on this thread also destroys its popup.
+                unsafe { let _ = DestroyWindow(self.0); }
+            }
+        }
+
+        // SAFETY: both windows belong to this test. Neither takes the keyboard.
+        unsafe {
+            let make = |style, owner| CreateWindowExW(style, w!("STATIC"), w!(""), WS_POPUP, -3000, -3000, 16, 16, owner, None, None, None).unwrap();
+            for (style, takes_focus) in [(Default::default(), true), (WS_EX_NOACTIVATE, false)] {
+                let owner = Pair(make(Default::default(), None));
+                let popup = make(style, Some(owner.0));
+                let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
+                assert_eq!(focus_target(owner.0), owner.0, "the main window still takes input");
+                let _ = EnableWindow(owner.0, false);
+                assert_eq!(focus_target(owner.0), if takes_focus { popup } else { owner.0 });
+                let _ = ShowWindow(popup, SW_HIDE);
+                assert_eq!(focus_target(owner.0), owner.0, "a hidden popup stays hidden");
+            }
+        }
+    }
+
+    #[test]
     fn a_restored_window_under_another_is_raised_and_then_switched_to() {
         assert_eq!(lift(true, false, 0), Lift::Leave, "on top");
         assert_eq!(lift(false, true, 0), Lift::Leave, "the user went to another window meanwhile");
@@ -838,6 +919,16 @@ mod tests {
         assert_eq!(way(true, true), Way::Front, "the restore was taken: the usual calls follow");
         assert_eq!(way(false, false), Way::Front, "not minimised: nothing was asked, nothing was refused");
         assert_eq!(way(false, true), Way::Front);
+    }
+
+    #[test]
+    fn a_window_without_a_minimize_button_is_not_minimized() {
+        const CAPTION: u32 = 0x00C0_0000;
+        const BOX: u32 = 0x0002_0000;
+        const POPUP: u32 = 0x8000_0000;
+        assert!(can_minimize(CAPTION | BOX) && can_minimize(POPUP) && can_minimize(0));
+        assert!(can_minimize(0x0080_0000), "a border alone is no title bar");
+        assert!(!can_minimize(CAPTION) && !can_minimize(CAPTION | POPUP | 0x0008_0000), "the Bluetooth file transfer wizard");
     }
 
     #[test]

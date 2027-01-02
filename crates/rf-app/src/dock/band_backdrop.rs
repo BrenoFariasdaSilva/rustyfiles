@@ -11,7 +11,7 @@
 //! Animations are paced by hardware DWM VSync (`DwmFlush`) while a transition is in flight (0% idle CPU when settled), nothing runs
 //! while the setting is `Off`, and right-clicking anywhere on an active backdrop opens the Dock's own menu (`island_menu`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -32,6 +32,13 @@ const WATCH_EVERY: Duration = Duration::from_secs(2);
 
 /// False from [`stop`] on: an update still waiting in the message loop must not recreate the windows.
 static ON: AtomicBool = AtomicBool::new(false);
+/// Counts queued refreshes and stops so a delayed closure cannot recreate backdrop windows after a newer update (for example,
+/// returning to full screen) was already queued.
+static SYNC_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn should_apply(on: bool, sync_gen: u64, current: u64) -> bool {
+    on && sync_gen == current
+}
 /// True while at least one monitor has an active animation; drives the hardware VSync pacer thread (0% idle CPU when false).
 static VSYNC_ON: AtomicBool = AtomicBool::new(false);
 
@@ -141,6 +148,7 @@ struct BackdropHost {
     anim_alive: bool,
     anim_task: Option<Task<()>>,
     _right_clicks: Task<()>,
+    _double_clicks: Task<()>,
     _slow: Task<()>,
 }
 
@@ -354,6 +362,15 @@ fn start_running(cx: &mut App) {
             cx.update(|cx| host::open_backdrop_menu(MonId(mon), x, y, cx));
         }
     });
+    let (dc_tx, mut dc_rx) = futures::channel::mpsc::unbounded::<u32>();
+    band_backdrop::on_double_click(move |mon| {
+        let _ = dc_tx.unbounded_send(mon);
+    });
+    let double_clicks = cx.spawn(async move |cx| {
+        while let Some(_mon) = dc_rx.next().await {
+            cx.update(|_| crate::shell::keylayer::toggle_show_desktop());
+        }
+    });
     let slow = cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(WATCH_EVERY).await;
@@ -367,6 +384,7 @@ fn start_running(cx: &mut App) {
         anim_alive: false,
         anim_task: None,
         _right_clicks: right_clicks,
+        _double_clicks: double_clicks,
         _slow: slow,
     });
     refresh(cx);
@@ -374,8 +392,10 @@ fn start_running(cx: &mut App) {
 
 fn stop_live(cx: &mut App) {
     ON.store(false, Ordering::Relaxed);
+    SYNC_GEN.fetch_add(1, Ordering::Relaxed);
     VSYNC_ON.store(false, Ordering::Release);
     band_backdrop::clear_right_click();
+    band_backdrop::clear_double_click();
     host::sync_island_effects(&[], cx);
     host::sync_merged_islands(&[], cx);
     if cx.has_global::<BackdropHost>() {
@@ -684,8 +704,9 @@ pub(super) fn refresh(cx: &mut App) {
     host::sync_island_effects(&effects, cx);
     host::sync_merged_islands(&handovers, cx);
 
+    let sync_gen = SYNC_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     host::on_message_loop(cx, move || {
-        if ON.load(Ordering::Relaxed) {
+        if should_apply(ON.load(Ordering::Relaxed), sync_gen, SYNC_GEN.load(Ordering::Relaxed)) {
             band_backdrop::sync(&specs);
         }
     });
@@ -825,11 +846,13 @@ fn sync_animator(wanted: bool, cx: &mut App) {
 pub(super) fn stop(cx: &mut App) {
     super::snow_strip::stop(cx);
     let was_on = ON.swap(false, Ordering::Relaxed) || cx.has_global::<BackdropHost>();
+    SYNC_GEN.fetch_add(1, Ordering::Relaxed);
     VSYNC_ON.store(false, Ordering::Release);
     if !was_on {
         return;
     }
     band_backdrop::clear_right_click();
+    band_backdrop::clear_double_click();
     host::sync_island_effects(&[], cx);
     host::sync_merged_islands(&[], cx);
     if cx.has_global::<BackdropHost>() {
@@ -1021,5 +1044,13 @@ mod tests {
         stand_whole_after_fullscreen(&mut entry, 0.0, false);
         assert!(!entry.fullscreen_hidden, "not wanted on the way back so the next merge runs as a merge");
         assert_eq!(entry.progress, 0.0);
+    }
+
+    #[test]
+    fn only_the_latest_backdrop_sync_runs_while_active() {
+        use super::should_apply;
+        assert!(should_apply(true, 4, 4), "the latest queued update runs while active");
+        assert!(!should_apply(true, 3, 4), "an older update is skipped after a newer one is queued");
+        assert!(!should_apply(false, 4, 4), "no queued update runs after stopping");
     }
 }

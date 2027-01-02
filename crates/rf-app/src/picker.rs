@@ -107,10 +107,12 @@ impl Drop for PickSession {
 /// credentials, and any local path could be opened).
 fn is_pick_pipe(pipe: &str) -> bool {
     const PREFIX: &str = r"\\.\pipe\rustyfiles-pick-";
-    pipe.len() > PREFIX.len()
+    // A multi-byte character across byte 25 is rejected instead of panicking on the slice (issue 9028).
+    let Some((prefix, rest)) = pipe.split_at_checked(PREFIX.len()) else { return false };
+    !rest.is_empty()
         && pipe.len() < 200
-        && pipe[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
-        && pipe[PREFIX.len()..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && prefix.eq_ignore_ascii_case(PREFIX)
+        && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// `--pick <pipe>` (or the same message from a second launch): read the request, open the window.
@@ -228,8 +230,7 @@ fn windows_dialog_button(s: &PickSession, p: &Palette, cx: &mut Context<Workspac
     let app = s.req.app.trim().trim_end_matches(".exe").trim_end_matches(".EXE").to_string();
     let tip: SharedString = format!("{} {app}", t!("Bundan sonra Windows'un penceresini kullan:")).into();
     Some(
-        div()
-            .id("pick-windows-dialog")
+        rf_ui::a11y::button(div().id("pick-windows-dialog"), tip.clone())
             .size(px(36.))
             .flex()
             .flex_shrink_0()
@@ -272,8 +273,7 @@ fn start_pin(ws: &Workspace, s: &PickSession, p: &Palette, cx: &mut Context<Work
     };
     let (accent, icon_color) = (p.accent, p.text_secondary);
     Some(
-        div()
-            .id("pick-start-pin")
+        rf_ui::a11y::toggle_button(div().id("pick-start-pin"), tip.clone(), here)
             .size(px(36.))
             .flex()
             .flex_shrink_0()
@@ -468,6 +468,32 @@ mod size_tests {
         assert!(!super::is_pick_pipe(r"C:\Users\me\secret.txt"));
         assert!(!super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-..\x"));
         assert!(!super::is_pick_pipe(r"\\.\pipe\other"));
+    }
+
+    /// Issue 9028: a multi-byte UTF-8 character across byte 25 is rejected instead of panicking.
+    #[test]
+    fn a_multibyte_character_at_the_pipe_prefix_boundary_is_rejected() {
+        assert!(!super::is_pick_pipe(concat!(r"\\.\pipe\rustyfiles-pick", "é")));
+        assert!(!super::is_pick_pipe(&"é".repeat(15)));
+        assert!(!super::is_pick_pipe(&format!("{}€", "a".repeat(23))));
+        assert!(!super::is_pick_pipe(&format!("{}€", "a".repeat(24))));
+        assert!(!super::is_pick_pipe(&format!("{}😀", "a".repeat(22))));
+        assert!(!super::is_pick_pipe(&format!("{}😀", "a".repeat(24))));
+        assert!(!super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-é"));
+    }
+
+    #[test]
+    fn the_pipe_check_handles_case_lengths_and_other_prefixes() {
+        assert!(super::is_pick_pipe(r"\\.\PIPE\RUSTYFILES-PICK-1234-0-abcd"));
+        assert!(super::is_pick_pipe(r"\\.\Pipe\RustyFiles-Pick-A-9"));
+        assert!(super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-a"));
+        assert!(super::is_pick_pipe(&format!(r"\\.\pipe\rustyfiles-pick-{}", "a".repeat(174))));
+        assert!(!super::is_pick_pipe(&format!(r"\\.\pipe\rustyfiles-pick-{}", "a".repeat(175))));
+        assert!(!super::is_pick_pipe(""));
+        assert!(!super::is_pick_pipe("é"));
+        assert!(!super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick"));
+        assert!(!super::is_pick_pipe(r"\\.\pipe\rustyfiles-pick-"));
+        assert!(!super::is_pick_pipe(r"\\.\pipe\other-long-pipe-name-1234"));
     }
 
     // (not `super::*`: GPUI's own `test` attribute would come with it)
@@ -894,6 +920,11 @@ fn open_window(pipe: File, req: Request, start: Location, cx: &mut App) -> bool 
                 dialog_log(&format!("app picker: closed at {t} ms"));
                 break;
             }
+            // The app hides the window it asked from, and the picker with it (issue 8237, Dia's about:blank download window).
+            if owner != 0 && rf_win::window::show_without_cloaked_owner(hwnd) {
+                dialog_log(&format!("app picker at {t} ms: its owner is cloaked and hid the picker too, shown without an owner"));
+                rf_win::window::bring_to_front(hwnd);
+            }
             // For the first seconds, whoever puts the app back over the picker (the app's own
             // activation, a late show) is answered: the picker goes back above it — unless another
             // window of ours (such as a newly opened main window, issue 658) now holds the front.
@@ -1189,8 +1220,19 @@ fn recent_name_after_type_change(ws: &Workspace, window: &mut Window, cx: &mut A
     }
 }
 
+/// The files of a finished pick that go to the recent items, as they do from Windows' own dialog: opened and saved files, unless the
+/// app asked for none. Pure.
+fn recent_files(req: &Request, paths: &[PathBuf]) -> Vec<PathBuf> {
+    if req.not_recent || req.mode == Mode::Folder { Vec::new() } else { paths.to_vec() }
+}
+
+/// The longest the picker stays for writing the recent items, its window off the screen already.
+const RECENT_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
+    let mut recent = Vec::new();
     if let Some(s) = ws.picker() {
+        recent = recent_files(&s.req, &paths);
         let key = app_key(&s.req);
         if let Some(dir) = finished_folder(s.req.mode, &paths).filter(|_| !key.is_empty()) {
             crate::settings::update(cx, move |st| {
@@ -1201,7 +1243,22 @@ fn finish(ws: &mut Workspace, paths: Vec<PathBuf>, window: &mut Window, cx: &mut
     }
     Workspace::hide_window(window);
     Workspace::release_preview_host(window);
-    window.remove_window();
+    if recent.is_empty() {
+        window.remove_window();
+        return;
+    }
+    // Windows' own dialog puts the file in the recent items itself; ours did not, so a browser's download saved outside Downloads was
+    // nowhere in Home's Recent. The window, off the screen already, is taken away only after that (it waits briefly): a rustyfiles
+    // started only for this dialog ends with its window. Not waited for here: the other windows are drawn by this thread.
+    let noted = cx.background_spawn(async move {
+        rf_win::sta::call(RECENT_LIMIT, move || recent.iter().for_each(|p| rf_win::shell::note_recent(p)));
+    });
+    window
+        .spawn(cx, async move |cx| {
+            noted.await;
+            let _ = cx.update(|window, _| window.remove_window());
+        })
+        .detach();
 }
 
 pub(crate) fn cancel(ws: &mut Workspace, window: &mut Window) {
@@ -1529,8 +1586,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, strip
     let (gap, button_w) = footer_fit(strip_w);
     let tight = button_w < FOOTER_BUTTON_W;
     let button = |id: &'static str, label: SharedString, primary: bool| {
-        div()
-            .id(id)
+        rf_ui::a11y::button(div().id(id), label.clone())
             .h(px(36.))
             .min_w(px(button_w))
             .px_4()
@@ -1570,8 +1626,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, strip
         .key_context(crate::actions::PICK_NAME_CTX)
         .child(uia_place(s, rf_win::picker_uia::PickerPart::Name))
         .children(suggestions(s, p));
-    let quick_jump_btn = div()
-        .id("pick-quick-jump")
+    let quick_jump_btn = rf_ui::a11y::button(div().id("pick-quick-jump"), t!("Quick jump (Ctrl+G)"))
         .size(px(36.))
         .flex()
         .flex_shrink_0()
@@ -1799,6 +1854,15 @@ mod start_folder_tests {
     use rf_core::history::Location;
     use rustyfiles_dialog::proto::{Mode, Request};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn opened_and_saved_files_are_recent_unless_the_app_says_no() {
+        let files = [std::path::PathBuf::from(r"I:\kept\plan.pdf")];
+        let of = |mode, not_recent| super::recent_files(&Request { mode, not_recent, ..Default::default() }, &files);
+        assert_eq!(of(Mode::Save, false), files);
+        assert_eq!(of(Mode::Open, false), files);
+        assert!(of(Mode::Save, true).is_empty() && of(Mode::Folder, false).is_empty());
+    }
 
     fn req(folder: Option<&str>, from_app: Option<bool>) -> Request {
         Request { folder: folder.map(Into::into), folder_from_app: from_app, ..Default::default() }

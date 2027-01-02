@@ -56,7 +56,7 @@ pub fn is_editable(path: &Path) -> bool {
     if volume::split_number(&name).is_some() {
         return false;
     }
-    matches!(kind_of(path), Some(Kind::Zip | Kind::SevenZ | Kind::Tar | Kind::TarGz | Kind::TarZst | Kind::TarXz | Kind::TarBz2))
+    matches!(super::named_kind(path), Some(Kind::Zip | Kind::SevenZ | Kind::Tar | Kind::TarGz | Kind::TarZst | Kind::TarXz | Kind::TarBz2))
 }
 
 /// Canonical form of an inner path: `/` separated, no empty / `.` components, no edge slashes.
@@ -316,17 +316,19 @@ fn add_waited(
     let mut taken: HashSet<String> = targets.folded.keys().cloned().collect();
 
     // Resolve top-level collisions, then move everything under `inner`.
-    let mut tops: Vec<(String, String)> = Vec::new(); // (old top, new top)
+    // (a map, not a list to scan: adding many top-level items looked each one up in all the ones before it)
+    let mut tops: HashMap<String, String> = HashMap::new(); // old top -> new top
     let mut renamed = 0u64;
     let mut replaced_files: HashSet<String> = HashSet::new();
     let mut skipped: HashSet<String> = HashSet::new();
     // the added folders that go into one that is there: where each of their folders goes
     let mut merged: HashMap<String, String> = HashMap::new();
     for it in &items {
-        let top = it.name.split('/').next().unwrap_or("").to_string();
-        if tops.iter().any(|(o, _)| *o == top) || skipped.contains(&top) {
+        let top = it.name.split('/').next().unwrap_or("");
+        if tops.contains_key(top) || skipped.contains(top) {
             continue;
         }
+        let top = top.to_string();
         let is_dir = it.is_dir && !it.name.contains('/');
         let mut new = top.clone();
         if let Some(target) = targets.get(&top) {
@@ -337,14 +339,14 @@ fn add_waited(
                 }
                 crate::Taken::Replace if is_dir && target.is_dir => {
                     merged.insert(top.clone(), target.path.clone());
-                    tops.push((top, new));
+                    tops.insert(top, new);
                     continue;
                 }
                 // (a file where a folder is, or the other way round: both stay, as on a disk)
                 crate::Taken::Replace if is_dir != target.is_dir => {}
                 crate::Taken::Replace => {
                     replaced_files.insert(target.path.clone());
-                    tops.push((top, new));
+                    tops.insert(top, new);
                     continue;
                 }
                 crate::Taken::As(name) if !name.is_empty() && valid_name(&name).is_ok() => new = name,
@@ -362,7 +364,7 @@ fn add_waited(
             renamed += 1;
         }
         taken.insert(new.to_lowercase());
-        tops.push((top, new));
+        tops.insert(top, new);
     }
     items.retain(|it| !skipped.contains(it.name.split('/').next().unwrap_or("")));
     if items.is_empty() {
@@ -405,15 +407,16 @@ fn add_waited(
             return true;
         }
         let (top, rest) = match it.name.split_once('/') {
-            Some((t, r)) => (t.to_string(), Some(r.to_string())),
-            None => (it.name.clone(), None),
+            Some((t, r)) => (t, Some(r)),
+            None => (it.name.as_str(), None),
         };
-        let new = &tops.iter().find(|(o, _)| *o == top).expect("top registered above").1;
-        let name = match rest {
-            Some(r) => format!("{new}/{r}"),
-            None => new.clone(),
+        let new = tops.get(top).expect("top registered above");
+        it.name = match (inner.is_empty(), rest) {
+            (true, Some(rest)) => format!("{new}/{rest}"),
+            (true, None) => new.clone(),
+            (false, Some(rest)) => format!("{inner}/{new}/{rest}"),
+            (false, None) => format!("{inner}/{new}"),
         };
-        it.name = join(&inner, &name);
         true
     });
     if items.is_empty() {
@@ -694,6 +697,31 @@ fn edit_part(archive: &Path) -> io::Result<(PathBuf, fs::File)> {
     }
 }
 
+/// Waits until the finished part file is on the disk, so the rename over the archive cannot
+/// outrun its data (issue 9011). Opened for writing without truncating: the writers that made
+/// it have already closed it. A share that has no such call (some network and FUSE ones) says so:
+/// the archive is saved there as before.
+fn sync_part(part: &Path) -> io::Result<()> {
+    match fs::OpenOptions::new().write(true).open(part)?.sync_all() {
+        Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) || cfg!(windows) && e.raw_os_error() == Some(1) => Ok(()),
+        other => other,
+    }
+}
+
+/// Waits until the rename itself is on the disk. Best effort, and only where a folder can be
+/// opened and synced: the edit has already succeeded, so a failure here changes nothing the
+/// caller can act on.
+fn sync_folder(archive: &Path) {
+    #[cfg(not(windows))]
+    if let Some(folder) = archive.parent() {
+        if let Ok(dir) = fs::File::open(folder) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(windows)]
+    let _ = archive;
+}
+
 /// Rewrites `archive` without the entries `removed` selects and with `items` appended.
 fn rewrite(
     archive: &Path,
@@ -760,10 +788,18 @@ fn rewrite(
                 let _ = fs::remove_file(&part);
                 bail!(crate::tr::tr("Arşiv değişti veya okunamıyor. Değişiklikler kaydedilmedi ({path})").replace("{path}", &archive.display().to_string()));
             }
+            // The rename can reach the disk before the new archive does: after a power cut the name was there
+            // and the file empty, with the old archive gone (issue 9011). Wait for the part file first, the
+            // way a settings save does (issue 8850).
+            if let Err(e) = sync_part(&part) {
+                let _ = fs::remove_file(&part);
+                return Err(anyhow::Error::new(e).context(crate::tr::tr("Arşiv güncellenemedi: {path}").replace("{path}", &archive.display().to_string())));
+            }
             if let Err(e) = fs::rename(&part, archive) {
                 let _ = fs::remove_file(&part);
                 return Err(anyhow::Error::new(e).context(crate::tr::tr("Arşiv güncellenemedi: {path}").replace("{path}", &archive.display().to_string())));
             }
+            sync_folder(archive);
             ctx.emit(true);
             Ok(Info { removed: n, mapped: mapped.get(), archive_bytes: fs::metadata(archive).map(|m| m.len()).unwrap_or(0) })
         }
@@ -2943,6 +2979,19 @@ mod tests {
             assert!(crate::needs_password(&arch).unwrap());
             let _ = fs::remove_dir_all(&out);
         }
+    }
+
+    /// Issue 9011: the finished part file is synced before it takes the archive's place, and
+    /// syncing it does not change its bytes.
+    #[test]
+    fn syncing_the_part_file_keeps_its_bytes() {
+        let out = tmp("sync");
+        let part = out.join("a.zip.part");
+        fs::write(&part, b"finished archive").unwrap();
+        sync_part(&part).unwrap();
+        assert_eq!(fs::read(&part).unwrap(), b"finished archive");
+        sync_folder(&out.join("a.zip"));
+        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]

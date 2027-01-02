@@ -15,6 +15,8 @@ use crate::theme::{self, Palette};
 
 struct Cmd {
     label: &'static str,
+    /// The label in lower case, made once: every keystroke scores it ([`score_lowered`]).
+    lower: String,
     /// The label as written here, in Turkish: what its English is looked up by ([`english_name`]).
     source: &'static str,
     keys: &'static str,
@@ -22,9 +24,20 @@ struct Cmd {
     action: fn() -> Box<dyn Action>,
 }
 
+impl Cmd {
+    // Settings still needs the built-in shortcut to restore it. Show the current one only in the palette (issue 6326).
+    fn shown_keys(&self, bindings: &crate::settings::keybindings::Keybindings) -> SharedString {
+        match bindings.keys_of((self.action)().name()) {
+            Some(keys) if crate::keymap_editor::is_cleared(keys) => SharedString::default(),
+            Some(keys) => crate::keymap_editor::pretty(keys).into(),
+            None => self.keys.into(),
+        }
+    }
+}
+
 macro_rules! cmd {
     ($label:expr, $keys:expr, $icon:expr, $act:expr) => {
-        Cmd { label: crate::i18n::t($label), source: $label, keys: $keys, icon: $icon, action: || Box::new($act) }
+        Cmd { label: crate::i18n::t($label), lower: crate::i18n::t($label).to_lowercase(), source: $label, keys: $keys, icon: $icon, action: || Box::new($act) }
     };
 }
 
@@ -82,6 +95,9 @@ fn commands() -> Vec<Cmd> {
         cmd!("Ara", "Ctrl+F", L::Search, FocusSearch),
         cmd!("Bu klasörü filtrele", "Ctrl+Shift+F", L::ListFilter, ToggleFilter),
         cmd!("Gizli öğeleri göster/gizle", "Ctrl+H", L::Eye, ToggleHidden),
+        // The View menu's switches can be given keys in Settings (issue 8033).
+        cmd!("Dosya uzantıları", "", L::FileType, ToggleFileExtensions),
+        cmd!("Küçük resimler", "", L::Image, ToggleThumbnails),
         cmd!("Detay görünümü", "Ctrl+Shift+1", L::List, ViewDetails),
         cmd!("Izgara görünümü", "Ctrl+Shift+2", L::LayoutGrid, ViewGrid),
         cmd!("Sütun görünümü", "Ctrl+Shift+3", L::Columns3, ViewColumns),
@@ -138,9 +154,11 @@ fn commands() -> Vec<Cmd> {
         cmd!("Yeni sekmede aç", "Shift+Enter", L::SquarePlus, OpenSelectedInNewTab),
         cmd!("Tümünü seç", "Ctrl+A", L::SquareCheck, SelectAll),
         cmd!("Aynı türdekileri seç", "", L::Files, SelectSameType),
+        cmd!("Aynı karakterle başlayanları seç", "", L::CaseSensitive, SelectSameStart),
         cmd!("Seçimi tersine çevir", "", L::ArrowLeftRight, InvertSelection),
         cmd!("Tüm grupları daralt / genişlet", "Ctrl+Shift+G", L::ChevronsDownUp, ToggleAllGroups),
         cmd!("Öğeyi seç/bırak", "Ctrl+Space", L::SquareCheck, ToggleSelection),
+        cmd!("Seçili klasörlerin boyutunu hesapla", "Ctrl+K", L::Ruler, CalculateFolderSizes),
         cmd!("Kopyala", "Ctrl+C", L::Copy, CopyItems),
         cmd!("Kes", "Ctrl+X", L::Scissors, CutItems),
         cmd!("Yapıştır", "Ctrl+V", L::ClipboardPaste, PasteItems),
@@ -251,7 +269,11 @@ pub struct CommandPalette {
     mode: PaletteMode,
     cmds: Vec<Cmd>,
     folders: Vec<crate::folder_history::Visit>,
+    /// Each folder's name and path in lower case, beside `folders`, made once when the palette opens.
+    folder_lower: Vec<(String, String)>,
     tabs: Vec<TabEntry>,
+    /// Each tab's label and path in lower case, beside `tabs`, made once when the palette opens.
+    tab_lower: Vec<(String, String)>,
     /// What matches the query, best first (plus an optional path row at the top).
     filtered: Vec<Row>,
     path: Option<PathBuf>,
@@ -272,7 +294,15 @@ pub(crate) fn score(label: &str, q: &str) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
-    let l = label.to_lowercase();
+    score_lowered(&label.to_lowercase(), q)
+}
+
+/// [`score`] for a label that is already in lower case: the palette makes those once when it
+/// opens, instead of lowercasing every label again on every keystroke.
+pub(crate) fn score_lowered(l: &str, q: &str) -> Option<i32> {
+    if q.is_empty() {
+        return Some(0);
+    }
     if let Some(i) = l.find(q) {
         return Some(100 - i as i32);
     }
@@ -307,20 +337,22 @@ fn as_path(q: &str) -> Option<PathBuf> {
 /// How well a tab with this name and path matches the lowercase query `q`: the name counts a little more than the path. Words
 /// separated by spaces each have to match the name or the path, in any order (discussion 1101: "llo rld tyf" found nothing, the
 /// spaces were part of the one piece looked for).
+/// `label` and `detail` are already in lower case (see [`score_lowered`]).
 fn tab_score(label: &str, detail: &str, q: &str) -> Option<i32> {
-    let one = |w: &str| score(label, w).map(|s| s + 10).into_iter().chain(score(detail, w)).max();
+    let one = |w: &str| score_lowered(label, w).map(|s| s + 10).into_iter().chain(score_lowered(detail, w)).max();
     if !q.contains(char::is_whitespace) {
         return one(q);
     }
     q.split_whitespace().map(one).sum::<Option<i32>>()
 }
 
-fn filter_tabs(tabs: &[TabEntry], q: &str) -> Vec<Row> {
+fn filter_tabs(tabs: &[TabEntry], lower: &[(String, String)], q: &str) -> Vec<Row> {
     let mut by: Vec<(i32, usize)> = tabs
         .iter()
+        .zip(lower)
         .enumerate()
-        .filter_map(|(i, t)| {
-            let s = tab_score(&t.label, &t.detail, q)?;
+        .filter_map(|(i, (t, (label, detail)))| {
+            let s = tab_score(label, detail, q)?;
             Some((s - if t.closed { 1 } else { 0 }, i))
         })
         .collect();
@@ -328,17 +360,17 @@ fn filter_tabs(tabs: &[TabEntry], q: &str) -> Vec<Row> {
     by.into_iter().map(|(_, i)| Row::Tab(i)).collect()
 }
 
-fn filter(mode: PaletteMode, cmds: &[Cmd], folders: &[crate::folder_history::Visit], query: &str) -> Vec<Row> {
+fn filter(mode: PaletteMode, cmds: &[Cmd], folders: &[crate::folder_history::Visit], folder_lower: &[(String, String)], query: &str) -> Vec<Row> {
     let q = query.trim().to_lowercase();
     let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs) { &[][..] } else { cmds };
-    let mut by_cmd: Vec<(i32, usize)> = cmds.iter().enumerate().filter_map(|(i, c)| score(c.label, &q).map(|s| (s, i))).collect();
+    let mut by_cmd: Vec<(i32, usize)> = cmds.iter().enumerate().filter_map(|(i, c)| score_lowered(&c.lower, &q).map(|s| (s, i))).collect();
     by_cmd.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let by_folder: Vec<(i32, PathBuf)> = match mode {
         PaletteMode::Commands { with_folders: true } if !q.is_empty() => {
-            crate::folder_history::rank(folders, &q).into_iter().take(FOLDERS_AMONG_COMMANDS).map(|(s, v)| (s, v.path.clone())).collect()
+            crate::folder_history::rank(folders, folder_lower, &q).into_iter().take(FOLDERS_AMONG_COMMANDS).map(|(s, v)| (s, v.path.clone())).collect()
         }
         PaletteMode::Commands { .. } => Vec::new(),
-        PaletteMode::Folders => crate::folder_history::rank(folders, &q).into_iter().map(|(s, v)| (s, v.path.clone())).collect(),
+        PaletteMode::Folders => crate::folder_history::rank(folders, folder_lower, &q).into_iter().map(|(s, v)| (s, v.path.clone())).collect(),
         PaletteMode::Tabs => Vec::new(),
     };
     // both lists are best first: merge them by how well they match
@@ -376,7 +408,9 @@ impl CommandPalette {
         });
         input.update(cx, |s, cx| s.focus(window, cx));
         let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs) { Vec::new() } else { offered(commands(), terminal) };
-        let mut this = Self { input, mode, cmds, folders, tabs, filtered: Vec::new(), path: None, selected: 0, scroll: ScrollHandle::new(), _sub: sub };
+        let folder_lower = crate::folder_history::lowered(&folders);
+        let tab_lower = tabs.iter().map(|t| (t.label.to_lowercase(), t.detail.to_lowercase())).collect();
+        let mut this = Self { input, mode, cmds, folders, folder_lower, tabs, tab_lower, filtered: Vec::new(), path: None, selected: 0, scroll: ScrollHandle::new(), _sub: sub };
         this.refilter(cx);
         this
     }
@@ -390,10 +424,25 @@ impl CommandPalette {
         let raw = self.input.read(cx).value().to_string();
         // (the tab search takes no typed path)
         self.path = as_path(&raw).filter(|_| self.mode != PaletteMode::Tabs).map(|_| PathBuf::from(raw.trim().trim_matches('"')));
-        self.filtered = if self.mode == PaletteMode::Tabs { filter_tabs(&self.tabs, &raw.trim().to_lowercase()) } else { filter(self.mode, &self.cmds, &self.folders, &raw) };
+        self.filtered = if self.mode == PaletteMode::Tabs { filter_tabs(&self.tabs, &self.tab_lower, &raw.trim().to_lowercase()) } else { filter(self.mode, &self.cmds, &self.folders, &self.folder_lower, &raw) };
         self.selected = 0;
         self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
+    }
+
+    /// Leaves out past folders that turned out not to be there any more, while the list is open.
+    pub fn leave_out(&mut self, gone: &[PathBuf], cx: &mut Context<Self>) {
+        let before = self.folders.len();
+        let keep: Vec<bool> = self.folders.iter().map(|v| !gone.contains(&v.path)).collect();
+        let mut k = keep.iter();
+        self.folders.retain(|_| *k.next().unwrap_or(&true));
+        let mut k = keep.iter();
+        self.folder_lower.retain(|_| *k.next().unwrap_or(&true));
+        if self.folders.len() != before {
+            let selected = self.selected;
+            self.refilter(cx);
+            self.selected = selected.min(self.rows().saturating_sub(1));
+        }
     }
 
     /// The rows drawn (and walked by Up/Down): the path row and the listed others (`listed`).
@@ -423,8 +472,7 @@ impl CommandPalette {
 
     fn row(&self, ix: usize, icon: L, label: String, keys: SharedString, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let sel = ix == self.selected;
-        h_flex()
-            .id(("pal", ix))
+        rf_ui::a11y::option(h_flex().id(("pal", ix)), label.clone(), sel)
             .h(px(ROW_H))
             .flex_shrink_0()
             .px_3()
@@ -479,7 +527,7 @@ impl Render for CommandPalette {
             let (icon, label, keys): (L, String, SharedString) = match r {
                 Row::Cmd(ci) => {
                     let c = &self.cmds[ci];
-                    (c.icon, c.label.to_string(), c.keys.into())
+                    (c.icon, c.label.to_string(), c.shown_keys(&cx.global::<crate::settings::Settings>().keybindings))
                 }
                 Row::Folder(path) => (
                     L::Folder,
@@ -598,10 +646,11 @@ mod tests {
         use super::{TabEntry, filter_tabs};
         let t = |label: &str, detail: &str, closed: bool, id: usize| TabEntry { label: label.into(), detail: detail.into(), closed, id };
         let tabs = vec![t("Downloads", "C:/Users/u/Downloads", false, 0), t("Projects", "D:/Work/Projects", false, 1), t("Downloads", "E:/Old/Downloads", true, 0)];
-        assert_eq!(filter_tabs(&tabs, ""), vec![Row::Tab(0), Row::Tab(1), Row::Tab(2)], "all, open ones first");
-        assert_eq!(filter_tabs(&tabs, "down"), vec![Row::Tab(0), Row::Tab(2)], "the open one before the closed one of the same name");
-        assert_eq!(filter_tabs(&tabs, "work"), vec![Row::Tab(1)], "by its place too");
-        assert!(filter_tabs(&tabs, "zzz").is_empty());
+        let lower: Vec<(String, String)> = tabs.iter().map(|t| (t.label.to_lowercase(), t.detail.to_lowercase())).collect();
+        assert_eq!(filter_tabs(&tabs, &lower, ""), vec![Row::Tab(0), Row::Tab(1), Row::Tab(2)], "all, open ones first");
+        assert_eq!(filter_tabs(&tabs, &lower, "down"), vec![Row::Tab(0), Row::Tab(2)], "the open one before the closed one of the same name");
+        assert_eq!(filter_tabs(&tabs, &lower, "work"), vec![Row::Tab(1)], "by its place too");
+        assert!(filter_tabs(&tabs, &lower, "zzz").is_empty());
     }
     use crate::folder_history::Visit;
     use std::path::PathBuf;
@@ -610,12 +659,31 @@ mod tests {
         [r"D:\Projeler\rustyfiles", r"C:\Users\me\Downloads", r"C:\Windows"]
             .iter()
             .enumerate()
-            .map(|(i, p)| Visit { path: PathBuf::from(p), last_ms: 10 - i as i64, count: 1 })
+            .map(|(i, p)| Visit::new(PathBuf::from(p), 10 - i as i64, 1))
             .collect()
     }
 
     fn folders(rows: &[Row]) -> Vec<String> {
         rows.iter().filter_map(|r| if let Row::Folder(p) = r { Some(p.to_string_lossy().into_owned()) } else { None }).collect()
+    }
+
+    #[test]
+    fn the_palette_shows_changed_shortcuts_and_hides_cleared_ones() {
+        let cmds = commands();
+        let find = |name: &str| cmds.iter().find(|c| (c.action)().name().rsplit("::").next() == Some(name)).unwrap();
+        let refresh = find("Refresh");
+        let close = find("CloseDuplicateTabs");
+        let mut bindings = crate::settings::keybindings::Keybindings::default();
+        assert_eq!(&*refresh.shown_keys(&bindings), "F5");
+        assert!(close.shown_keys(&bindings).is_empty());
+        bindings.record("f8", "Refresh");
+        bindings.record("alt-shift-k", "rustyfiles::CloseDuplicateTabs");
+        assert_eq!(&*refresh.shown_keys(&bindings), "F8");
+        assert_eq!(&*close.shown_keys(&bindings), "Alt+Shift+K");
+        bindings.record(&crate::keymap_editor::cleared_key("Refresh"), "Refresh");
+        assert!(refresh.shown_keys(&bindings).is_empty());
+        bindings.remove("Refresh");
+        assert_eq!(&*refresh.shown_keys(&bindings), "F5");
     }
 
     #[test]
@@ -628,6 +696,19 @@ mod tests {
             let keys: Vec<_> = shortcuts.iter().filter(|row| row.2 == name).map(|row| row.1).collect();
             assert_eq!(keys, [""], "{name} in Keyboard shortcuts");
             assert!(!super::english_name(name).is_empty(), "{name} has an English search term");
+        }
+    }
+
+    #[test]
+    fn file_extensions_and_thumbnails_can_have_shortcuts_but_start_without_keys() {
+        let palette = commands();
+        let shortcuts = super::shortcut_entries();
+        for (name, label) in [("ToggleFileExtensions", "File extensions"), ("ToggleThumbnails", "Thumbnails")] {
+            let count = palette.iter().filter(|c| (c.action)().name().rsplit("::").next() == Some(name)).count();
+            assert_eq!(count, 1, "{name} in the palette");
+            let keys: Vec<_> = shortcuts.iter().filter(|row| row.2 == name).map(|row| row.1).collect();
+            assert_eq!(keys, [""], "{name} in Keyboard shortcuts");
+            assert_eq!(super::english_name(name), label);
         }
     }
 
@@ -647,28 +728,34 @@ mod tests {
     fn folders_join_the_commands_only_once_typed_and_only_when_allowed() {
         let (cmds, v) = (commands(), visits());
         let on = PaletteMode::Commands { with_folders: true };
-        assert!(folders(&filter(on, &cmds, &v, "")).is_empty(), "nothing typed: the commands as before");
-        assert_eq!(folders(&filter(on, &cmds, &v, "downl")), [r"C:\Users\me\Downloads"]);
-        assert!(folders(&filter(PaletteMode::Commands { with_folders: false }, &cmds, &v, "downl")).is_empty());
+        assert!(folders(&filter(on, &cmds, &v, &crate::folder_history::lowered(&v), "")).is_empty(), "nothing typed: the commands as before");
+        assert_eq!(folders(&filter(on, &cmds, &v, &crate::folder_history::lowered(&v), "downl")), [r"C:\Users\me\Downloads"]);
+        assert!(folders(&filter(PaletteMode::Commands { with_folders: false }, &cmds, &v, &crate::folder_history::lowered(&v), "downl")).is_empty());
     }
 
     #[test]
     fn folder_mode_lists_past_folders_only_most_recent_first() {
         let (cmds, v) = (commands(), visits());
-        let all = filter(PaletteMode::Folders, &cmds, &v, "");
+        let all = filter(PaletteMode::Folders, &cmds, &v, &crate::folder_history::lowered(&v), "");
         assert_eq!(folders(&all), [r"D:\Projeler\rustyfiles", r"C:\Users\me\Downloads", r"C:\Windows"]);
         assert_eq!(all.len(), 3, "no commands");
-        assert_eq!(folders(&filter(PaletteMode::Folders, &cmds, &v, "rusty")), [r"D:\Projeler\rustyfiles"]);
+        assert_eq!(folders(&filter(PaletteMode::Folders, &cmds, &v, &crate::folder_history::lowered(&v), "rusty")), [r"D:\Projeler\rustyfiles"]);
     }
 
     /// Discussion 1101: words separated by spaces each have to match the tab's name or its path, in any order.
     #[test]
     fn a_tab_is_found_by_several_words_in_any_order() {
-        let path = r"D:\rustyfiles\Hello World";
-        assert!(tab_score("Hello World", path, "llo rld tyf").is_some());
-        assert!(tab_score("Hello World", path, "tyf llo").is_some(), "any order");
-        assert!(tab_score("Hello World", path, "llo xyz").is_none(), "every word must match");
-        assert_eq!(tab_score("Downloads", r"C:\Users\me\Downloads", "down"), Some(score("Downloads", "down").unwrap() + 10), "one word as before");
+        let path = r"d:\rustyfiles\hello world";
+        assert!(tab_score("hello world", path, "llo rld tyf").is_some());
+        assert!(tab_score("hello world", path, "tyf llo").is_some(), "any order");
+        assert!(tab_score("hello world", path, "llo xyz").is_none(), "every word must match");
+        assert_eq!(tab_score("downloads", r"c:\users\me\downloads", "down"), Some(score("Downloads", "down").unwrap() + 10), "one word as before");
+        // a label lowered once scores the same as one lowered inside score, Turkish included
+        for label in ["Yeni Klasör", "İNDİRİLENLER", "Straße", "Σίσυφος"] {
+            for q in ["klas", "i̇ndi̇ri̇lenler", "straße", "σίσυφος", "xyz"] {
+                assert_eq!(super::score_lowered(&label.to_lowercase(), q), score(label, q), "{label} / {q}");
+            }
+        }
     }
 
     #[test]

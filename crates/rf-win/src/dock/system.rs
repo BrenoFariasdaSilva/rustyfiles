@@ -96,6 +96,8 @@ pub enum SystemEvent {
     LayoutChanged,
     /// The light / dark theme or the accent colour changed. Read [`crate::accent`] again.
     ThemeChanged,
+    /// Windows announced a new wallpaper (`WM_SETTINGCHANGE` with `SPI_SETDESKWALLPAPER`). Read it again.
+    WallpaperSet,
     /// A full-screen application came to the front on the primary monitor (`true`) or left it (`false`).
     Fullscreen(bool),
     /// A window focus or size change arrived that may affect full-screen state on a secondary monitor
@@ -358,10 +360,10 @@ const WM_RESERVE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 const WM_BAR: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 const TIMER_POLL: usize = 1;
 const TIMER_DEBOUNCE: usize = 2;
-/// One shot: the toolbar registration is tried again after Explorer refused it right after its announcement.
+/// One shot: try the reservation again after a missed registration or position request.
 const TIMER_RETRY: usize = 3;
 
-/// Delays before retrying a failed or timed-out toolbar registration (31 s total, covering a slow Explorer sign-in; issue 777).
+/// Delays before retrying a failed reservation (covering a slow Explorer sign-in; issue 777).
 const RETRY_DELAYS_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 16_000];
 const POLL_MS: u32 = 500;
 const DEBOUNCE_MS: u32 = 150;
@@ -376,9 +378,9 @@ struct Ctx {
     fullscreen: Arc<AtomicBool>,
     /// The toolbar registration and the band last granted (see `band.rs`).
     band: Band,
-    /// Failed registrations since the last announcement or success.
+    /// Failed reservations since the last announcement or success.
     register_tries: u8,
-    /// Failed secondary-monitor registrations since the last success or announcement.
+    /// Failed secondary-monitor reservations since the last success or announcement.
     other_register_tries: u8,
     /// Whether `TIMER_RETRY` is currently armed (issue 777: pairs with `PROBE_PAUSED` so one retry round probes at most once).
     retry_armed: bool,
@@ -905,6 +907,21 @@ impl RealBar {
             BAR_WINDOW.store(if held { h } else { 0 }, Ordering::SeqCst);
         }
     }
+
+    fn position(&self, msg: u32, rc: Rect) -> Option<Rect> {
+        let mut d = bar_data(self.hwnd);
+        d.uEdge = match self.edge {
+            DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
+            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
+            DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
+            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
+        };
+        d.rc = windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom };
+        // On a timeout d.rc still holds our request. (Where shell32's own call is used the answer can get lost in our own tray
+        // window, see WHY NOT `SHAppBarMessage`: no miss then, or the band would never count as set there.)
+        let answered = unsafe { bar_message(msg, &mut d) } != 0 || DIRECT.load(Ordering::Relaxed) == 2;
+        answered.then(|| rect_of(d.rc))
+    }
 }
 
 impl AppBarCalls for RealBar {
@@ -917,37 +934,20 @@ impl AppBarCalls for RealBar {
         true
     }
 
-    fn query(&mut self, edge: Rect) -> Rect {
-        let mut d = bar_data(self.hwnd);
-        d.uEdge = match self.edge {
-            DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
-            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
-            DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
-            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
-        };
-        d.rc = windows::Win32::Foundation::RECT { left: edge.left, top: edge.top, right: edge.right, bottom: edge.bottom };
-        unsafe { bar_message(windows::Win32::UI::Shell::ABM_QUERYPOS, &mut d) };
-        let got = rect_of(d.rc);
+    fn query(&mut self, edge: Rect) -> Option<Rect> {
+        let got = self.position(windows::Win32::UI::Shell::ABM_QUERYPOS, edge)?;
         // Explorer keeps the room of its taskbar on a SECONDARY monitor out of what it offers there even while that taskbar hides itself
         // (measured: the primary is offered down to its bottom edge, the second monitor 48 px less, its taskbar's height), and the band
         // of the dock there stood a taskbar's height above the monitor's edge. A taskbar that hides itself holds no room: that cut is
         // given back. Only a cut of exactly the height of that monitor's own taskbar, and only while it hides itself.
         if self.other && crate::taskbar_autohide::get() == Some(true) {
-            return untrim_autohidden(edge, got, &secondary_taskbars(), self.edge);
+            return Some(untrim_autohidden(edge, got, &secondary_taskbars(), self.edge));
         }
-        got
+        Some(got)
     }
 
-    fn set_pos(&mut self, rc: Rect) {
-        let mut d = bar_data(self.hwnd);
-        d.uEdge = match self.edge {
-            DockEdge::Bottom => windows::Win32::UI::Shell::ABE_BOTTOM,
-            DockEdge::Top => windows::Win32::UI::Shell::ABE_TOP,
-            DockEdge::Right => windows::Win32::UI::Shell::ABE_RIGHT,
-            DockEdge::Left => windows::Win32::UI::Shell::ABE_LEFT,
-        };
-        d.rc = windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom };
-        unsafe { bar_message(windows::Win32::UI::Shell::ABM_SETPOS, &mut d) };
+    fn set_pos(&mut self, rc: Rect) -> bool {
+        self.position(windows::Win32::UI::Shell::ABM_SETPOS, rc).is_some()
     }
 
     fn remove(&mut self) {
@@ -984,7 +984,7 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
     if want.is_none() {
         ctx.register_tries = 0;
     }
-    ctx.band_deferred = waits_for_fullscreen(ctx.band.registered(), want.is_some(), super::fullscreen::on_primary());
+    ctx.band_deferred = waits_for_fullscreen(ctx.band.registered(), want.is_some(), super::fullscreen::on_primary() || super::fullscreen::game_is_starting());
     if ctx.band_deferred {
         return;
     }
@@ -993,6 +993,10 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
     APPBAR_HELD.store(ctx.band.registered(), Ordering::SeqCst);
     if !ctx.band.registered() {
         ctx.tray_at_registration = None;
+    } else if ctx.tray_at_registration.is_none() {
+        ctx.tray_at_registration = explorer_tray_id();
+    }
+    if ctx.band.granted().is_none() {
         let stale = ctx.shared().band.take().is_some();
         if stale && applied != Applied::Released {
             ctx.emit(SystemEvent::LayoutChanged);
@@ -1004,9 +1008,6 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
                 log::info!("dock: reserved {granted:?} after {} retry(s)", ctx.register_tries);
             }
             ctx.register_tries = 0;
-            if ctx.tray_at_registration.is_none() {
-                ctx.tray_at_registration = explorer_tray_id();
-            }
             ctx.shared().band = Some(granted);
             log::debug!("dock: reserved {granted:?}");
             ctx.emit(SystemEvent::LayoutChanged);
@@ -1015,18 +1016,18 @@ unsafe fn apply_reservation(hwnd: windows::Win32::Foundation::HWND, ctx: &mut Ct
             ctx.shared().band = None;
             ctx.emit(SystemEvent::LayoutChanged);
         }
-        Applied::RegisterFailed => {
+        Applied::RegisterFailed | Applied::PositionFailed => {
             if !paused_before && !(ctx.retry_round && ctx.home_gave_up) {
                 ctx.register_tries += 1;
                 if ctx.register_tries < MAX_REGISTER_TRIES {
                     let delay = retry_delay_ms(ctx.register_tries);
-                    log::debug!("dock: the desktop toolbar was refused (try {}), again in {delay} ms", ctx.register_tries);
+                    log::debug!("dock: could not reserve the band (try {}), again in {delay} ms", ctx.register_tries);
                     if !ctx.retry_armed {
                         unsafe { SetTimer(Some(hwnd), TIMER_RETRY, delay, None) };
                         ctx.retry_armed = true;
                     }
                 } else {
-                    log::warn!("dock: the desktop toolbar could not be registered ({} tries); it is tried again at the next change of the screen or of the taskbar", ctx.register_tries);
+                    log::warn!("dock: could not reserve the band ({} tries); it is tried again at the next change of the screen or of the taskbar", ctx.register_tries);
                     ctx.register_tries = 0;
                     ctx.home_gave_up = true;
                 }
@@ -1089,7 +1090,7 @@ unsafe fn apply_other_bands(system: windows::Win32::Foundation::HWND, ctx: &mut 
                 log::debug!("dock: reserved {granted:?} on {}", o.monitor);
                 changed = true;
             }
-            Applied::RegisterFailed => refused = true,
+            Applied::RegisterFailed | Applied::PositionFailed => refused = true,
             Applied::Released => changed = true,
             Applied::Unchanged => {}
         }
@@ -1107,7 +1108,7 @@ unsafe fn apply_other_bands(system: windows::Win32::Foundation::HWND, ctx: &mut 
                     ctx.retry_armed = true;
                 }
             } else {
-                log::warn!("dock: a secondary monitor's toolbar could not be registered ({} tries); it is tried again at the next change of the screen or of the taskbar", ctx.other_register_tries);
+                log::warn!("dock: could not reserve a secondary monitor's band ({} tries); it is tried again at the next change of the screen or of the taskbar", ctx.other_register_tries);
                 ctx.other_register_tries = 0;
                 ctx.others_gave_up = true;
             }
@@ -1442,6 +1443,7 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
+                let _ = check_fullscreen(ctx);
                 ctx.wake_pending = true;
                 schedule_layout(ctx);
                 LRESULT(0)
@@ -1449,6 +1451,8 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
             WM_SETTINGCHANGE => {
                 if wp.0 == SPI_SETWORKAREA {
                     schedule_layout(ctx);
+                } else if crate::desktop::wallwatch::is_wallpaper_setting_change(wp.0) {
+                    ctx.emit(SystemEvent::WallpaperSet);
                 } else if wp.0 == 0 && lp.0 != 0 {
                     // a named setting: "ImmersiveColorSet" is the theme or the accent, "TraySettings" the Windows taskbar's own
                     let name = windows::core::PCWSTR(lp.0 as *const u16).to_string().unwrap_or_default();
@@ -1510,15 +1514,19 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
 
                     TIMER_POLL => {
                         let _ = check_fullscreen(ctx);
+                        crate::workfit::front_window();
                         if ctx.band_deferred && !ctx.fullscreen.load(Ordering::Relaxed) {
                             apply_reservation(hwnd, ctx);
-                            schedule_layout(ctx);
+                            if !ctx.band_deferred {
+                                schedule_layout(ctx);
+                            }
                         }
                         ctx.ticks = ctx.ticks.wrapping_add(1);
                         // every 2 s: a DPI change does not always come with a message to a window that is not shown
                         if ctx.ticks.is_multiple_of(4) {
                             // (one GetShellWindow call; see shellhost/watch.rs)
                             watch_shell(ctx, Cause::Tick);
+                            crate::workfit::windows_behind();
                             let now = primary_monitor();
                             if now != ctx.last_monitor && !ctx.layout_pending {
                                 ctx.last_monitor = now;
@@ -1571,6 +1579,11 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
 fn check_fullscreen(ctx: &mut Ctx) -> bool {
     let now = super::fullscreen::on_primary();
     super::fullscreen::log_front(now);
+    if now {
+        // Suppress topmost re-assertion immediately on the system thread so no queued UI layout pass
+        // can re-assert HWND_TOPMOST before the UI thread drains SystemEvent::Fullscreen(true).
+        super::island::set_topmost_suppressed(true);
+    }
     if ctx.fullscreen.swap(now, Ordering::Relaxed) != now {
         ctx.emit(SystemEvent::Fullscreen(now));
         return true;

@@ -235,7 +235,7 @@ impl RightIsland {
                 let changed = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut empty = 0u8;
+                        let mut empty: u8 = if prev.no_window { 2 } else { 0 };
                         loop {
                             if !flag.load(std::sync::atomic::Ordering::Relaxed) {
                                 return None;
@@ -245,17 +245,7 @@ impl RightIsland {
                             // readings in a row it is the desktop, and the IME's mode becomes "×", as on Windows' taskbar)
                             empty = if now.no_window { empty.saturating_add(1) } else { 0 };
                             now.no_window = empty >= 2;
-                            let same = now.no_window == prev.no_window
-                                && now.layouts == prev.layouts
-                                && now.methods == prev.methods
-                                && now.has_ime == prev.has_ime
-                                && ((now.code == prev.code
-                                    && now.ime == prev.ime
-                                    && now.mode == prev.mode
-                                    && now.ime_layout == prev.ime_layout
-                                    && now.tool == prev.tool)
-                                    || now.code.is_empty());
-                            if !same {
+                            if !language_poll_same(&prev, &now) {
                                 return Some(now);
                             }
                             timers.timer(if now.shown() { LANG_EVERY } else { LANG_IDLE }).await;
@@ -265,6 +255,8 @@ impl RightIsland {
                 let Some(now) = changed else { break };
                 let Ok(kept) = this.update(cx, |me, cx| me.set_language(now, cx)) else { break };
                 last = kept;
+                // Wait before polling again so a normalisation difference in `set_language` can never turn into a 0 ms spin (#8303).
+                cx.background_executor().timer(if last.shown() { LANG_EVERY } else { LANG_IDLE }).await;
             }
         })
     }
@@ -639,21 +631,26 @@ impl RightIsland {
         self.clock_measure = Some((self.lines.time.clone(), self.lines.date.clone(), font, w));
     }
 
+    fn show_bell(&self, cx: &App) -> bool {
+        self.content.bell && !hide_bell_on(cx)
+    }
+
     /// The width the content needs now (logical px). The primary monitor's: the symbols, the clock and the bell, and the tray strip's
     /// room; a secondary monitor's: the clock and, when there is room, the bell.
     fn wanted_width(&self, cx: &App) -> f32 {
+        let bell = self.show_bell(cx);
         if super::host::vertical(cx) {
             let buttons = self.status_buttons(cx).len();
             let status = plan::status_block(buttons);
             // (the clock's length along the edge is its packed lines' height, never less than the horizontal block's, issue 1932)
             let clock = plan::vertical_height(&self.lines, self.clock_room(cx)).max(plan::CLOCK_H);
-            return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
+            return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
         let clock_w = self.clock_width();
         if self.mon.is_home() {
-            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + if bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
-            plan::right_width_secondary(clock_w, self.content.bell)
+            plan::right_width_secondary(clock_w, bell)
         }
     }
 
@@ -821,23 +818,24 @@ impl RightIsland {
         let visible = shape.map_or(0, |s| s.visible);
         let has_chevron = shape.is_some_and(|s| s.chevron);
         let buttons = self.status_buttons(cx);
-        classify_home_hit(hit, visible, has_chevron, &buttons, for_menu)
+        classify_home_hit(hit, visible, has_chevron, &buttons, self.show_bell(cx), for_menu)
     }
 
     /// The boxes of the island's controls, dock units from its glass's top left corner (`empty.rs`).
     fn controls(&self, cx: &App) -> Vec<[f32; 4]> {
         let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
+        let bell = self.show_bell(cx);
         if self.mon.is_home() {
-            let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
-            // the "Show desktop" strip after the bell (the last box), the island's full height
+            let mut c = super::empty::right_controls_with_bell(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx), bell);
+            // the "Show desktop" strip after the bell (or the clock when the bell is hidden), the island's full height
             if show_desktop_on(cx)
-                && let Some(bell) = c.last().copied()
+                && let Some(last) = c.last().copied()
             {
-                c.push([bell[0] + bell[2] + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]);
+                c.push([last[0] + last[2] + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]);
             }
             c
         } else {
-            super::empty::right_controls_secondary(clock_width, self.content.bell)
+            super::empty::right_controls_secondary(clock_width, bell)
         }
     }
 
@@ -890,12 +888,13 @@ impl RightIsland {
         let logical = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, edge);
         let unit = super::host::side_unit_on(self.mon, cx)?;
         let clock_w = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
+        let bell = self.show_bell(cx);
         let (controls, first_button) = if self.mon.is_home() {
             let shape = super::tray_strip::shape(cx);
             let cells = shape.map_or(0, |s| s.visible + usize::from(s.chevron));
-            (super::empty::right_controls_with(clock_w, shape, self.tray_extra, &self.status_widths(cx)), cells)
+            (super::empty::right_controls_with_bell(clock_w, shape, self.tray_extra, &self.status_widths(cx), bell), cells)
         } else {
-            (super::empty::right_controls_secondary(clock_w, self.content.bell), 0)
+            (super::empty::right_controls_secondary(clock_w, bell), 0)
         };
         let buttons = self.status_buttons(cx);
         let clock_ix = if self.mon.is_home() { first_button + buttons.len() } else { 0 };
@@ -920,7 +919,7 @@ impl RightIsland {
             ),
             OwnTip::Clock => (clock_ix, rf_win::dock::clock::long_date().unwrap_or_else(|| self.lines.date.clone())),
             OwnTip::Bell => (clock_ix + 1, crate::t!("Bildirimler").to_string()),
-            OwnTip::ShowDesktop => (clock_ix + 2, crate::t!("Masaüstünü göster").to_string()),
+            OwnTip::ShowDesktop => (clock_ix + 1 + usize::from(bell), crate::t!("Masaüstünü göster").to_string()),
         };
         let b = match (which, controls.get(ix).copied()) {
             (_, Some(b)) => b,
@@ -1186,6 +1185,22 @@ fn filled_bolt(color: Hsla, size: f32) -> gpui::AnyElement {
     .into_any_element()
 }
 
+/// Whether a polled reading `now` yields the same indicator state as `prev` after [`RightIsland::set_language`]
+/// applies its normalisation: an elevated or busy foreground window that cannot answer `WM_IME_CONTROL` returns an
+/// empty `ime` which `set_language` keeps as `prev.ime` (#7520, #8303), so treating it as changed would spin the poller.
+fn language_poll_same(prev: &rf_win::inputlang::Current, now: &rf_win::inputlang::Current) -> bool {
+    let ime_kept = RightIsland::ime_mode_kept(prev, now);
+    now.no_window == prev.no_window
+        && now.layouts == prev.layouts
+        && now.methods == prev.methods
+        && now.has_ime == prev.has_ime
+        && (now.code.is_empty()
+            || (now.code == prev.code
+                && now.ime_layout == prev.ime_layout
+                && now.tool == prev.tool
+                && (ime_kept || (now.ime == prev.ime && now.mode == prev.mode))))
+}
+
 /// Whether the right island needs continuous input-language polling: HyperIsland announces a switch, over a full-screen window
 /// too, or the button is there and no full-screen window hides it.
 fn language_poll_needed(mon: MonId, cx: &App) -> bool {
@@ -1323,6 +1338,11 @@ fn without_date(lines: ClockLines, hide_date: bool) -> ClockLines {
     if hide_date { ClockLines { date: String::new(), ..lines } } else { lines }
 }
 
+/// The setting to hide the notification bell on the Dock (issue 8332).
+fn hide_bell_on(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hide_bell)
+}
+
 /// The setting "Masaüstünü göster şeridi" (issue 127).
 pub(super) fn show_desktop_on(cx: &App) -> bool {
     cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_show_desktop)
@@ -1331,8 +1351,7 @@ pub(super) fn show_desktop_on(cx: &App) -> bool {
 /// The "Show desktop" strip: a thin bar with a hairline on its left, as at the end of Windows' taskbar. A click minimizes every window
 /// and shows the desktop, the next one brings them back (Win+D's own toggle, `shell::keylayer`).
 fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> Stateful<Div> {
-    div()
-        .id("dock-show-desktop")
+    rf_ui::a11y::button(div().id("dock-show-desktop"), crate::t!("Masaüstünü göster"))
         .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k)).w(px((plan::SHOW_DESKTOP_W + plan::SIDE_PAD) * k)).mr(px(-plan::SIDE_PAD * k)).h(px(plan::BUTTON * k)))
         .when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)).h(px((plan::SHOW_DESKTOP_W + plan::SIDE_PAD) * k)).mb(px(-plan::SIDE_PAD * k)).w(px(plan::BUTTON * k)))
         .flex_shrink_0()
@@ -1376,8 +1395,11 @@ fn bell_button(pal: Palette, badge: Option<usize>, k: f32, on_click: impl Fn(&mu
     // the accent the app wears (Settings > Appearance moves it, and the Windows accent is the default) with the colour that goes on
     // it, as the dock's panels take their pair: `Look`'s two colours.
     let look = super::panel_parts::Look::of(pal);
-    div()
-        .id("dock-bell")
+    let label = match badge {
+        Some(count) => format!("{} ({})", crate::t!("Bildirimler"), badge_text(count)),
+        None => crate::t!("Bildirimler").to_string(),
+    };
+    rf_ui::a11y::button(div().id("dock-bell"), label)
         .relative()
         .size(px(plan::BUTTON * k))
         .flex()
@@ -2126,8 +2148,8 @@ impl Render for RightIsland {
         // the room kept so that 9:59 -> 10:00 does not move the island: that rest is left empty before the plate, not inside it)
         let clock_w = self.clock_measure.as_ref().map_or_else(|| self.clock_width(), |(_, _, _, w)| *w);
         let clock_rest = self.clock_width() - clock_w;
-        let clock = v_flex()
-            .id("dock-clock")
+        let clock_label = if self.lines.date.is_empty() { self.lines.time.clone() } else { format!("{} {}", self.lines.time, self.lines.date) };
+        let clock = rf_ui::a11y::toggle_button(v_flex().id("dock-clock"), clock_label, open == Some(super::panel::CALENDAR))
             // (the gap after the separator that follows the buttons; without buttons there is no separator)
             .when(!vertical, |d| d.ml(px((clock_rest + if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP }) * k)).w(px(clock_w * k)))
             .when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
@@ -2206,12 +2228,17 @@ impl Render for RightIsland {
                     Status::Volume => icon_button("dock-volume", volume_icon, pal, k).into_any_element(),
                     Status::Battery => battery_button(cx, pal, k),
                 };
+                let status_label = match which {
+                    Status::ImeMode if self.ime_off() => crate::t!("IME devre dışı").to_string(),
+                    Status::ImeMode => self.lang.mode.map_or_else(|| self.lang.ime.clone(), |m| super::island_menu::mode_name(m).to_string()),
+                    Status::Language if self.lang.ime_layout => self.lang.tool.as_ref().map_or_else(|| super::status_card::name(which).to_string(), |t| t.name.clone()),
+                    _ => super::status_card::name(which).to_string(),
+                };
                 row = row.child(
-                    div()
+                    rf_ui::a11y::toggle_button(div().id(("dock-status", i)), status_label, lit == Some(which))
                         .when(!vertical, |d| d.ml(px(if i == 0 { 0.0 } else { plan::RIGHT_GAP } * k))).when(vertical, |d| d.mt(px(if i == 0 { 0.0 } else { plan::RIGHT_GAP } * k)))
                         .when(dragged.is_some_and(|(w, _)| w == which), |d| d.opacity(0.35))
                         .when(lit == Some(which), |d| d.rounded(px(8. * k)).bg(hover))
-                        .id(("dock-status", i))
                         .on_hover(cx.listener(move |me, on: &bool, _, cx| me.own_hover(OwnTip::Status(which), *on, cx)))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |me, e: &MouseDownEvent, _, cx| {
                             super::tray_tip::press(cx);
@@ -2301,7 +2328,7 @@ impl Render for RightIsland {
                     d.child(div().when(!vertical, |d| d.ml(px(plan::RIGHT_SEP_GAP * k)).w(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).h(px(plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.mt(px(plan::RIGHT_SEP_GAP * k)).h(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).w(px(plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
                 })
                 .child(clock)
-                .when(self.content.bell, |d| {
+                .when(self.show_bell(cx), |d| {
                     d.child(
                         div()
                             .id("dock-bell-tip")
@@ -2336,14 +2363,14 @@ impl Render for RightIsland {
 /// Classifies a hit control index on the home right island into its menu spot.
 /// The tray overflow chevron opens the full glass menu on right-click (`for_menu = true`) since it has no right-click action of its
 /// own, while returning `None` for left double-clicks (`for_menu = false`) so rapidly toggling the overflow panel never triggers Show desktop.
-fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons: &[Status], for_menu: bool) -> Option<super::island_menu::Spot> {
+fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons: &[Status], bell: bool, for_menu: bool) -> Option<super::island_menu::Spot> {
     use super::island_menu::Spot;
     let cells = visible_tray + usize::from(has_chevron);
     match hit.checked_sub(cells) {
         None => (for_menu && has_chevron && hit == visible_tray).then_some(Spot::Glass),
         Some(i) if i < buttons.len() => Some(Spot::Status(buttons[i])),
         Some(i) if i == buttons.len() => Some(Spot::Clock),
-        Some(i) if i == buttons.len() + 1 => Some(Spot::Bell),
+        Some(i) if bell && i == buttons.len() + 1 => Some(Spot::Bell),
         // (the "Show desktop" strip)
         Some(_) => for_menu.then_some(Spot::Glass),
     }
@@ -2442,16 +2469,18 @@ mod tests {
         use super::super::island_menu::Spot;
         let buttons = [Status::Network, Status::Volume];
         // 2 visible tray icons (indices 0, 1) + chevron (index 2)
-        assert_eq!(super::classify_home_hit(0, 2, true, &buttons, true), None, "tray icon keeps its own app menu");
-        assert_eq!(super::classify_home_hit(1, 2, true, &buttons, true), None, "tray icon keeps its own app menu");
-        assert_eq!(super::classify_home_hit(2, 2, true, &buttons, true), Some(Spot::Glass), "chevron right-click opens full dock menu");
-        assert_eq!(super::classify_home_hit(2, 2, true, &buttons, false), None, "chevron double-click must not toggle show desktop");
-        assert_eq!(super::classify_home_hit(3, 2, true, &buttons, true), Some(Spot::Status(Status::Network)));
-        assert_eq!(super::classify_home_hit(4, 2, true, &buttons, true), Some(Spot::Status(Status::Volume)));
-        assert_eq!(super::classify_home_hit(5, 2, true, &buttons, true), Some(Spot::Clock));
-        assert_eq!(super::classify_home_hit(6, 2, true, &buttons, true), Some(Spot::Bell));
-        assert_eq!(super::classify_home_hit(7, 2, true, &buttons, true), Some(Spot::Glass), "show desktop strip");
-        assert_eq!(super::classify_home_hit(7, 2, true, &buttons, false), None, "the strip already toggles on click");
+        assert_eq!(super::classify_home_hit(0, 2, true, &buttons, true, true), None, "tray icon keeps its own app menu");
+        assert_eq!(super::classify_home_hit(1, 2, true, &buttons, true, true), None, "tray icon keeps its own app menu");
+        assert_eq!(super::classify_home_hit(2, 2, true, &buttons, true, true), Some(Spot::Glass), "chevron right-click opens full dock menu");
+        assert_eq!(super::classify_home_hit(2, 2, true, &buttons, true, false), None, "chevron double-click must not toggle show desktop");
+        assert_eq!(super::classify_home_hit(3, 2, true, &buttons, true, true), Some(Spot::Status(Status::Network)));
+        assert_eq!(super::classify_home_hit(4, 2, true, &buttons, true, true), Some(Spot::Status(Status::Volume)));
+        assert_eq!(super::classify_home_hit(5, 2, true, &buttons, true, true), Some(Spot::Clock));
+        assert_eq!(super::classify_home_hit(6, 2, true, &buttons, true, true), Some(Spot::Bell));
+        assert_eq!(super::classify_home_hit(7, 2, true, &buttons, true, true), Some(Spot::Glass), "show desktop strip");
+        assert_eq!(super::classify_home_hit(7, 2, true, &buttons, true, false), None, "the strip already toggles on click");
+        assert_eq!(super::classify_home_hit(6, 2, true, &buttons, false, true), Some(Spot::Glass), "without bell, slot after clock is show desktop strip");
+        assert_eq!(super::classify_home_hit(6, 2, true, &buttons, false, false), None, "without bell, strip already toggles on click");
     }
 
     #[test]
@@ -2498,5 +2527,19 @@ mod tests {
         assert!(!RightIsland::ime_mode_kept(&prev, &desktop), "the desktop keeps its cross");
         let plain = rf_win::inputlang::Current { code: "ENG".into(), ..Default::default() };
         assert!(!RightIsland::ime_mode_kept(&prev, &plain), "a layout without an IME has no mode button");
+    }
+
+    #[test]
+    fn elevated_or_busy_ime_and_desktop_readings_do_not_spin_the_language_poller() {
+        let prev = rf_win::inputlang::Current { layouts: 2, methods: 2, has_ime: true, code: "CHS".into(), ime: "\u{4e2d}".into(), ime_layout: true, ..Default::default() };
+        let elevated = rf_win::inputlang::Current { ime: String::new(), ..prev.clone() };
+        assert!(super::language_poll_same(&prev, &elevated), "an elevated foreground window whose IME query fails matches prev");
+        let switched_ime = rf_win::inputlang::Current { ime: "\u{82f1}".into(), ..prev.clone() };
+        assert!(!super::language_poll_same(&prev, &switched_ime), "a real IME mode change still wakes the UI");
+        let switched_lang = rf_win::inputlang::Current { code: "ENG".into(), ime: String::new(), ime_layout: false, ..prev.clone() };
+        assert!(!super::language_poll_same(&prev, &switched_lang), "switching layout still wakes the UI");
+        let desktop_prev = rf_win::inputlang::Current { no_window: true, ime: String::new(), ..prev.clone() };
+        let desktop_now = rf_win::inputlang::Current { no_window: true, code: String::new(), ime: String::new(), ..prev.clone() };
+        assert!(super::language_poll_same(&desktop_prev, &desktop_now), "staying on the desktop does not re-trigger");
     }
 }

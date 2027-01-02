@@ -129,6 +129,46 @@ const ACCESS_CHECK_EVERY: Duration = Duration::from_secs(10);
 /// How often the input desktop is looked at while a capture waits for the user's ordinary one.
 const INPUT_DESKTOP_CHECK_EVERY: Duration = Duration::from_millis(250);
 
+/// When the glass asks for a new picture of the screen after the user's desktop is back: at once it can still be the lock screen that
+/// fades away.
+const PICTURES_AFTER_LOCK: [Duration; 3] = [Duration::from_millis(500), Duration::from_secs(2), Duration::from_secs(6)];
+
+/// Sees the user come back from the lock screen or a UAC prompt, and says when the screen's picture is to be taken anew.
+///
+/// WHY: the capture goes on over the lock, and on a desktop where nothing moves the last picture it took can be the lock screen's: it
+/// stood behind the Dock for minutes, until something changed there (issue 9368).
+#[derive(Default)]
+struct AfterLock {
+    looked: Option<Instant>,
+    away: bool,
+    back: Option<Instant>,
+    /// How many of `PICTURES_AFTER_LOCK` were taken since `back`.
+    taken: usize,
+}
+
+impl AfterLock {
+    /// Whether a new picture is due at `now`. `ready` tells whether the input desktop is the user's own; asked for four times a second.
+    fn due(&mut self, now: Instant, ready: impl FnOnce() -> bool) -> bool {
+        if self.looked.is_none_or(|at| now.saturating_duration_since(at) >= INPUT_DESKTOP_CHECK_EVERY) {
+            self.looked = Some(now);
+            let was_away = std::mem::replace(&mut self.away, !ready());
+            if self.away {
+                self.back = None;
+            } else if was_away {
+                (self.back, self.taken) = (Some(now), 0);
+            }
+        }
+        let Some(back) = self.back else { return false };
+        let passed = PICTURES_AFTER_LOCK.iter().filter(|after| now.saturating_duration_since(back) >= **after).count();
+        let due = passed > self.taken;
+        self.taken = passed;
+        if passed == PICTURES_AFTER_LOCK.len() {
+            self.back = None;
+        }
+        due
+    }
+}
+
 /// Whether a desktop's name is the user's ordinary input desktop. The lock screen and a secure desktop (UAC) are named "Winlogon":
 /// a capture opened from our desktop while those are the input desktop belongs to the wrong desktop and never delivers a frame, and
 /// a glass window that never gets a frame stays `Starting` for ever (it neither falls back nor retries: the island keeps its own fill).
@@ -172,6 +212,12 @@ fn idle_wait(covered: bool, frozen: bool, events: bool) -> Duration {
 
 fn quiet_wait_ms(mode: CaptureMode, lens_held: bool) -> u32 {
     if lens_held && mode != CaptureMode::Session { LENS_WAIT_MS } else { QUIET_WAIT_MS }
+}
+
+/// Whether `step` needs a `measure_all` pass before `pump`: always when a newly attached window has no geometry yet, and for hidden
+/// windows only after the loop slept or received `Cmd::Shown` since the `measure_all` at the end of the previous turn.
+fn needs_pre_measure(has_unmeasured: bool, has_hidden: bool, slept_since_measure: bool) -> bool {
+    has_unmeasured || (has_hidden && slept_since_measure)
 }
 
 fn hwnd_of(h: isize) -> HWND {
@@ -699,6 +745,9 @@ struct Win {
     idle_since: Option<Instant>,
     /// When the window last drew from a backdrop it looked at (a window that is not in front draws at most `rest::BEHIND_FPS` times a second).
     last_draw: Option<Instant>,
+    /// What this window's backdrops take, and what one of every window takes together (`rest::cost_gap`).
+    cost: rest::Cost,
+    load: Duration,
 }
 
 impl Win {
@@ -732,6 +781,8 @@ impl Win {
             had_picture: false,
             idle_since: None,
             last_draw: None,
+            cost: rest::Cost::default(),
+            load: Duration::ZERO,
         }
     }
 
@@ -826,6 +877,15 @@ impl Win {
         self.shape_changed.is_some_and(|t| now.saturating_duration_since(t) < SHAPE_ACTIVE)
     }
 
+    /// How long a new backdrop still has to wait because the card is slow (`rest::cost_gap`); `None` when it does not. A window that
+    /// changed its size never waits: its picture would be stretched or cut meanwhile.
+    fn cost_wait(&self, now: Instant) -> Option<Duration> {
+        if !self.stale || self.geo.zip(self.presented).is_none_or(|(g, p)| (g.w, g.h) != (p.geo.w, p.geo.h)) {
+            return None;
+        }
+        rest::cost_gap(self.care, self.load).checked_sub(now.saturating_duration_since(self.last_draw?)).filter(|d| !d.is_zero())
+    }
+
     /// Whether a draw that is waiting may take its turn now. `rest::draw_due`, and a window whose shape is moving always may: every
     /// shape it is sent is a frame of an animation the UI draws at the display's rate, and the glass's edge has to be where the UI's
     /// content is.
@@ -838,7 +898,8 @@ impl Win {
     /// the display's rate for the length of the animation (about a quarter of a second), as a window that moves has it
     /// (`geometry_changed`).
     fn draw_due(&self, now: Instant, gap: Duration) -> bool {
-        self.shape_moving(now) || rest::draw_due(self.care, self.stale, self.last_draw.map(|t| now.saturating_duration_since(t)), gap)
+        self.shape_moving(now)
+            || rest::draw_due(self.care, self.stale, self.last_draw.map(|t| now.saturating_duration_since(t)), gap) && self.cost_wait(now).is_none()
     }
 
     /// Whether a lens is on its way while the window has to wait for its new backdrop (`held`: by its own rate, or because the capture
@@ -1013,6 +1074,9 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
                 super::set_luma(w.hwnd, luma);
             }
             w.stale = false;
+            if !first_draw {
+                w.cost.note(t0.elapsed());
+            }
             (prepared, read.hash)
         }
     };
@@ -1161,6 +1225,8 @@ fn remote_session() -> bool {
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
 
+type AccessTask = Box<dyn FnOnce() + Send>;
+
 struct Engine {
     rx: Receiver<Cmd>,
     /// One D3D11 + DirectComposition device per graphics adapter, so a hybrid-GPU laptop captures and draws every monitor on its own GPU (#4114).
@@ -1171,6 +1237,8 @@ struct Engine {
     look_again: Instant,
     wins: BTreeMap<isize, Win>,
     mons: BTreeMap<isize, Monitor>,
+    /// Notices a card that the glass is too much for (`super::on_too_slow`).
+    strain: rest::Strain,
     stats_on: bool,
     last_device_check: Instant,
     /// The last time anything happened that the glass has to follow.
@@ -1193,8 +1261,10 @@ struct Engine {
     /// Why the thread woke (statistics).
     turns: Turns,
     last_access_check: Instant,
-    /// A permission check running on its own thread (see `access_tick`).
+    /// A permission check running on the persistent `rf-glass-access` worker (see `access_tick`).
     access_job: Option<Receiver<Access>>,
+    /// Persistent WinRT-MTA worker that runs `wgc::access` without spawning a thread every 10 s.
+    access_worker: Option<crossbeam_channel::Sender<AccessTask>>,
     /// How many `DwmFlush` calls in a row returned without waiting (see `pace`).
     instant_flushes: u32,
     /// Where the power comes from, as last read, and when (the capture rate follows it).
@@ -1207,6 +1277,8 @@ struct Engine {
     last_foreground: isize,
     /// The root owner that counted as in front at the last look (see `front_root`).
     front_root: isize,
+    /// The window in front that filled its monitor at the last look, and whether another program's (see `cover::game_monitor`).
+    front_program: Option<(isize, bool)>,
     last_cover_check: Instant,
     cover_due: bool,
     /// What the window manager last said about each window (`DwmFacts`, asked at most every `DWM_ASK_EVERY`).
@@ -1228,6 +1300,7 @@ struct Engine {
     /// Whether the input desktop was the user's ordinary one ("Default") at the last look, and when. Cached: the check opens the
     /// desktop, and the loop may come back every few milliseconds while it waits.
     input_desktop: Option<(Instant, bool)>,
+    after_lock: AfterLock,
     /// The device was made ahead of a window that has not come yet, and is let go at this moment.
     warm_until: Option<Instant>,
     /// The device was made before the window's monitor was known: whether it is on that monitor's adapter is still to be checked.
@@ -1238,6 +1311,8 @@ struct Engine {
     reveal: Option<AffinityReveal>,
     /// Safety deadline while capture exclusion is paused for an in-flight snip (`None` when idle).
     reveal_until: Option<Instant>,
+    /// Whether the loop waited or received `Cmd::Shown` since the last `measure_all` pass.
+    pre_measure: bool,
 }
 
 /// The multithreaded WinRT apartment of the engine thread: entered before any WinRT object is touched, left when the thread ends (also
@@ -1288,6 +1363,7 @@ impl Engine {
             look_again: Instant::now(),
             wins: BTreeMap::new(),
             mons: BTreeMap::new(),
+            strain: rest::Strain::default(),
             stats_on: false,
             last_device_check: Instant::now(),
             last_activity: Instant::now(),
@@ -1301,12 +1377,14 @@ impl Engine {
             turns: Turns::default(),
             last_access_check: Instant::now(),
             access_job: None,
+            access_worker: None,
             instant_flushes: 0,
             power: wgc::read_power(),
             last_power_check: Instant::now(),
             parked: Parking::default(),
             last_foreground: 0,
             front_root: 0,
+            front_program: None,
             last_cover_check: Instant::now(),
             cover_due: true,
             dwm: BTreeMap::new(),
@@ -1318,11 +1396,13 @@ impl Engine {
             throttle: None,
             session_retry: None,
             input_desktop: None,
+            after_lock: AfterLock::default(),
             warm_until: None,
             warm_unchecked: false,
             input_desktop_waiting: false,
             reveal: None,
             reveal_until: None,
+            pre_measure: true,
         }
     }
 
@@ -1348,6 +1428,11 @@ impl Engine {
                     if is_new {
                         unsafe {
                             let _ = DwmFlush();
+                        }
+                        // Discard any mirror frame captured before this window's exclusion committed so static
+                        // islands cannot keep their own plain fill as the glass backdrop (#3394).
+                        for m in self.mons.values_mut() {
+                            m.resume();
                         }
                     }
                 }
@@ -1383,6 +1468,7 @@ impl Engine {
             Cmd::Shown { hwnd } => {
                 // A quick hide and show can fall between polls. Recheck the window and resend
                 // its capture exclusion before drawing the returning island (#2780).
+                self.pre_measure = true;
                 if let Some(w) = self.wins.get_mut(&hwnd) {
                     self.dwm.remove(&hwnd);
                     self.excl.set_visible(hwnd, false);
@@ -1424,8 +1510,8 @@ impl Engine {
                     w.freezable = on;
                 }
             }
-            // (the next turn looks at what every window is owed; the command itself ended the wait)
-            Cmd::CareChanged => {}
+            // Rescan right away on a foreground change so z-order flips do not wait for the next scan tick (#8499).
+            Cmd::CareChanged => self.scan_now = true,
             // (the scan's own clock is set back: the next turn, which comes at once, looks)
             Cmd::ScanNow => self.scan_now = true,
             Cmd::RevealStart => self.begin_reveal(),
@@ -1441,7 +1527,7 @@ impl Engine {
             .values()
             // (a window whose shape is moving is not held back: `Win::draw_due`)
             .filter(|w| w.active() && w.dirty && !w.shape_moving(now))
-            .filter_map(|w| rest::draw_wait(w.care, w.stale, w.last_draw.map(|t| now.saturating_duration_since(t)), gap))
+            .filter_map(|w| rest::draw_wait(w.care, w.stale, w.last_draw.map(|t| now.saturating_duration_since(t)), gap).max(w.cost_wait(now)))
             .min()
     }
 
@@ -1468,11 +1554,10 @@ impl Engine {
             // NOT QUIET, BUT NOTHING IN FRONT. The short wait exists to notice a glass window that MOVES (nothing says so: its place is
             // read every turn), and a window that is neither in front nor under the pointer is not being dragged. Everything else it
             // could be owed ends a session's wait by itself: a frame does, a command does (a shape that changes, a lens, a window that
-            // comes to the front or under the pointer), and a draw that is held back has its own deadline (`draw_wait`). Without this
-            // a video beside the dock kept the thread at 125 turns a second for as long as it played: the picture behind the dock's
-            // glass changed, so the second of quiet never came (measured 2026-11-14: 125 turns and 9 400 context switches a second,
-            // 6.5 % of a core, with 12 frames a second actually taken).
-            QUIET_WAIT_MS
+            // comes to the front or under the pointer), and a draw that is held back has its own deadline (`draw_wait`). Match
+            // `BEHIND_QUIET_WAIT_MS` (100 ms, same as `crossproc::SCAN_EVERY`) so a window updating behind the dock does not double
+            // idle engine turns and window scans.
+            rest::BEHIND_QUIET_WAIT_MS
         } else {
             FRAME_WAIT_MS
         }
@@ -1509,15 +1594,19 @@ impl Engine {
         let under_pointer = root_at_pointer();
         let freeze_all = super::freeze_when_behind();
         let rules = rest::rules_on();
+        let game = if rules { cover::game_monitor(&mut self.front_program) } else { None };
         let mut thawed = false;
         for w in self.wins.values_mut().filter(|w| w.visible && !w.covered) {
-            let (facts, last) = rest::facts_of(root_owner(w.hwnd), fg_root, under_pointer, w.last_front, now, freeze_all && w.freezable, w.had_picture);
+            let settled = w.presented.is_some() && !w.dirty && !w.shape_moving(now) && !w.lenses.animating();
+            let rests = rest::rests_for_game(game, w.geo.map(|g| g.hmon), settled);
+            let (facts, last) = rest::facts_of(root_owner(w.hwnd), fg_root, under_pointer, w.last_front, now, (freeze_all && w.freezable) || rests, w.had_picture);
             w.last_front = last;
             w.care = rest::care_under(rules, &facts);
             thawed |= w.set_frozen(w.care == Care::Frozen);
         }
         if thawed {
             self.last_activity = now;
+            self.scan_now = true;
         }
         super::set_not_front(self.wins.values().filter(|w| w.visible && w.care != Care::Front).map(|w| w.hwnd).collect());
     }
@@ -1670,6 +1759,7 @@ impl Engine {
             if !self.wait_command(wait) {
                 return false;
             }
+            self.pre_measure = true;
         }
         while let Ok(c) = self.rx.try_recv() {
             self.command(c);
@@ -1687,11 +1777,17 @@ impl Engine {
                 return self.wait_command(deadline.saturating_duration_since(now));
             }
         }
-        // The look after the wait of the last turn is still good when every window is visible and measured; only windows that are not
-        // yet known or are hidden (they may have come back) need a look now.
+        // The look after the wait of the last turn is still good when every window is visible and measured, or when the loop just
+        // measured at the end of the previous turn without sleeping; only unmeasured windows, or hidden windows after a wait or
+        // `Cmd::Shown`, need a look before `pump`.
         let mut lap = Lap::start(self.stats_on);
-        if self.wins.values().any(|w| w.geo.is_none() || !w.visible) {
+        let pre_measure = std::mem::take(&mut self.pre_measure);
+        if needs_pre_measure(self.wins.values().any(|w| w.geo.is_none()), self.wins.values().any(|w| !w.visible), pre_measure) {
             self.measure_all();
+        }
+        if self.after_lock.due(Instant::now(), input_desktop_ready) {
+            self.mons.values_mut().for_each(Monitor::resume);
+            self.wins.values_mut().for_each(Win::restale);
         }
         self.update_cover();
         self.update_care();
@@ -1729,12 +1825,14 @@ impl Engine {
         self.housekeeping();
         lap.mark(&mut self.turns, 4);
         if self.paced() {
+            self.pre_measure = true;
             return self.pace();
         }
         if !waited && !appeared && self.wins.values().any(|w| w.active()) {
             // no AcquireNextFrame wait happened this turn (a duplication is being rebuilt, or failed and backs off, or leaves its frames
             // alone for a while: then exactly that long): never spin
             let wait = self.throttle.take().map_or_else(|| Duration::from_millis(self.frame_wait_ms() as u64), |left| left.max(Duration::from_millis(1)));
+            self.pre_measure = true;
             return self.wait_command(wait);
         }
         true
@@ -1846,6 +1944,7 @@ impl Engine {
         }
         if uncovered {
             self.last_activity = now;
+            self.scan_now = true;
         }
     }
 
@@ -1967,7 +2066,9 @@ impl Engine {
         }
         let want = self.wanted_monitors();
         let open: Vec<isize> = self.mons.keys().copied().collect();
-        let change = self.parked.update(&open, &want, Instant::now(), SESSION_GRACE);
+        // (not kept while a full-screen program is in front: see `cover::full_screen_in_front`)
+        let keep = if open.iter().any(|m| !want.contains(m)) && cover::full_screen_in_front() { Duration::ZERO } else { SESSION_GRACE };
+        let change = self.parked.update(&open, &want, Instant::now(), keep);
         for k in change.resumed {
             // back in use after a pause: it was not pumped meanwhile, so its mirror and the frames queued in it are old; a new picture
             // is asked for and nothing is drawn until it is in
@@ -2088,8 +2189,12 @@ impl Engine {
         } else {
             log::warn!("glass: screen capture through Desktop Duplication, rustyfiles windows are hidden from screenshots and recordings ({why})");
         }
-        self.mode = CaptureMode::Affinity;
         set_mode(CaptureMode::Affinity);
+        self.finish_use_affinity(failure);
+    }
+
+    fn finish_use_affinity(&mut self, failure: bool) {
+        self.mode = CaptureMode::Affinity;
         self.session_retry = failure.then(|| SessionRetry::new(Instant::now()));
         if failure {
             log::info!("glass: a capture session will be tried again in {} s, and every {} s after the first minutes", super::retry::PAUSES[0].as_secs(), super::retry::LAST_PAUSE.as_secs());
@@ -2104,6 +2209,11 @@ impl Engine {
         }
         for h in super::extras_snapshot() {
             let _ = super::set_affinity(h, true);
+        }
+        // Flush DWM so newly applied exclusions commit before sync_monitors() opens Desktop Duplication
+        // and captures the first frame (#3394).
+        unsafe {
+            let _ = DwmFlush();
         }
         if self.reveal.is_none() {
             self.reveal = AffinityReveal::start();
@@ -2226,7 +2336,8 @@ impl Engine {
         self.last_scan = now;
         // the glass reads this far around itself; a window whose edge is nearer than that can show in the frost
         let margin = seen.iter().filter_map(|w| w.geo).map(|g| region_pad(g.scale())).max().unwrap_or(0) as i32;
-        let mine: BTreeSet<isize> = self.wins.keys().copied().collect();
+        // Only active windows need foreign windows above them left out; passing just those lets the scan stop early (#8499).
+        let mine: BTreeSet<isize> = seen.iter().map(|w| w.hwnd).collect();
         let (order, menus) = crossproc::scan(&mine);
         let wanted = crossproc::foreign_above(&order, margin);
         self.foreign.update(&wanted, now, wgc::is_window);
@@ -2447,6 +2558,16 @@ impl Engine {
         if switched_any {
             self.prune_unused_gfx();
         }
+        let load = if rest::rules_on() { self.wins.values().filter(|w| w.active()).map(|w| w.cost.now()).sum() } else { Duration::ZERO };
+        let load = rest::fake_load().unwrap_or(load);
+        let mut measured = false;
+        for w in self.wins.values_mut() {
+            w.load = load;
+            measured |= w.cost.take_fresh();
+        }
+        if measured && self.strain.note(load, Instant::now()) {
+            super::tell_too_slow(load);
+        }
     }
 
     /// Statistics every few seconds (RUSTYFILES_GLASS_STATS=1), and a look at the device.
@@ -2517,6 +2638,7 @@ impl Engine {
             match job.try_recv() {
                 Ok(Access::Not(why)) => {
                     self.access_job = None;
+                    self.access_worker = None;
                     return Some(why);
                 }
                 Ok(_) | Err(crossbeam_channel::TryRecvError::Disconnected) => self.access_job = None,
@@ -2525,13 +2647,35 @@ impl Engine {
         } else if now.duration_since(self.last_access_check) >= ACCESS_CHECK_EVERY {
             self.last_access_check = now;
             let (tx, rx) = crossbeam_channel::bounded(1);
-            // WinRT needs the thread to be in an apartment; the check ends the thread, nothing is kept
-            let spawned = std::thread::Builder::new().name("rf-glass-access".into()).spawn(move || {
-                let _apartment = Apartment::enter();
+            let task: AccessTask = Box::new(move || {
                 let _ = tx.send(check());
             });
-            if spawned.is_ok() {
-                self.access_job = Some(rx);
+            let pending = match &self.access_worker {
+                Some(worker) => match worker.try_send(task) {
+                    Ok(()) => {
+                        self.access_job = Some(rx);
+                        return None;
+                    }
+                    Err(crossbeam_channel::TrySendError::Full(t)) | Err(crossbeam_channel::TrySendError::Disconnected(t)) => {
+                        self.access_worker = None;
+                        Some(t)
+                    }
+                },
+                None => Some(task),
+            };
+            if let Some(first) = pending {
+                // Lazily start a single persistent worker with an MTA apartment instead of spawning a new OS thread every 10 s.
+                let (job_tx, job_rx) = crossbeam_channel::bounded::<AccessTask>(1);
+                let spawned = std::thread::Builder::new().name("rf-glass-access".into()).spawn(move || {
+                    let _apartment = Apartment::enter();
+                    while let Ok(job) = job_rx.recv() {
+                        job();
+                    }
+                });
+                if spawned.is_ok() && job_tx.try_send(first).is_ok() {
+                    self.access_worker = Some(job_tx);
+                    self.access_job = Some(rx);
+                }
             }
         }
         None
@@ -2654,6 +2798,7 @@ impl Engine {
         self.gfxs.clear();
         self.mon_adapters.clear();
         self.access_job = None;
+        self.access_worker = None;
         self.mode = CaptureMode::Off;
         set_mode(CaptureMode::Off);
         self.excl = Exclusion::default();
@@ -2675,6 +2820,21 @@ mod tests {
         assert!(!counts_as_cloaked(CLOAKED_BY_APP, true));
         assert!(counts_as_cloaked(2, true), "the shell's cloak (another virtual desktop) still counts");
         assert!(counts_as_cloaked(CLOAKED_BY_APP | 4, true), "cloaked through its owner too");
+    }
+
+    #[test]
+    fn the_screen_is_looked_at_anew_after_the_lock_screen() {
+        let (start, mut a) = (Instant::now(), AfterLock::default());
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        assert!(!a.due(at(0), || true) && !a.due(at(300), || true), "nothing was locked");
+        assert!(!a.due(at(600), || false) && !a.due(at(5000), || false), "no picture of the lock screen");
+        assert!(!a.due(at(5100), || unreachable!("asked four times a second only")));
+        assert!(!a.due(at(5300), || true), "the lock screen still fades");
+        assert!(a.due(at(5850), || true) && !a.due(at(5900), || true), "once");
+        assert!(a.due(at(7400), || true));
+        assert!(a.due(at(11_400), || true) && !a.due(at(60_000), || true), "and then no more");
+        // locked again before the last one
+        assert!(!a.due(at(61_000), || false) && !a.due(at(61_300), || true) && !a.due(at(61_600), || false) && !a.due(at(70_000), || false));
     }
 
     #[test]
@@ -2908,24 +3068,42 @@ mod tests {
         let check = move || {
             started.send(std::thread::current().id()).unwrap();
             wait.recv_timeout(timeout).unwrap();
-            Access::Not("withdrawn".into())
+            Access::Allowed
         };
         assert!(e.access_tick(due, check).is_none());
-        assert_ne!(worker.recv_timeout(timeout).unwrap(), std::thread::current().id());
+        let first_tid = worker.recv_timeout(timeout).unwrap();
+        assert_ne!(first_tid, std::thread::current().id());
         assert!(e.access_job.is_some());
         // Even a second deadline must not replace the check in flight.
         assert!(e.access_tick(next_due, unexpected).is_none());
         release.send(()).unwrap();
 
         let deadline = Instant::now() + timeout;
-        let mut reason = None;
         while e.access_job.is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
-            reason = e.access_tick(next_due, unexpected);
+            assert!(e.access_tick(next_due, unexpected).is_none());
+        }
+        assert!(e.access_job.is_none());
+        assert_eq!(e.last_access_check, due);
+
+        // A second check after an Allowed result reuses the same worker thread instead of spawning a new one.
+        let (started2, worker2) = crossbeam_channel::bounded(1);
+        let third_due = next_due + ACCESS_CHECK_EVERY;
+        assert!(e.access_tick(third_due, move || {
+            started2.send(std::thread::current().id()).unwrap();
+            Access::Not("withdrawn".into())
+        }).is_none());
+        let second_tid = worker2.recv_timeout(timeout).unwrap();
+        assert_eq!(second_tid, first_tid, "access_tick must reuse the persistent worker thread");
+        let deadline2 = Instant::now() + timeout;
+        let mut reason = None;
+        while e.access_job.is_some() && Instant::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(5));
+            reason = e.access_tick(third_due, unexpected);
         }
         assert_eq!(reason.as_deref(), Some("withdrawn"));
         assert!(e.access_job.is_none());
-        assert_eq!(e.last_access_check, due);
+        assert!(e.access_worker.is_none(), "withdrawn permission releases the worker thread");
     }
 
     // --- glass that is seen -----------------------------------------------------------------------------------------------------------
@@ -3251,6 +3429,14 @@ mod tests {
     /// A monitor whose capture is parked is not drawn from until it is resumed: a window that came into view between two looks (it
     /// moved while it was covered) is active before `sync_monitors` has run for it.
     #[test]
+    fn without_a_grace_time_an_unused_session_is_closed_at_once_and_a_used_one_stays() {
+        let mut p = Parking::default();
+        let c = p.update(&[1, 2], &BTreeSet::from([2]), Instant::now(), Duration::ZERO);
+        assert_eq!(c, ParkChange { resumed: vec![], expired: vec![1] });
+        assert!(!p.is_parked(1) && !p.is_parked(2));
+    }
+
+    #[test]
     fn a_parked_capture_is_known_as_parked_until_it_is_wanted_again() {
         let t0 = Instant::now();
         let grace = Duration::from_secs(5);
@@ -3393,7 +3579,7 @@ mod tests {
         a.care = Care::Behind;
         e.wins.insert(1, a);
         e.last_activity = Instant::now();
-        assert_eq!(e.frame_wait_ms(), QUIET_WAIT_MS);
+        assert_eq!(e.frame_wait_ms(), rest::BEHIND_QUIET_WAIT_MS, "the same wait as on a quiet desktop with nothing in front");
         // recently active and something IS in front (the user may be dragging it): the short wait
         let mut b = settled_window(2, geo_at(500, 0, 400, 300, 1));
         b.care = Care::Front;
@@ -3773,5 +3959,67 @@ mod tests {
         assert!(!e.wins.contains_key(&live));
         assert_eq!(super::super::state(live), GlassState::Failed("creating the composition target: real error".into()));
         super::super::forget(live);
+    }
+
+    fn primary_dup_monitor(has_image: bool) -> Option<(isize, Monitor)> {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
+        let adapter = unsafe { factory.EnumAdapters1(0).ok()? };
+        let luid = unsafe { adapter.GetDesc1().ok()? }.AdapterLuid;
+        let output = unsafe { adapter.EnumOutputs(0).ok()? };
+        let hmon = unsafe { output.GetDesc().ok()? }.Monitor.0 as isize;
+        let mut mon = unsafe { Monitor::open(hmon, luid).ok()? };
+        if let Monitor::Dup(ref mut d) = mon {
+            d.has_image = has_image;
+        }
+        Some((hmon, mon))
+    }
+
+    /// Attaching a new window while Desktop Duplication is active must resume existing DupMonitors so a stale
+    /// pre-exclusion mirror cannot be reused as the new window's backdrop (#3394).
+    #[test]
+    fn attaching_a_new_window_in_affinity_mode_resumes_existing_dup_monitors() {
+        let Some((hmon, mon)) = primary_dup_monitor(true) else { return };
+        let mut e = idle_engine(CaptureMode::Affinity);
+        e.mons.insert(hmon, mon);
+        assert!(e.mons[&hmon].has_image());
+
+        // New window attaches while Affinity is active and not revealing: monitor must be resumed (has_image cleared).
+        e.command(Cmd::Attach { hwnd: 0x7e57_3394, opts: GlassOptions::window(true) });
+        assert!(!e.mons[&hmon].has_image(), "new attach must invalidate pre-exclusion dup mirror");
+
+        // Re-attaching an already-known window (is_new == false) must not churn the monitor.
+        if let Some(Monitor::Dup(d)) = e.mons.get_mut(&hmon) {
+            d.has_image = true;
+        }
+        e.command(Cmd::Attach { hwnd: 0x7e57_3394, opts: GlassOptions::window(false) });
+        assert!(e.mons[&hmon].has_image(), "updating an existing window must not reset dup mirror");
+
+        // While revealing for snip capture, attaching must not flush or resume.
+        e.reveal_until = Some(Instant::now() + Duration::from_secs(1));
+        e.command(Cmd::Attach { hwnd: 0x7e57_3395, opts: GlassOptions::window(true) });
+        assert!(e.mons[&hmon].has_image(), "attach during reveal must leave dup mirror alone");
+    }
+
+    /// Switching to Desktop Duplication clears existing monitors and switches to Affinity mode before any new capture opens (#3394).
+    #[test]
+    fn use_affinity_clears_monitors_and_switches_mode() {
+        let mut e = idle_engine(CaptureMode::Session);
+        if let Some((hmon, mon)) = primary_dup_monitor(true) {
+            e.mons.insert(hmon, mon);
+            assert!(!e.mons.is_empty());
+        }
+        e.finish_use_affinity(false);
+        assert_eq!(e.mode, CaptureMode::Affinity);
+        assert!(e.mons.is_empty(), "existing monitors must be cleared before reopening under Affinity");
+        assert!(e.session_retry.is_none());
+    }
+    #[test]
+    fn pre_measure_skips_hidden_windows_when_the_previous_turn_just_measured() {
+        assert!(!super::needs_pre_measure(false, false, false));
+        assert!(!super::needs_pre_measure(false, false, true));
+        assert!(!super::needs_pre_measure(false, true, false), "a hidden dock on another monitor does not re-measure immediately");
+        assert!(super::needs_pre_measure(false, true, true), "hidden windows are rechecked after sleeping or Cmd::Shown");
+        assert!(super::needs_pre_measure(true, false, false), "newly attached windows always measure first");
     }
 }

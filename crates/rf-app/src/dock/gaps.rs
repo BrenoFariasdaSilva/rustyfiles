@@ -6,7 +6,7 @@
 //! call [`refresh`]. While the setting is on the mouse buttons are looked at a few times a second, so that a file dragged over a gap
 //! still lands on what is behind it (`gaps::follow_buttons`). Nothing runs while the setting is off: no window and no task.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -16,6 +16,13 @@ use super::host::{self, MonId};
 
 /// False from [`stop`] on: an update still waiting in the message loop must not make the windows again.
 static ON: AtomicBool = AtomicBool::new(false);
+/// Counts queued refreshes and stops so a delayed closure cannot recreate gap windows after a newer update (for example,
+/// returning to full screen) was already queued.
+static SYNC_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn should_apply(on: bool, sync_gen: u64, current: u64) -> bool {
+    on && sync_gen == current
+}
 
 /// How often the mouse buttons are looked at (only while the setting is on): a drag is under way for longer than this before it
 /// can end in a gap.
@@ -72,9 +79,10 @@ pub(super) fn refresh(cx: &mut App) {
         return;
     }
     let want = host::gaps(cx);
+    let sync_gen = SYNC_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     // (window work from the message loop, not from inside this update)
     host::on_message_loop(cx, move || {
-        if ON.load(Ordering::Relaxed) {
+        if should_apply(ON.load(Ordering::Relaxed), sync_gen, SYNC_GEN.load(Ordering::Relaxed)) {
             rf_win::dock::gaps::sync(&want);
         }
     });
@@ -82,6 +90,7 @@ pub(super) fn refresh(cx: &mut App) {
 
 pub(super) fn stop(cx: &mut App) {
     ON.store(false, Ordering::Relaxed);
+    SYNC_GEN.fetch_add(1, Ordering::Relaxed);
     if !cx.has_global::<Watch>() {
         return;
     }
@@ -92,7 +101,7 @@ pub(super) fn stop(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::step;
+    use super::{should_apply, step};
 
     #[test]
     fn the_gaps_start_and_stop_with_the_setting_and_are_left_alone_otherwise() {
@@ -100,5 +109,12 @@ mod tests {
         assert_eq!(step(false, true), Some(false));
         assert_eq!(step(true, true), None);
         assert_eq!(step(false, false), None);
+    }
+
+    #[test]
+    fn only_the_latest_gap_sync_runs_while_active() {
+        assert!(should_apply(true, 4, 4), "the latest queued update runs while active");
+        assert!(!should_apply(true, 3, 4), "an older update is skipped after a newer one is queued");
+        assert!(!should_apply(false, 4, 4), "no queued update runs after stopping");
     }
 }

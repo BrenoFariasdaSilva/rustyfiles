@@ -85,7 +85,8 @@ pub struct NotifView {
     _tasks: Vec<Task<()>>,
     /// What the last reading found (the user's texts: dropped when the panel is hidden).
     snapshot: Option<Snapshot>,
-    groups: Vec<Group>,
+    /// Shared, so a frame of the list borrows the groups by reference instead of cloning them all.
+    groups: std::rc::Rc<Vec<Group>>,
     /// The ids in the order they are drawn.
     order: Vec<u32>,
     /// The notification the keyboard is on.
@@ -132,7 +133,7 @@ impl NotifView {
             live: None,
             _tasks: Vec::new(),
             snapshot: None,
-            groups: Vec::new(),
+            groups: std::rc::Rc::new(Vec::new()),
             order: Vec::new(),
             cursor: None,
             scroll: ScrollHandle::new(),
@@ -194,7 +195,7 @@ impl NotifView {
         self.closing = false;
         self.anim = Some((Instant::now(), true));
         self.snapshot = None;
-        self.groups.clear();
+        self.groups = std::rc::Rc::new(Vec::new());
         self.order.clear();
         self.cursor = None;
         self.mute_busy = false;
@@ -264,7 +265,7 @@ impl NotifView {
         self.live = None;
         self._tasks.clear();
         self.snapshot = None;
-        self.groups = Vec::new();
+        self.groups = std::rc::Rc::new(Vec::new());
         self.order = Vec::new();
         self.cursor = None;
         self.leaving.clear();
@@ -323,7 +324,7 @@ impl NotifView {
         notif_state::told_by_panel(snap.access, snap.toasts.len(), cx);
         // (a notification that left and is no longer listed is done with)
         self.leaving.retain(|(id, _, _)| snap.toasts.iter().any(|t| t.id == *id));
-        self.groups = groups;
+        self.groups = std::rc::Rc::new(groups);
         self.order = order;
         self.snapshot = Some(snap);
         self.refit(cx);
@@ -565,9 +566,9 @@ impl NotifView {
                 this.remove(id, cx);
             }));
         let body = toasts::body_lines(&t.body);
+        let item_label = if t.title.trim().is_empty() { body.clone() } else { t.title.clone() };
         let (alpha, slide, _, _) = self.leave_state(id, Instant::now());
-        h_flex()
-            .id(("notif", id as usize))
+        rf_ui::a11y::list_item(h_flex().id(("notif", id as usize)), item_label, selected)
             .group("notif-row")
             .w_full()
             .flex_shrink_0()
@@ -658,8 +659,7 @@ impl NotifView {
             .px(px(4.))
             .child(div().flex_1().min_w_0().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(t!("Bildirimler")))
             .child(
-                div()
-                    .id("notif-mute")
+                rf_ui::a11y::toggle_button(div().id("notif-mute"), t!("Rahatsız etmeyin"), muted)
                     .h(px(30.))
                     .px(px(10.))
                     .mr(px(4.))
@@ -681,8 +681,7 @@ impl NotifView {
             )
             .when(show_clear, |d| {
                 d.child(
-                    div()
-                        .id("notif-clear")
+                    rf_ui::a11y::button(div().id("notif-clear"), t!("Tümünü temizle"))
                         .h(px(30.))
                         .px(px(10.))
                         .flex()
@@ -726,8 +725,7 @@ impl NotifView {
             .px(px(12.))
             .child(div().text_sm().text_center().text_color(secondary).child(notif_model::access_line(a, words)))
             .child(
-                div()
-                    .id("notif-privacy")
+                rf_ui::a11y::button(div().id("notif-privacy"), t!("Bildirim ayarlarını aç"))
                     .h(px(34.))
                     .px(px(14.))
                     .flex()

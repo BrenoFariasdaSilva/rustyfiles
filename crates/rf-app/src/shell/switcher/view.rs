@@ -78,6 +78,8 @@ fn waits_for_glass(starting: bool, waited: Duration) -> bool {
 }
 
 pub struct SwitcherView {
+    /// Set when the list holds one monitor's windows only: a window moved off it leaves the list.
+    pub(super) only_monitor: Option<isize>,
     hwnd: isize,
     wid: WindowId,
     window_handle: AnyWindowHandle,
@@ -225,6 +227,7 @@ impl SwitcherView {
             _reveal: None,
             hooked,
             moving_until: None,
+            only_monitor: None,
             icon_px,
             icons: HashMap::new(),
             _tasks: Vec::new(),
@@ -475,8 +478,18 @@ impl SwitcherView {
                     rf_win::dock::panel::show_at(me, this.layout.window);
                 }
                 if moved {
-                    this.show_pictures();
-                    cx.notify();
+                    let left = this.only_monitor.is_some_and(|m| rf_win::dock::monitors::monitor_of_window(hwnd).is_some_and(|now| now != m));
+                    match left.then(|| this.session.items().iter().position(|it| it.hwnd == hwnd)).flatten() {
+                        Some(i) => {
+                            if matches!(this.session.close_at(i), Step::Close(..)) {
+                                this.refit(cx);
+                            }
+                        }
+                        None => {
+                            this.show_pictures();
+                            cx.notify();
+                        }
+                    }
                 } else {
                     log::info!("switcher: could not move window {hwnd:#x} to display {number}");
                 }
@@ -542,6 +555,11 @@ impl SwitcherView {
         if std::env::var_os("RUSTYFILES_SWITCHER_DRY_CLOSE").is_none() {
             rf_win::dock::winops::close_window(rf_win::dock::winops::WinRef { hwnd, pid });
         }
+        self.refit(cx);
+    }
+
+    /// Lays the cards out again after one has left the list; closes the switcher when none is left.
+    fn refit(&mut self, cx: &mut Context<Self>) {
         if self.session.is_empty() {
             return self.finish(Closing::Cancelled, cx);
         }
@@ -730,6 +748,8 @@ impl Render for SwitcherView {
             let icon_side = self.layout.small_icon();
             let big = self.layout.large_icon();
             let title: SharedString = item.shown_title().map_or_else(|| t!("(adsız)").into(), SharedString::from);
+            let close_label = format!("{}: {}", t!("Pencereyi kapat"), title);
+            let card_label = title.clone();
             let picture_box = div()
                 .absolute()
                 .left(lg(pic.left - card.left))
@@ -757,8 +777,7 @@ impl Render for SwitcherView {
                 // The close button, in the card's upper right corner, on the selected card and on the card under the pointer.
                 // Its room is kept on every card, so that a title does not move when the selection does.
                 .child(
-                    div()
-                        .id(("switcher-x", i))
+                    rf_ui::a11y::button(div().id(("switcher-x", i)), close_label)
                         .size(lg(icon_side))
                         .flex_shrink_0()
                         .rounded(px(4.))
@@ -778,8 +797,7 @@ impl Render for SwitcherView {
                         })),
                 );
             root = root.child(
-                div()
-                    .id(("switcher-card", i))
+                rf_ui::a11y::option(div().id(("switcher-card", i)), card_label, is_selected)
                     .absolute()
                     .left(lg(card.left))
                     .top(lg(card.top))

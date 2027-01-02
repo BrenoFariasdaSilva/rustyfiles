@@ -198,7 +198,9 @@ impl Prefs {
             reserve: s.dock_reserve,
             maximized_backdrop: if s.dock_unified { crate::settings::DockMaximizedBackdrop::Off } else { s.dock_maximized_backdrop },
             backdrop_always: s.dock_backdrop_always && !s.dock_unified,
-            hide_maximized: s.dock_backdrop_hide_maximized,
+            // (the solid bar while a window is maximised is a One bar setting: left on in One island it made the islands
+            // plain with rounded ends over the glass pill, dark wedges at the joint, issue 8948)
+            hide_maximized: s.dock_backdrop_hide_maximized && !s.dock_unified,
             position: s.dock_position.edge(),
             city: s.dock_weather_city.trim().to_string(),
             location: s.dock_weather_location,
@@ -503,6 +505,12 @@ struct Dock {
     /// instead of being hidden with `ShowWindow` (empty when not parked). Windows 10 can bring an island's glass back black after a
     /// hide and show; a window that was never hidden keeps its glass. Only used while the glass is drawn from the capture.
     parked: Vec<(isize, Rect)>,
+    /// Counts queued visibility updates for this monitor so a delayed message-loop closure cannot show, raise, or hide its islands
+    /// after a newer update or window teardown.
+    visibility_gen: Rc<Cell<u64>>,
+    /// Remembers that a stopped slide still needs its islands moved back home if the visibility update that stopped it is superseded
+    /// before running.
+    home_pending: Rc<Cell<bool>>,
     /// Since when a full-screen program has been seen on this secondary monitor ([`settled_fullscreen`]).
     fullscreen_since: Option<Instant>,
     /// The dock was brought up over a full-screen program for the Start panel ([`peek_over_fullscreen`]): until then it stays up
@@ -561,7 +569,6 @@ pub struct Host {
     /// The Dock's switch (`dock_enabled`) as this host last read it: a host that has seen it on stops when it reads it off
     /// ([`switch_stops`]).
     switch_on: bool,
-    started: Instant,
     /// The size the Dock page's slider gives while it is dragged (see `rf_win::dock::size_live`): the dock follows the slider's messages
     /// and keeps the settings file from overruling it until the drag is over.
     live: SizeLive,
@@ -578,6 +585,8 @@ pub struct Host {
     tone_watch: Option<Task<()>>,
     /// True while an active incoming remote-desktop host session forces the Dock off capture-excluded HyperGlass (#1046).
     remote_plain: bool,
+    /// True while the graphics card does not keep up with HyperGlass (`glass::watch_slow_card`): the Dock has its solid fill meanwhile.
+    slow_plain: bool,
     /// Polls for incoming remote-desktop host sessions; runs only while the Dock uses HyperGlass.
     remote_watch: Option<Task<()>>,
 }
@@ -586,11 +595,7 @@ impl Global for Host {}
 
 impl Host {
     fn effective_plain(&self) -> bool {
-        self.prefs.effective_plain() || self.remote_plain
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
+        self.prefs.effective_plain() || self.remote_plain || self.slow_plain
     }
 
     fn dock(&self, mon: MonId) -> Option<&Dock> {
@@ -834,7 +839,7 @@ pub fn unified_solid(cx: &App) -> bool {
 
 /// True while an active incoming remote-desktop session is temporarily forcing the Dock onto its solid fill.
 pub(super) fn is_remote_plain(cx: &App) -> bool {
-    cx.try_global::<Host>().is_some_and(|h| h.remote_plain)
+    cx.try_global::<Host>().is_some_and(|h| h.remote_plain || h.slow_plain)
 }
 
 /// [`visible_glass_rect`] for the dock on this monitor.
@@ -1677,6 +1682,24 @@ fn parked_rect(r: Rect, edge: DockEdge) -> Rect {
 }
 
 /// Shows or hides the islands of one dock (a full-screen application is in front on its monitor, or left it).
+fn next_gen(counter: &Cell<u64>) -> u64 {
+    let next = counter.get().wrapping_add(1);
+    counter.set(next);
+    next
+}
+
+fn is_current_gen(queued: u64, current: u64) -> bool {
+    queued == current
+}
+
+fn next_home_pending(was_pending: bool, leaving: bool, stopped_slide: bool) -> bool {
+    if leaving {
+        false
+    } else {
+        was_pending || stopped_slide
+    }
+}
+
 fn apply_visibility(mon: MonId, cx: &mut App) {
     // A slide that takes the dock away is left to run: it hides the islands at its end anyway. Stopped here, the dock vanished in the
     // middle of its slide whenever a full-screen program came in front during it: the Windows key that put the Start panel away over
@@ -1710,6 +1733,9 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
         right.update(cx, |v, cx| v.language_setting_changed(cx));
     }
     let Some(host) = cx.try_global::<Host>() else { return };
+    // Update topmost suppression before any island/corner/gap/backdrop work is queued so no
+    // secondary-monitor window re-asserts HWND_TOPMOST while a full-screen app is active on any monitor.
+    island::set_topmost_suppressed(host.docks.iter().any(|d| d.fullscreen));
     let Some(dock) = host.dock(mon) else { return };
     let visible = !host.prefs.desktop_only && !dock.fullscreen && !dock.tucked;
     let for_fullscreen = dock.fullscreen;
@@ -1719,8 +1745,13 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
         log::info!("dock: {} on {}: full screen {for_fullscreen}, auto-hidden {} {seen}", if visible { "shown" } else { "hidden" }, dock.name.as_deref().unwrap_or("the main monitor"), dock.tucked);
     }
     // (a slide left to run hides and puts back the islands itself)
-    let hwnds: Vec<isize> = if leaving { Vec::new() } else { dock.placed.iter().map(|p| p.hwnd).collect() };
-    let home: Vec<(isize, Rect)> = if stopped == Some(true) { island_windows(dock) } else { Vec::new() };
+    let vis_gen_cell = dock.visibility_gen.clone();
+    let vis_gen = next_gen(&vis_gen_cell);
+    let home_pending = dock.home_pending.clone();
+    home_pending.set(next_home_pending(home_pending.get(), leaving, stopped == Some(true)));
+    let already_parked = !dock.parked.is_empty();
+    let islands: Vec<(isize, Rc<RefCell<IslandGlass>>)> = if leaving { Vec::new() } else { dock.placed.iter().map(|p| (p.hwnd, p.glass.clone())).collect() };
+    let home: Vec<(isize, Rect)> = if home_pending.get() && !already_parked && !leaving { island_windows(dock) } else { Vec::new() };
     let panel_here = host.active_dock().id == mon;
     // Full-screen parking (issue 3200, Windows 10): hiding an island with ShowWindow and showing it again after the full-screen
     // program leaves can leave its glass backdrop black (the reopened Desktop Duplication capture presents a broken picture, and
@@ -1728,7 +1759,6 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     // virtual screen while the program is in front, then put them back at their home rectangles. Only when the glass is drawn from
     // the capture: with the plain fill or Performance mode hiding works and costs nothing. Off every monitor the glass engine counts
     // a window as not seen (rf-glass `measure`), so its capture still closes after the grace and a game does not pay for them.
-    let already_parked = !dock.parked.is_empty();
     let edge = host.prefs.position;
     let glass_drawn = !host.effective_plain() && crate::settings::glass_available();
     // (Windows 10 only for now: it was tried there and nowhere else)
@@ -1752,12 +1782,17 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
         (Vec::new(), Vec::new())
     };
     let restored = !coming_back.is_empty();
+    let clears_home = !park_move.is_empty() || !coming_back.is_empty() || !home.is_empty();
     on_message_loop(cx, move || {
+        if !is_current_gen(vis_gen, vis_gen_cell.get()) {
+            return;
+        }
         // (hidden before they are put back: a slide away stopped by a full-screen program moved the islands back while they were
         // still shown, and the dock flashed up at its place for a frame before it went (issue 2718))
         if !visible && park_move.is_empty() && !already_parked {
-            for h in &hwnds {
+            for (h, g) in &islands {
                 island::set_visible(*h, false);
+                g.borrow_mut().end_opening_cloak();
             }
         }
         // (parked straight from where the stopped slide left them: put back first, they flashed up while still shown)
@@ -1775,8 +1810,17 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
                 island::set_visible(h, false);
             }
         }
+        if clears_home {
+            home_pending.set(false);
+        }
+        if !visible {
+            // Also clear any opening cloak after parking off-screen or hiding a formerly parked island (#3394).
+            for (_, g) in &islands {
+                g.borrow_mut().end_opening_cloak();
+            }
+        }
         if visible && !restored {
-            for h in hwnds {
+            for (h, _) in islands {
                 island::set_visible(h, true);
             }
         }
@@ -1818,7 +1862,7 @@ pub(super) fn backdrop_inputs(cx: &App) -> Option<Vec<super::band_backdrop::MonI
         match host.prefs.maximized_backdrop {
             crate::settings::DockMaximizedBackdrop::Off => return None,
             // (a followed theme without glass, or a remote session where glass would vanish from capture: the bar is solid too)
-            _ if host.prefs.theme_solid || host.remote_plain => rf_win::dock::band_backdrop::Style::Solid,
+            _ if host.prefs.theme_solid || host.remote_plain || host.slow_plain => rf_win::dock::band_backdrop::Style::Solid,
             crate::settings::DockMaximizedBackdrop::MergeBar => rf_win::dock::band_backdrop::Style::MergeBar,
             crate::settings::DockMaximizedBackdrop::Blur => rf_win::dock::band_backdrop::Style::Blur,
             crate::settings::DockMaximizedBackdrop::Solid => rf_win::dock::band_backdrop::Style::Solid,
@@ -2326,6 +2370,7 @@ fn on_system_event(ev: SystemEvent, cx: &mut App) {
             let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
             publish_env(scale, cx);
         }
+        SystemEvent::WallpaperSet => crate::shell::cover::wallpaper_set(cx),
         SystemEvent::Fullscreen(on) => {
             // Windows says a full-screen program is in front again while a panel or a menu of the dock is open over it (the click
             // that opened the tray handed the game the foreground back): the dock stays for a moment, and the look at the moment's end
@@ -2365,12 +2410,13 @@ const WAKE_RETRY_DELAY: Duration = Duration::from_secs(3);
 
 /// Recovers dock island glass and the merged backdrop bar after a display wakes from power-off, system resume, or topology change.
 fn recover_glass_after_wake(cx: &mut App) {
-    let Some((now, wake_gen)) = host_mut(cx).map(|h| {
+    let Some(wake_gen) = host_mut(cx).map(|h| {
         h.wake_gen = h.wake_gen.wrapping_add(1);
-        (h.now_ms(), h.wake_gen)
+        h.wake_gen
     }) else {
         return;
     };
+    let now = backdrop::now_ms();
     let mut recovered = false;
     if let Some(host) = cx.try_global::<Host>() {
         for p in host.docks.iter().flat_map(|d| &d.placed) {
@@ -2379,6 +2425,7 @@ fn recover_glass_after_wake(cx: &mut App) {
     }
     if recovered {
         crate::shell::cover::refresh_dock_windows(cx);
+        wake_glass_poll(cx);
     }
     on_message_loop(cx, || {
         let _ = rf_win::dock::band_backdrop::recover_after_wake();
@@ -2544,6 +2591,8 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         left_pins: 0,
         fullscreen: rf_win::dock::fullscreen::on_monitor(d.info.rect),
         parked: Vec::new(),
+        visibility_gen: Rc::new(Cell::new(0)),
+        home_pending: Rc::new(Cell::new(false)),
         fullscreen_since: None,
         peek_until: None,
         tucked: false,
@@ -2584,6 +2633,7 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
     }
     let dark = cx.try_global::<Env>().is_some_and(|e| e.dark);
     on_message_loop(cx, move || start_windows(setup, dark));
+    wake_glass_poll(cx);
     cx.refresh_windows();
 }
 
@@ -2632,6 +2682,8 @@ fn close_dock(name: &str, cx: &mut App) {
 }
 
 fn close_windows(dock: &mut Dock, cx: &mut App) {
+    next_gen(&dock.visibility_gen);
+    dock.home_pending.set(false);
     for p in dock.placed.drain(..) {
         p.glass.borrow_mut().release();
         let _ = p.handle.update(cx, |_, window, _| window.remove_window());
@@ -2671,9 +2723,10 @@ fn setup_jobs(dock: &Dock, geo: &Geo, desktop_only: bool) -> Vec<Setup> {
         .collect()
 }
 
-/// Styles, places and gives a region to the windows, shows them, then starts their glass (which needs a visible window). Called from
-/// the message loop.
+/// Styles, places and gives a region to the windows, shows them (cloaked while HyperGlass attaches so they never flash plain),
+/// then starts their glass (which needs a visible window). Called from the message loop (#3394).
 fn start_windows(setup: Vec<Setup>, dark: bool) {
+    let now = backdrop::now_ms();
     for s in &setup {
         if let Err(e) = island::make_island(s.job.hwnd) {
             log::warn!("dock: island style: {e:#}");
@@ -2683,11 +2736,14 @@ fn start_windows(setup: Vec<Setup>, dark: bool) {
             hit::set_region(s.job.hwnd, parts);
         }
         if s.show {
+            // Cloak before showing so the plain fallback fill never paints on screen or into
+            // Desktop Duplication before HyperGlass attaches and presents its first frame (#3394).
+            s.glass.borrow_mut().begin_opening_cloak(s.job.hwnd, s.show, now);
             island::set_visible(s.job.hwnd, true);
         }
     }
     for s in &setup {
-        s.glass.borrow_mut().start(s.job.hwnd, dark, s.unit, 0);
+        s.glass.borrow_mut().start(s.job.hwnd, dark, s.unit, now);
     }
 }
 
@@ -2773,7 +2829,11 @@ fn rehost_left(cx: &mut App) {
             view.update(cx, |v, cx| v.rehost(glass, cx));
         }
     }
+    let has_setup = !setup.is_empty();
     on_message_loop(cx, move || start_windows(setup, dark));
+    if has_setup {
+        wake_glass_poll(cx);
+    }
     request_layout(cx);
     apply_opaque(cx);
     let ids: Vec<_> = cx.try_global::<Host>().map(|h| h.docks.iter().map(|d| d.id).collect()).unwrap_or_default();
@@ -2906,6 +2966,11 @@ fn autohide_decision(tucked: bool, at_edge: bool, near: bool, kept: bool, covere
         return None;
     }
     (now.duration_since(away_since) >= after).then_some(true)
+}
+
+/// Whether [`autohide_decision`] depends on `covered` at all: the windows are not walked through for an answer nobody uses (issue 8303).
+fn cover_matters(tucked: bool, near: bool, kept: bool) -> bool {
+    !kept && (tucked || !near)
 }
 
 /// Auto-hide's slide (`Settings::dock_autohide_slide`): how long going away takes, how long the spring that brings the dock up runs
@@ -3060,6 +3125,8 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
     }
     // (the islands leave their places: the gaps between them go until the slide is over)
     super::gaps::refresh(cx);
+    // (a dock that is away cannot grow under the pointer: nobody looks at the cursor for it, issue 8303)
+    super::thin::sync_poller(cx);
     // (where the bar stands at rest, for the frames of the slide)
     let bar_rest = backdrop_inputs(cx).and_then(|all| all.into_iter().find(|i| i.mon == mon)).filter(|i| !i.unified).map(|i| {
         let by = host_mut(cx).and_then(|h| h.dock(mon).map(|d| bar_offset(edge, d.slide_offset))).unwrap_or((0, 0));
@@ -3148,6 +3215,7 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
                     let by = bar_offset(edge, dock.slide_offset);
                     (x + by.0, y + by.1)
                 });
+                let hide_glasses: Vec<Rc<RefCell<IslandGlass>>> = if done && down { dock.placed.iter().map(|p| p.glass.clone()).collect() } else { Vec::new() };
                 on_message_loop(cx, move || {
                     for (h, r, moved) in to {
                         if done && down {
@@ -3157,6 +3225,9 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
                         } else {
                             island::place(h, moved);
                         }
+                    }
+                    for g in hide_glasses {
+                        g.borrow_mut().end_opening_cloak();
                     }
                     if let Some((px, py)) = pill_pos.or(bar_pos) {
                         rf_win::dock::band_backdrop::move_monitor_pos(mon.0, px, py);
@@ -3193,6 +3264,11 @@ fn cursor_px() -> Option<(i32, i32)> {
     Some((p.x, p.y))
 }
 
+/// Whether the pointer is over a dock's band or close above it (`r`: its monitor, `at`: the pointer, both along the dock's edge).
+fn over_band(r: Rect, at: (i32, i32), band: i32) -> bool {
+    at.0 >= r.left && at.0 < r.right && at.1 < r.bottom && at.1 >= r.bottom - band - 16
+}
+
 /// One look at the pointer for auto-hide (see [`autohide_decision`]). False when the watch is to stop.
 fn autohide_step(cx: &mut App) -> bool {
     let Some(host) = cx.try_global::<Host>() else { return false };
@@ -3213,6 +3289,10 @@ fn autohide_step(cx: &mut App) -> bool {
     let search = if with_search { rf_win::dock::searchmark::open_at() } else { None };
     let after = cx.try_global::<Settings>().map_or(AUTOHIDE_AFTER, |s| Duration::from_millis(u64::from(s.dock_autohide_delay) * 100));
     let reveal_after = Duration::from_millis(cx.try_global::<Settings>().map_or(0, |s| s.dock_reveal_delay as u64 * 10));
+    let edge = host.prefs.position;
+    let (px, py) = logical_point((x, y), edge);
+    let mut cover_areas: Vec<Vec<Rect>> = Vec::new();
+    // (the last two: whether the dock counts as covered before the windows are looked at, and whether something keeps it up)
     let looks: Vec<(MonId, rf_win::dock::layout::Rect, i32, bool, bool)> = host
         .docks
         .iter()
@@ -3225,37 +3305,40 @@ fn autohide_step(cx: &mut App) -> bool {
             // Only the glass counts, not the whole placement window: the halo margin around the glass
             // is transparent and lets the pointer through, so a window merely touching it must not hide the dock.
             // A dock without geometry counts as not covered: it must not tuck itself, let alone all docks.)
-            let covered = !for_windows
-                || d.geo.as_ref().is_some_and(|g| {
-                    let islands = [g.islands.left, g.islands.middle, g.islands.right];
-                    rf_win::dock::covered::window_over(&islands[g.merged as usize..])
-                });
             // (only the dock of the monitor the search is on comes up with it)
             let searching = search.is_some_and(|(x, y)| x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom);
-            (d.id, rect, band_thickness_for(unit, side_unit, host.prefs.position.is_vertical(), false), covered, searching)
+            let kept = (busy && d.id == active) || wanting || searching;
+            let band = band_thickness_for(unit, side_unit, edge.is_vertical(), false);
+            let near = over_band(layout::edge_axes(rect, edge), (px, py), band);
+            if for_windows {
+                cover_areas.push(match &d.geo {
+                    Some(g) if cover_matters(d.tucked, near, kept) => [g.islands.left, g.islands.middle, g.islands.right][g.merged as usize..].to_vec(),
+                    _ => Vec::new(),
+                });
+            }
+            (d.id, rect, band, !for_windows, kept)
         })
         .collect();
+    // (with hiding not only for windows, no window is looked for and every dock counts as covered below)
+    let windows = if for_windows { rf_win::dock::covered::windows_over(&cover_areas) } else { Vec::new() };
     // Each dock answers for its own monitor: with hiding only for windows a window over one dock
     // tucks that dock alone and the dock on the next monitor stays up while nothing covers it
     // (issue 4667). Without that setting every dock already counts as covered above.
     let now = Instant::now();
     let mut changed = Vec::new();
     let Some(h) = host_mut(cx) else { return false };
-    for (id, r, band, covered, searching) in looks {
+    for (ix, (id, r, band, always, kept)) in looks.into_iter().enumerate() {
+        let window = windows.get(ix).copied().unwrap_or(false);
+        let covered = always || window;
         let Some(d) = h.docks.iter_mut().find(|d| d.id == id) else { continue };
-        let edge = h.prefs.position;
         let r = layout::edge_axes(r, edge);
-        let (x, y) = logical_point((x, y), edge);
+        let (x, y) = (px, py);
         let in_x = x >= r.left && x < r.right;
         // (the inward coordinate must still be inside this monitor: on stacked monitors a bare
         // `y >= bottom - band` also matches every point of the next monitor below, so the upper
         // dock would think the pointer is at its own edge while the user works underneath it)
         let in_y = y < r.bottom;
-        let (at_edge, near, kept) = (
-            in_x && in_y && y >= r.bottom - 2,
-            in_x && in_y && y >= r.bottom - band - 16,
-            (busy && id == active) || wanting || searching,
-        );
+        let (at_edge, near) = (in_x && in_y && y >= r.bottom - 2, over_band(r, (x, y), band));
         // Only the pointer is made to wait: the Start panel opened by the Windows key (`kept`) still brings the dock up at once.
         d.edge_since = if at_edge { Some(d.edge_since.unwrap_or(now)) } else { None };
         let at_edge = edge_held(d.edge_since, now, reveal_after);
@@ -3279,11 +3362,11 @@ fn autohide_step(cx: &mut App) -> bool {
 
 fn wake_glass_poll(cx: &mut App) {
     cx.spawn(async move |cx| {
-        for _ in 0..40 {
-            cx.background_executor().timer(Duration::from_millis(30)).await;
+        for _ in 0..75 {
+            cx.background_executor().timer(Duration::from_millis(16)).await;
             let keep_going = cx.update(|cx| {
                 let Some(host) = cx.try_global::<Host>() else { return false };
-                let now = host.now_ms();
+                let now = backdrop::now_ms();
                 let mut changed = false;
                 let mut all_settled = true;
                 for p in host.docks.iter().flat_map(|d| &d.placed) {
@@ -3407,6 +3490,21 @@ fn sync_remote_watch(cx: &mut App) {
     });
     if let Some(h) = host_mut(cx) {
         h.remote_watch = Some(task);
+    }
+}
+
+/// The graphics card stopped keeping up with HyperGlass, or the glass is to be tried again: the islands follow.
+pub(super) fn sync_slow_card(cx: &mut App) {
+    let slow = crate::settings::glass_card_slow();
+    let Some(h) = host_mut(cx) else { return };
+    if std::mem::replace(&mut h.slow_plain, slow) == slow {
+        return;
+    }
+    sync_plain(cx);
+    sync_remote_watch(cx);
+    super::band_backdrop::on_settings(cx);
+    if cx.try_global::<Host>().is_some_and(|h| h.prefs.unified) {
+        request_layout(cx);
     }
 }
 
@@ -3667,7 +3765,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     }
     let mut fresh = fresh;
     // (the compact tray: the strip is laid out again when the switch changed)
-    super::tray_strip::apply_compact(fresh.dock_tray_compact, fresh.dock_tray_two_rows, fresh.dock_tray_chevron_left, cx);
+    super::tray_strip::apply_compact(fresh.dock_tray_compact, fresh.dock_tray_wide, fresh.dock_tray_two_rows, fresh.dock_tray_chevron_left, cx);
     // (the same for "show all tray icons": the strip has no cap then, and the island grows to the left as far as its icons need)
     super::tray_strip::apply_all_icons(fresh.dock_tray_all_icons, cx);
     // A size slider that is being dragged (or just was) is ahead of the file: the file may hold an earlier step of the same drag.
@@ -3693,7 +3791,15 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     fresh.apply_side_effects();
     let new = Prefs::of(&fresh);
     rf_win::dock::attention::set_ignored(fresh.dock_ignore_attention);
+    let icons = cx.try_global::<Settings>().map(|old| (crate::settings::icon_source_changed(old, &fresh), old.theme != fresh.theme));
     cx.set_global(fresh);
+    // (the desktop's icons are drawn by this process, with pictures of its own)
+    if let Some((source, theme)) = icons {
+        crate::settings::follow_icon_source(source, theme, cx);
+        if source {
+            cx.refresh_windows();
+        }
+    }
     // The desktop follows the file manager's font, even while a dock panel has its own input theme.
     if super::parts::runs(cx.global::<Settings>(), super::parts::Part::Desktop) {
         crate::settings::refresh_interface_font(cx);
@@ -3710,6 +3816,8 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     // (read by every island's next look at its backdrop)
     super::backdrop::set_adaptive(cx.global::<Settings>().dock_adaptive_tone);
     sync_tone_watch(cx);
+    // (the graphics card was chosen as the renderer: the glass does not rest any more)
+    sync_slow_card(cx);
     sync_remote_watch(cx);
     // the published calendar's events follow its address (fetched again only when it changed)
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
@@ -4042,6 +4150,7 @@ pub fn shutdown(cx: &mut App) {
     super::thin::shutdown(cx);
     super::lang_hint::shutdown(cx);
     super::panel::shutdown(cx);
+    island::set_topmost_suppressed(false);
     rf_win::dock::system::watch_all_monitors(false);
     host.secondary_watch = None;
     host.tone_watch = None;
@@ -4176,6 +4285,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         left_pins: 0,
         fullscreen: false,
         parked: Vec::new(),
+        visibility_gen: Rc::new(Cell::new(0)),
+        home_pending: Rc::new(Cell::new(false)),
         fullscreen_since: None,
         peek_until: None,
         tucked: false,
@@ -4224,7 +4335,6 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         prefs: prefs.clone(),
         settings_stamp: file_stamp(),
         switch_on: cx.try_global::<Settings>().is_some_and(|s| super::parts::host_wanted(s)),
-        started: Instant::now(),
         live: SizeLive::new(prefs.size.permille()),
         secondary_watch: None,
         autohide_watch: None,
@@ -4232,6 +4342,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         wake_gen: 0,
         tone_watch: None,
         remote_plain: false,
+        slow_plain: crate::settings::glass_card_slow(),
         remote_watch: None,
     };
     // the first styling, placing, region and glass, from the message loop (the windows exist now but are still being set up). Each glass
@@ -4271,6 +4382,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     }
     let dark = env.dark;
     on_message_loop(cx, move || start_windows(setup, dark));
+    wake_glass_poll(cx);
     if fullscreen || prefs.desktop_only {
         apply_visibility(MonId::HOME, cx);
     }
@@ -4395,6 +4507,11 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     }
                     Command::Reload => cx.update(reload),
                     Command::Snip => cx.update(crate::snip::start),
+                    Command::Start => {
+                        if !cx.update(super::toggle_start) {
+                            log::warn!("start: asked for with {}, but the panel could not be opened", control::START_ARG);
+                        }
+                    }
                     Command::ToggleNotifications => cx.update(|cx| super::panel::toggle_notifications_on(MonId::HOME, cx)),
                     Command::ToggleCalendar => cx.update(|cx| super::panel::toggle_calendar_on(MonId::HOME, cx)),
                     Command::ToggleStart => cx.update(|cx| super::panel::toggle_start_on(MonId::HOME, cx)),
@@ -4411,7 +4528,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         loop {
             let wait = cx.update(|cx| {
                 let host = cx.try_global::<Host>()?;
-                let now = host.now_ms();
+                let now = backdrop::now_ms();
                 let mut changed = false;
                 let mut all_settled = true;
                 for p in host.docks.iter().flat_map(|d| &d.placed) {
@@ -4520,6 +4637,20 @@ mod tests {
     }
 
     #[test]
+    fn hidden_and_plain_islands_never_cloak_on_startup() {
+        use super::backdrop::should_cloak_on_start;
+        // Normal visible HyperGlass island cloaks before ShowWindow (#3394).
+        assert!(should_cloak_on_start(stands_on_screen(false, false, false), false, false, true));
+        // Fullscreen, auto-hide (tucked), and desktop_only islands never cloak or uncloak into visibility.
+        assert!(!should_cloak_on_start(stands_on_screen(false, true, false), false, false, true));
+        assert!(!should_cloak_on_start(stands_on_screen(false, false, true), false, false, true));
+        assert!(!should_cloak_on_start(stands_on_screen(true, false, false), false, false, true));
+        // Solid/plain and 0%-opacity islands skip cloaking even when visible.
+        assert!(!should_cloak_on_start(stands_on_screen(false, false, false), true, false, true));
+        assert!(!should_cloak_on_start(stands_on_screen(false, false, false), false, true, true));
+    }
+
+    #[test]
     fn a_moment_of_full_screen_does_not_hide_a_secondary_dock() {
         use super::{FULLSCREEN_SETTLES, settled_fullscreen};
         use std::time::{Duration, Instant};
@@ -4551,6 +4682,14 @@ mod tests {
         ] {
             assert_eq!(Prefs::of(&other).bar_line_side(), None);
         }
+    }
+
+    /// "Solid bar while a window is maximised" counts only outside One island, like the bar settings beside it (issue 8948).
+    #[test]
+    fn the_solid_bar_while_maximised_does_not_count_in_one_island() {
+        let on = Settings { dock_backdrop_hide_maximized: true, ..Default::default() };
+        assert!(Prefs::of(&on).hide_maximized);
+        assert!(!Prefs::of(&Settings { dock_unified: true, ..on }).hide_maximized);
     }
 
     /// The space the layout is given between the left island and the apps (issue 3158): the chosen one with the apps on the left as
@@ -4909,6 +5048,14 @@ mod tests {
         use super::{AUTOHIDE_AFTER, autohide_decision};
         use std::time::Instant;
         let t0 = Instant::now();
+        // where `cover_matters` says no, the answer is the same with and without a window over the dock (issue 8303)
+        for bits in 0..16u8 {
+            let (tucked, at_edge, near, kept) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            for now in [t0, t0 + AUTOHIDE_AFTER * 3] {
+                let of = |covered| autohide_decision(tucked, at_edge, near, kept, covered, t0, now, AUTOHIDE_AFTER);
+                assert!(super::cover_matters(tucked, near, kept) || of(true) == of(false), "{bits:04b}");
+            }
+        }
         // away below the edge: the bottom edge or an open panel brings it up, anything else leaves it away
         assert_eq!(autohide_decision(true, true, true, false, true, t0, t0, AUTOHIDE_AFTER), Some(false));
         assert_eq!(autohide_decision(true, false, false, true, true, t0, t0, AUTOHIDE_AFTER), Some(false), "the Start panel opened by the Windows key");
@@ -5384,5 +5531,32 @@ mod tests {
         assert_eq!(tone_watch_action(true, false), ToneWatchAct::Start, "starts when turned on");
         assert_eq!(tone_watch_action(true, true), ToneWatchAct::Keep, "keeps running while on");
         assert_eq!(tone_watch_action(false, true), ToneWatchAct::StopAndRevert, "stops and reverts when turned off");
+    }
+
+    #[test]
+    fn only_the_latest_visibility_update_runs_for_a_monitor() {
+        use std::cell::Cell;
+        use super::{is_current_gen, next_gen};
+
+        let counter = Cell::new(0);
+        let first = next_gen(&counter);
+        let second = next_gen(&counter);
+        assert!(!is_current_gen(first, counter.get()), "an older visibility update is skipped after a newer one");
+        assert!(is_current_gen(second, counter.get()), "the latest visibility update runs");
+
+        let wrapped = Cell::new(u64::MAX);
+        let after_wrap = next_gen(&wrapped);
+        assert_eq!(after_wrap, 0, "the generation counter wraps cleanly after u64::MAX");
+        assert!(is_current_gen(after_wrap, wrapped.get()), "the wrapped latest update still runs");
+    }
+
+    #[test]
+    fn stopped_slide_home_placement_survives_a_superseded_visibility_update() {
+        use super::next_home_pending;
+
+        assert!(next_home_pending(false, false, true), "stopping a slide records that islands must return home");
+        assert!(next_home_pending(true, false, false), "a newer non-leaving update keeps the pending home placement");
+        assert!(!next_home_pending(true, true, false), "a new tuck slide owns window positions and clears pending home");
+        assert!(!next_home_pending(false, false, false), "no home placement is queued when no slide was stopped");
     }
 }

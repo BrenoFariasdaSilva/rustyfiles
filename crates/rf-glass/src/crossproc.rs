@@ -241,6 +241,7 @@ const MENU_CLASS_ATOM: usize = 0x8000;
 
 struct Walk<'a> {
     mine: &'a BTreeSet<isize>,
+    mine_seen: usize,
     pid: u32,
     out: Vec<Entry>,
     /// The entries of `out` that are menus.
@@ -249,19 +250,21 @@ struct Walk<'a> {
 
 unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
     let w = unsafe { &mut *(lp.0 as *mut Walk) };
-    let key = h.0 as isize;
-    let mine = w.mine.contains(&key);
     unsafe {
+        // Hidden and minimized windows cannot appear in a capture. Check them first so we skip the
+        // class atom and window property lookups on most top-level windows (#8499).
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return BOOL(1);
+        }
+        let key = h.0 as isize;
+        let mine = w.mine.contains(&key);
         // A popup menu of ANY program, this one included, is taken like a glass window of another process: it stands in front of the
         // glass (a tray menu over the dock's island) and nobody can register it, the menu being Windows' own window in its owner's
         // process. Without this the glass shows the menu again, bent, around the menu (seen with
         // DirectLook's tray menu over the dock).
         let menu = !mine && GetClassLongPtrW(h, GCW_ATOM) & 0xFFFF == MENU_CLASS_ATOM;
-        // the property first: it is the cheap test that rules out nearly every window of the desktop
+        // the property first: it is the cheap test that rules out nearly every visible window of the desktop
         if !mine && !menu && !is_marked(h) {
-            return BOOL(1);
-        }
-        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
             return BOOL(1);
         }
         if menu {
@@ -276,6 +279,13 @@ unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
         let mut r = RECT::default();
         if GetWindowRect(h, &mut r).is_ok() {
             w.out.push(Entry { hwnd: key, mine, rect: Rc::new(r.left, r.top, r.right, r.bottom) });
+            if mine {
+                w.mine_seen += 1;
+                // Nothing below our lowest visible glass window can sit above any of them (#8499).
+                if w.mine_seen == w.mine.len() {
+                    return BOOL(0);
+                }
+            }
         }
     }
     BOOL(1)
@@ -284,7 +294,10 @@ unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
 /// The visible glass windows of this process (`mine`) and of other processes, and the open popup menus of any program (entries that
 /// are not `mine`, named again in the second value), from the top of the z order down. Reads windows only.
 pub(super) fn scan(mine: &BTreeSet<isize>) -> (Vec<Entry>, BTreeSet<isize>) {
-    let mut walk = Walk { mine, pid: unsafe { GetCurrentProcessId() }, out: Vec::new(), menus: BTreeSet::new() };
+    if mine.is_empty() {
+        return (Vec::new(), BTreeSet::new());
+    }
+    let mut walk = Walk { mine, mine_seen: 0, pid: unsafe { GetCurrentProcessId() }, out: Vec::new(), menus: BTreeSet::new() };
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut walk as *mut Walk as isize));
     }

@@ -52,8 +52,12 @@ impl DnxVideo {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_movie(path, &crate::container::read(&mut File::open(path)?)?)
+    }
+
+    /// [`Self::open`] with the file's index read already (`movie` read from `path`).
+    pub fn open_movie(path: &Path, movie: &crate::mp4::Movie) -> Result<Self> {
         let mut file = File::open(path)?;
-        let movie = crate::container::read(&mut file)?;
         let track = movie.video().ok_or(Error::Invalid("no video track"))?.clone();
         if !dnx::is_dnx_fourcc(&track.fourcc) {
             return Err(Error::Unsupported("not a DNxHD / DNxHR track"));
@@ -174,8 +178,10 @@ impl DnxVideo {
         let (cw, _) = p.chroma_size();
         let cw = cw as usize;
         let rows = if c444 { 3 * h } else { 2 * h };
-        self.packed.clear();
-        self.packed.resize(tw * rows, 0);
+        if self.packed.len() != tw * rows {
+            self.packed.clear();
+            self.packed.resize(tw * rows, 0);
+        }
         // 10 / 12 bit samples go to the top bits (the converter scales them like P010); 8 bit ones
         // fill the 16 bits as v * 257, which is exactly v / 255 once read as normalised
         let sh = 16 - p.bits as u32;

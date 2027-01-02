@@ -1055,8 +1055,7 @@ impl Render for LeftIsland {
         } else {
             start_button::logo(frames, logo_k, scale_factor, pal.mix, crate::seasonal::on_dock(cx), cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_start_logo_round)).into_any_element()
         };
-        let logo = div()
-            .id("dock-logo")
+        let logo = rf_ui::a11y::button(div().id("dock-logo"), t!("Başlat"))
             .relative()
             // the button takes a click on the island's whole end, not on the logo's square alone: up to the glass's edge and as high as
             // the glass (issue 5797); the logo stays where it was. In the shared island it is an icon of the row like the apps'.
@@ -1140,7 +1139,7 @@ impl Render for LeftIsland {
                 })
             })
             .when(!field_hidden, |d| {
-                d.on_click(move |ev, _, cx| {
+                rf_ui::a11y::button(d, t!("Ara")).on_click(move |ev, _, cx| {
                     if !is_left_click(ev) {
                         return;
                     }
@@ -1220,10 +1219,12 @@ impl Render for LeftIsland {
                 let mut row = h_flex().relative().when(vertical, |d| d.flex_col()).gap(px(PIN_GAP * k)).items_center();
                 for (i, (app, picture)) in pins.into_iter().enumerate() {
                     let glass = self.glass.clone();
-                    let (for_click, for_menu, menu_pic) = (app.clone(), app.clone(), picture.clone());
-                    let (for_carry, carry_pic) = (app.clone(), picture.clone());
-                    let (for_preview, preview_pic) = (app.clone(), picture.clone());
-                    let for_wheel = app.clone();
+                    // One shared app for every closure, instead of a deep clone of it per closure per frame.
+                    let shared = std::rc::Rc::new(app.clone());
+                    let (for_click, for_menu, menu_pic) = (shared.clone(), shared.clone(), picture.clone());
+                    let (for_carry, carry_pic) = (shared.clone(), picture.clone());
+                    let (for_preview, preview_pic) = (shared.clone(), picture.clone());
+                    let for_wheel = shared;
                     // (the size of the launcher's box, so that the number can be read: the picture in it is 24)
                     let level = super::host::middle_island_on(self.mon, cx).and_then(|m| m.read(cx).level_of(&app.key, PIN * k * mag_at(pins_base + i as f32 * (PIN + PIN_GAP) + PIN / 2.0)));
                     let mon = self.mon;
@@ -1237,8 +1238,7 @@ impl Render for LeftIsland {
                         None => text_14(div(), pk).child(plan::initial(&app.name)).into_any_element(),
                     };
                     row = row.child(
-                        div()
-                            .id(("dock-left-pin", i))
+                        rf_ui::a11y::toggle_button(div().id(("dock-left-pin", i)), app.name.clone(), in_front)
                             .size(px(PIN * pk))
                             .flex()
                             .items_center()
@@ -1275,7 +1275,7 @@ impl Render for LeftIsland {
                                     mid.update(cx, |m, cx| m.app_scrolled(&for_wheel, ev, cx));
                                 }
                             }))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |me, _: &MouseDownEvent, _, cx| me.launcher_pressed(i, for_carry.clone(), carry_pic.clone(), cx)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |me, _: &MouseDownEvent, _, cx| me.launcher_pressed(i, (*for_carry).clone(), carry_pic.clone(), cx)))
                             .on_click(cx.listener(move |me, ev, _, cx| {
                                 if !is_left_click(ev) { return; }
                                 // (the release that ended a drag is not a click on the launcher)
@@ -1289,7 +1289,7 @@ impl Render for LeftIsland {
                                     super::actions::middle_click_app(&for_click, super::open_here::wish(me.mon, &for_click, cx));
                                     return;
                                 }
-                                let mut app = for_click.clone();
+                                let mut app = (*for_click).clone();
                                 if let Some(mid) = super::host::middle_island_on(me.mon, cx) {
                                     mid.read(cx).target_for_click(&mut app, cx);
                                 }
@@ -1307,7 +1307,7 @@ impl Render for LeftIsland {
                                     super::host::force_active(mon, cx);
                                 }
                                 let anchor_x = if super::host::vertical(cx) { (f32::from(window.bounds().origin.y) + f32::from(ev.position.y)) * window.scale_factor() } else { (f32::from(window.bounds().origin.x) + f32::from(ev.position.x)) * window.scale_factor() };
-                                super::app_menu::open(super::app_menu::MenuRequest { app: for_menu.clone(), icon: menu_pic.clone(), anchor_x, glass: glass.clone() }, cx);
+                                super::app_menu::open(super::app_menu::MenuRequest { app: (*for_menu).clone(), icon: menu_pic.clone(), anchor_x, glass: glass.clone() }, cx);
                             }),
                     );
                 }
