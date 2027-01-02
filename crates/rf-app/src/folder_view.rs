@@ -22296,7 +22296,7 @@ fn prefetchable_picture(e: &Entry) -> bool {
 /// The pictures the pane can make ready before they are selected.
 #[cfg(windows)]
 pub(crate) fn is_photo(ext: &str) -> bool {
-    ["jpg", "jpeg", "png"].iter().any(|e| ext.eq_ignore_ascii_case(e))
+    ["jpg", "jpeg", "png", "webp", "heic", "heif", "hif", "avif", "jxl"].iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 #[cfg(all(test, windows))]
@@ -22311,6 +22311,10 @@ mod adjacent_tests {
         assert!(!prefetchable_picture(&file("a.jpg", 1, 0x0040_0000)));
         assert!(prefetchable_picture(&file("a.PNG", 64 << 20, 0)));
         assert!(!prefetchable_picture(&file("a.png", (64 << 20) + 1, 0)));
+        for name in ["a.webp", "a.HEIC", "a.heif", "a.hif", "a.avif", "a.jxl"] {
+            assert!(prefetchable_picture(&file(name, 32 << 20, 0)), "{name}");
+            assert!(!prefetchable_picture(&file(name, (32 << 20) + 1, 0)), "{name}");
+        }
         assert!(!prefetchable_picture(&file("a.psd", 1, 0)));
         assert!(!prefetchable_picture(&file("a.jpg", 0, 0)));
     }

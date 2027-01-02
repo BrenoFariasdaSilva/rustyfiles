@@ -2248,7 +2248,7 @@ pub struct Settings {
     /// With two files selected (or one in each pane of a split tab) the preview pane offers to show their diff (issue 1915). Off:
     /// the bar would come up for any two files, most of which are not two versions of one file.
     pub preview_compare: bool,
-    /// While browsing JPEGs and PNGs in the preview pane, prepare the adjacent picture in the browsing direction (PR 6369).
+    /// While browsing pictures in the preview pane, prepare the adjacent picture in the browsing direction (PR 6369).
     pub preview_prefetch_jpeg: bool,
     /// The preview pane draws PDF files itself, with the pages of DirectLook, instead of through the preview handler of the installed
     /// PDF program (issue 5047: Adobe's takes a while for every file). Off: that handler may have a search and a toolbar of its own.
