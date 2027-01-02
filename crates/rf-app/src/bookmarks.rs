@@ -300,17 +300,52 @@ fn tag_followed(items: &mut Vec<Bookmark>, id: u32, old: &str, new: Option<&str>
 // ---- The Netscape bookmark file ("bookmarks.html")
 
 fn unescape(s: &str) -> String {
-    s.trim().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+    // One pass: "&amp;lt;" stays "&lt;", as the chained replaces made it.
+    let s = s.trim();
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let (rep, len) = if tail.starts_with("&lt;") {
+            ("<", 4)
+        } else if tail.starts_with("&gt;") {
+            (">", 4)
+        } else if tail.starts_with("&quot;") {
+            ("\"", 6)
+        } else if tail.starts_with("&#39;") {
+            ("'", 5)
+        } else if tail.starts_with("&amp;") {
+            ("&", 5)
+        } else {
+            ("&", 1)
+        };
+        out.push_str(rep);
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// The value of attribute `name` in the text of a tag (`A HREF="…" ADD_DATE="…"`), whatever its case.
 fn attr(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let at = lower.find(&format!("{name}=\""))? + name.len() + 2;
+    // Searched in place: a tag can carry a long ICON="data:…" attribute that must not be copied to find HREF.
+    let pat = format!("{name}=\"");
+    let at = tag.as_bytes().windows(pat.len()).position(|w| w.eq_ignore_ascii_case(pat.as_bytes()))? + pat.len();
     let end = tag[at..].find('"')? + at;
     Some(tag[at..end].to_string())
 }
@@ -562,6 +597,16 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entities_escape_and_unescape_in_one_pass() {
+        assert_eq!(unescape("a &amp;lt; b"), "a &lt; b");
+        assert_eq!(unescape("&lt;tag&gt; &quot;x&quot; &#39;y&#39;"), "<tag> \"x\" 'y'");
+        assert_eq!(unescape("plain & simple"), "plain & simple");
+        assert_eq!(escape("a & b <c> \"d\""), "a &amp; b &lt;c&gt; &quot;d&quot;");
+        let tag = format!("A HREF=\"https://example.com/\" ICON=\"data:image/png;base64,{}\"", "A".repeat(4000));
+        assert_eq!(attr(&tag, "href").as_deref(), Some("https://example.com/"));
     }
 
     #[test]
