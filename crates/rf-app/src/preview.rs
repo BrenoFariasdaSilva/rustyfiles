@@ -443,9 +443,26 @@ fn flatten_folder_rows(list: &[(String, bool, u64)], base: &Path, tree: &FolderT
 fn folder_rows(mut all: Vec<Entry>, shown: &rf_core::entry::Filter) -> (Vec<(String, bool, u64)>, usize) {
     let shown = shown.prepare();
     all.retain(|e| shown.accepts(e));
-    all.sort_by(|a, b| b.is_dir().cmp(&a.is_dir()).then_with(|| rf_core::sort::natural_cmp(a.shown(), b.shown())));
     let total = all.len();
-    (all.into_iter().take(LISTED).map(|e| (e.shown().to_string(), e.is_dir(), e.size)).collect(), total)
+    let first = first_sorted(all, LISTED, |a, b| b.is_dir().cmp(&a.is_dir()).then_with(|| rf_core::sort::natural_cmp(a.shown(), b.shown())));
+    (first.into_iter().map(|e| (e.shown().to_string(), e.is_dir(), e.size)).collect(), total)
+}
+
+/// The first `n` of `all` in `cmp` order, ties in listing order as a stable sort leaves them:
+/// the rest is partitioned away instead of sorted, so a folder of a hundred thousand entries
+/// is not sorted whole to show [`LISTED`] rows.
+fn first_sorted<T>(all: Vec<T>, n: usize, cmp: impl Fn(&T, &T) -> std::cmp::Ordering) -> Vec<T> {
+    if all.len() <= n {
+        let mut all = all;
+        all.sort_by(|a, b| cmp(a, b));
+        return all;
+    }
+    let mut indexed: Vec<(usize, T)> = all.into_iter().enumerate().collect();
+    let by = |a: &(usize, T), b: &(usize, T)| cmp(&a.1, &b.1).then(a.0.cmp(&b.0));
+    indexed.select_nth_unstable_by(n - 1, by);
+    indexed.truncate(n);
+    indexed.sort_by(by);
+    indexed.into_iter().map(|(_, v)| v).collect()
 }
 
 /// The file list's filter, for the folder contents the preview shows.
@@ -2314,9 +2331,16 @@ impl Preview {
                     let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
                     let all = crate::archive_view::list_inside_until(&p, Path::new(""), &stopped).ok()?;
                     let total = all.len();
-                    let mut v: Vec<(String, bool, u64)> = all.into_iter().map(|e| (e.name.to_string(), e.is_dir(), e.size)).collect();
-                    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-                    v.truncate(LISTED);
+                    // each name lowered once, not once per comparison
+                    let v: Vec<(String, bool, u64, String)> = all.into_iter().map(|e| {
+                        let name = e.name.to_string();
+                        let lower = name.to_lowercase();
+                        (name, e.is_dir(), e.size, lower)
+                    }).collect();
+                    let v: Vec<(String, bool, u64)> = first_sorted(v, LISTED, |a, b| b.1.cmp(&a.1).then_with(|| a.3.cmp(&b.3)))
+                        .into_iter()
+                        .map(|(name, dir, size, _)| (name, dir, size))
+                        .collect();
                     Some(Extra::Archive(v, total))
                 }))
             } else if &*e.ext == "lnk" {
@@ -3595,6 +3619,17 @@ mod clear_tip_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_first_rows_are_the_stable_sorts_first_rows_ties_included() {
+        // names that tie under the comparison keep listing order, at the cut too
+        let all: Vec<(i32, usize)> = (0..1000).map(|i| ((i % 7) as i32, i)).collect();
+        let mut sorted = all.clone();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(super::first_sorted(all.clone(), 200, |a, b| a.0.cmp(&b.0)), sorted[..200]);
+        assert_eq!(super::first_sorted(all.clone(), 2000, |a, b| a.0.cmp(&b.0)), sorted);
+        assert!(super::first_sorted(Vec::<i32>::new(), 200, |a, b| a.cmp(b)).is_empty());
+    }
+
     #[test]
     fn common_extensionless_text_files_are_text_like() {
         let entry = |name: &str| rf_core::Entry::new(name, rf_core::EntryKind::File, 256, 0, 0, 0);
