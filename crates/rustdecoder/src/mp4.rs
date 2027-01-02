@@ -349,8 +349,7 @@ impl Track {
         if n < 2 || self.timescale == 0 {
             return 0.0;
         }
-        let first = self.samples.iter().map(|s| s.dts).min().unwrap_or(0);
-        let last = self.samples.iter().map(|s| s.dts).max().unwrap_or(0);
+        let (first, last) = self.samples.iter().fold((i64::MAX, i64::MIN), |(lo, hi), s| (lo.min(s.dts), hi.max(s.dts)));
         if last <= first {
             return 0.0;
         }
