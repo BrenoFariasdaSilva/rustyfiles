@@ -677,6 +677,9 @@ impl Inner {
             if !trusted && peers.len() >= MAX_PEERS && !peers.contains_key(&seen.id) {
                 return;
             }
+            if peers.get(&seen.id) == Some(&seen) {
+                return;
+            }
             peers.insert(seen.id.clone(), seen);
         }
         self.notify_peers();
