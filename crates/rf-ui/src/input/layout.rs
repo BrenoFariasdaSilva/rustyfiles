@@ -59,7 +59,8 @@ struct CaretRow {
     /// (byte, x) in reading order, see [`visual::caret_stops`].
     stops: Vec<(usize, Pixels)>,
     /// First and last stop byte. A row with no stops borrows its neighbours'
-    /// bounds, so both stay in order down the rows for binary search.
+    /// bounds, so both stay in order down the rows for binary search. The
+    /// search skips such a row.
     lo: usize,
     hi: usize,
 }
@@ -74,24 +75,33 @@ impl Carets {
     /// The row and x for byte `i`: the first row holding it upstream, the last
     /// downstream (a wrap byte is the last stop of one row and the first of
     /// the next). Rows and stops are in document order, so both are binary
-    /// searches instead of a scan of every stop.
+    /// searches instead of a scan of every stop. A row with no stops never
+    /// ends the search. The search walks past it to a row that can hold the
+    /// byte.
     fn find(&self, i: usize, upstream: bool) -> Option<(&CaretRow, Pixels)> {
-        let stop = |row: &CaretRow| {
+        fn stop<'a>(row: &'a CaretRow, i: usize) -> Option<(&'a CaretRow, Pixels)> {
             let at = row.stops.partition_point(|s| s.0 < i);
             row.stops.get(at).filter(|s| s.0 == i).map(|s| (row, s.1))
-        };
+        }
         if upstream {
             let mut r = self.rows.partition_point(|row| row.hi < i);
             while let Some(row) = self.rows.get(r) {
+                if row.stops.is_empty() { r += 1; continue; }
                 if row.lo > i { return None; }
-                if let Some(found) = stop(row) { return Some(found); }
-                if !row.stops.is_empty() { return None; }
+                if let Some(found) = stop(row, i) { return Some(found); }
                 r += 1;
             }
             None
         } else {
-            let r = self.rows.partition_point(|row| row.lo <= i).checked_sub(1)?;
-            stop(self.rows.get(r)?)
+            let mut r = self.rows.partition_point(|row| row.lo <= i);
+            while r > 0 {
+                r -= 1;
+                let row = &self.rows[r];
+                if row.stops.is_empty() { continue; }
+                if row.hi < i { return None; }
+                if let Some(found) = stop(row, i) { return Some(found); }
+            }
+            None
         }
     }
 }
@@ -925,6 +935,43 @@ mod tests {
         assert_eq!(at(3, false), None);
         assert_eq!(at(9, true), None);
         assert_eq!(at(9, false), None);
+        for i in 0..=13 {
+            for upstream in [true, false] {
+                let mut found = carets.rows.iter()
+                    .filter_map(|row| row.stops.iter().find(|s| s.0 == i).map(|s| (row.y, s.1)));
+                let want = if upstream { found.next() } else { found.last() };
+                assert_eq!(at(i, upstream), want, "byte {i} upstream {upstream}");
+            }
+        }
+    }
+
+    #[test]
+    fn caret_lookup_walks_past_an_empty_row_to_the_row_before_it() {
+        let row = |y: f32, stops: &[(usize, f32)], lo: usize, hi: usize| CaretRow {
+            y: px(y), width: px(80.), stops: stops.iter().map(|&(b, x)| (b, px(x))).collect(), lo, hi,
+        };
+        // The empty row carries the bound of the row before it. Byte 4 is
+        // only in that row, so the search must not stop at the empty row.
+        let carets = Carets { path: Vec::new(), rows: vec![
+            row(0., &[(0, 80.), (2, 40.), (4, 0.)], 0, 4),
+            row(20., &[], 4, 4),
+            row(40., &[(6, 80.), (8, 40.)], 6, 8),
+        ] };
+        let at = |i, upstream| carets.find(i, upstream).map(|(r, x)| (r.y, x));
+        assert_eq!(at(4, false), Some((px(0.), px(0.))), "downstream finds the row before the empty row");
+        assert_eq!(at(4, true), Some((px(0.), px(0.))));
+        assert_eq!(at(6, false), Some((px(40.), px(80.))));
+        assert_eq!(at(6, true), Some((px(40.), px(80.))));
+        assert_eq!(at(5, false), None);
+        assert_eq!(at(5, true), None);
+        for i in 0..=9 {
+            for upstream in [true, false] {
+                let mut found = carets.rows.iter()
+                    .filter_map(|row| row.stops.iter().find(|s| s.0 == i).map(|s| (row.y, s.1)));
+                let want = if upstream { found.next() } else { found.last() };
+                assert_eq!(at(i, upstream), want, "byte {i} upstream {upstream}");
+            }
+        }
     }
 
     #[test]
