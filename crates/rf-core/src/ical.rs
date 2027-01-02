@@ -188,14 +188,16 @@ pub fn parse(text: &str) -> Vec<Event> {
     // the part of an event being passed over, by name: a reminder (VALARM) has a SUMMARY, a UID and a DURATION of its own, which
     // took the event's place (a reminder by mail named its event "Alarm notification")
     let mut inner: Option<String> = None;
-    let lines = unfold(text);
+    let lines: Vec<std::borrow::Cow<'_, str>> = unfold(text).collect();
     // (a zone can be described after the events that use it)
     let zones: Arc<[Zone]> = zones(&lines).into();
     for line in lines {
         let Some((name, params, value)) = split_property(&line) else { continue };
-        match (name.as_str(), &mut cur) {
-            ("BEGIN", None) if value.eq_ignore_ascii_case("VEVENT") => cur = Some(Draft::default()),
-            ("END", Some(_)) if value.eq_ignore_ascii_case("VEVENT") => {
+        // property names are read case-insensitively, as the old uppercasing read them
+        let is = |n: &str| name.eq_ignore_ascii_case(n);
+        match &mut cur {
+            None if is("BEGIN") && value.eq_ignore_ascii_case("VEVENT") => cur = Some(Draft::default()),
+            Some(_) if is("END") && value.eq_ignore_ascii_case("VEVENT") => {
                 let d = cur.take().unwrap_or_default();
                 inner = None;
                 if d.cancelled {
@@ -226,11 +228,11 @@ pub fn parse(text: &str) -> Vec<Event> {
                     }
                 }
             }
-            ("END", Some(_)) if inner.as_ref().is_some_and(|part| value.eq_ignore_ascii_case(part)) => inner = None,
-            (_, Some(_)) if inner.is_some() => {}
-            ("BEGIN", Some(_)) if !value.eq_ignore_ascii_case("VEVENT") => inner = Some(value),
-            (_, Some(d)) => d.take(&name, &params, &value, &zones),
-            _ => {}
+            Some(_) if is("END") && inner.as_ref().is_some_and(|part| value.eq_ignore_ascii_case(part)) => inner = None,
+            Some(_) if inner.is_some() => {}
+            Some(_) if is("BEGIN") && !value.eq_ignore_ascii_case("VEVENT") => inner = Some(value.to_string()),
+            Some(d) => d.take(name, params, value, &zones),
+            None => {}
         }
     }
     // the ones at another time than the series (a second meeting that day)
@@ -320,6 +322,11 @@ struct Draft {
 
 impl Draft {
     fn take(&mut self, name: &str, params: &str, value: &str, zones: &[Zone]) {
+        // the name as written, read case-insensitively without uppercasing it into a string
+        let name = ["UID", "SUMMARY", "LOCATION", "STATUS", "DTSTART", "DTEND", "DURATION", "RRULE", "EXDATE", "RDATE", "RECURRENCE-ID"]
+            .into_iter()
+            .find(|n| name.eq_ignore_ascii_case(n))
+            .unwrap_or("");
         match name {
             "UID" => self.uid = value.to_string(),
             "SUMMARY" => self.summary = unescape(value),
@@ -557,21 +564,30 @@ fn add_months(d: NaiveDate, n: i64) -> Option<NaiveDate> {
 }
 
 /// Lines joined where the text folded them (a line that begins with a space or a tab goes on the one before).
-fn unfold(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for raw in text.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        match line.strip_prefix([' ', '\t']) {
-            Some(rest) if !out.is_empty() => out.last_mut().unwrap().push_str(rest),
-            _ => out.push(line.to_string()),
+/// A line that is not folded is borrowed from the text: a published calendar runs to megabytes
+/// and is read again on a timer, so copying every line into its own string was most of the work.
+fn unfold(text: &str) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    let mut raw = text.split('\n').peekable();
+    std::iter::from_fn(move || {
+        let first = raw.next()?;
+        let first = first.strip_suffix('\r').unwrap_or(first);
+        let mut line: Option<String> = None;
+        while let Some(next) = raw.peek() {
+            let next = next.strip_suffix('\r').unwrap_or(next);
+            let Some(rest) = next.strip_prefix([' ', '\t']) else { break };
+            line.get_or_insert_with(|| first.to_string()).push_str(rest);
+            raw.next();
         }
-    }
-    out
+        Some(match line {
+            Some(joined) => std::borrow::Cow::Owned(joined),
+            None => std::borrow::Cow::Borrowed(first),
+        })
+    })
 }
 
-/// `NAME;PARAM=...;PARAM="a:b":VALUE` -> (name in upper case, the params, the value). The value starts at the first colon that is
-/// not inside quotes.
-fn split_property(line: &str) -> Option<(String, String, String)> {
+/// `NAME;PARAM=...;PARAM="a:b":VALUE` -> (the name, the params, the value), all borrowed.
+/// The value starts at the first colon that is not inside quotes.
+fn split_property<'a>(line: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
     let mut quoted = false;
     let colon = line.char_indices().find(|&(_, c)| {
         if c == '"' {
@@ -581,10 +597,13 @@ fn split_property(line: &str) -> Option<(String, String, String)> {
     })?;
     let (head, value) = (&line[..colon.0], &line[colon.0 + 1..]);
     let (name, params) = head.split_once(';').unwrap_or((head, ""));
-    Some((name.trim().to_ascii_uppercase(), params.to_string(), value.trim().to_string()))
+    Some((name.trim(), params, value.trim()))
 }
 
 fn unescape(v: &str) -> String {
+    if !v.contains('\\') {
+        return v.to_string();
+    }
     let mut out = String::with_capacity(v.len());
     let mut chars = v.chars();
     while let Some(c) = chars.next() {
@@ -602,7 +621,7 @@ fn unescape(v: &str) -> String {
 }
 
 /// The zones a calendar describes: each a VTIMEZONE with the days its clocks change (STANDARD and DAYLIGHT).
-fn zones(lines: &[String]) -> Vec<Zone> {
+fn zones(lines: &[std::borrow::Cow<'_, str>]) -> Vec<Zone> {
     #[derive(Default)]
     struct Part {
         start: Option<When>,
@@ -621,8 +640,12 @@ fn zones(lines: &[String]) -> Vec<Zone> {
             continue;
         }
         let Some((name, params, value)) = split_property(line) else { continue };
+        let name = ["BEGIN", "END", "TZID", "DTSTART", "RDATE", "RRULE", "TZOFFSETFROM", "TZOFFSETTO"]
+            .into_iter()
+            .find(|n| name.eq_ignore_ascii_case(n))
+            .unwrap_or("");
         let is = |what: &str| value.eq_ignore_ascii_case(what);
-        match (name.as_str(), &mut zone, &mut part) {
+        match (name, &mut zone, &mut part) {
             ("BEGIN", None, _) if is("VTIMEZONE") => zone = Some(Zone { name: String::new(), changes: Vec::new() }),
             ("END", Some(_), _) if is("VTIMEZONE") => {
                 part = None;
@@ -634,7 +657,7 @@ fn zones(lines: &[String]) -> Vec<Zone> {
                     break;
                 }
             }
-            ("TZID", Some(z), None) => z.name = value,
+            ("TZID", Some(z), None) => z.name = value.to_string(),
             ("BEGIN", Some(_), _) if (is("STANDARD") || is("DAYLIGHT")) && parts < MAX_ZONE_PARTS => {
                 part = Some(Part::default());
                 parts += 1;
@@ -700,7 +723,8 @@ fn zone_name(params: &str) -> Option<&str> {
 
 fn when(params: &str, value: &str, zones: &[Zone]) -> Option<When> {
     let v = value.trim();
-    let date_only = params.to_ascii_uppercase().contains("VALUE=DATE") && !params.to_ascii_uppercase().contains("VALUE=DATE-TIME");
+    let has = |needle: &str| params.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
+    let date_only = has("VALUE=DATE") && !has("VALUE=DATE-TIME");
     if date_only || v.len() == 8 {
         // (the first eight bytes, when they end on a character: a broken value need not)
         return NaiveDate::parse_from_str(v.get(..8.min(v.len()))?, "%Y%m%d").ok().map(When::Day);
@@ -852,6 +876,15 @@ BEGIN:VEVENT\r\nUID:c\r\nSUMMARY:Gym (moved)\r\nRECURRENCE-ID;TZID=Europe/Istanb
 BEGIN:VEVENT\r\nUID:d\r\nSUMMARY:Birthday\r\nDTSTART;VALUE=DATE:19920229\r\nRRULE:FREQ=YEARLY\r\nEND:VEVENT\r\n\
 BEGIN:VEVENT\r\nUID:e\r\nSUMMARY:Called off\r\nSTATUS:CANCELLED\r\nDTSTART:20261209T120000\r\nEND:VEVENT\r\n\
 END:VCALENDAR\r\n";
+
+    #[test]
+    fn lower_case_names_folded_lines_and_quoted_params_are_read() {
+        let text = "begin:vevent\r\nuid:x\r\nsummary:A long name that was\r\n  folded over\r\nlocation:Room \"a:b\"\r\ndtstart;value=date:20261210\r\nbegin:valarm\r\nsummary:Alarm notification\r\nend:valarm\r\nend:vevent\r\n";
+        let events = parse(text);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].summary, "A long name that was folded over");
+        assert_eq!(events[0].start, When::Day(d(2026, 12, 10)));
+    }
 
     #[test]
     fn a_published_calendar_is_read_into_its_days() {
@@ -1041,7 +1074,7 @@ BEGIN:VEVENT\nSUMMARY:nowhere\nDTSTART;TZID=Somewhere/Else:20270115T090000\nEND:
 
     #[test]
     fn an_hour_the_clocks_skip_or_repeat_has_one_time_in_utc() {
-        let all = zones(&unfold(NEW_YORK));
+        let all = zones(&unfold(NEW_YORK).collect::<Vec<_>>());
         let utc = |m: u32, day: u32, h: u32, min: u32| all[0].utc(d(2027, m, day).and_hms_opt(h, min, 0).unwrap()).unwrap().format("%d %H:%M").to_string();
         assert_eq!(utc(3, 14, 1, 59), "14 06:59");
         assert_eq!(utc(3, 14, 2, 30), "14 07:30", "no clock shows it: as before the change");
