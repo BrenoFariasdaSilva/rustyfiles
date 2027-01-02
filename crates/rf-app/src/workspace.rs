@@ -15819,12 +15819,15 @@ fn hold_archiver_drop(sources: Vec<PathBuf>, temp: &Path) -> (Vec<PathBuf>, Opti
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let here = base.join(stamp.to_string());
     let mut held = Vec::with_capacity(sources.len());
-    for src in &sources {
+    let mut names = std::collections::HashSet::new();
+    for (i, src) in sources.iter().enumerate() {
         let Some(name) = src.file_name() else {
             let _ = std::fs::remove_dir_all(&here);
             return (sources, None);
         };
-        let to = here.join(name);
+        // (two items of the same name, from two folders of the archive: the second has a folder of its own, or it was copied over the
+        // first one's file)
+        let to = if names.insert(name.to_string_lossy().to_lowercase()) { here.join(name) } else { here.join(format!("same-name-{i}")).join(name) };
         if let Err(e) = keep_tree(src, &to) {
             log::warn!("drop from an archiver: could not keep {}: {e}; the transfer takes it from where it is", src.display());
             // (what was kept so far would only take room)
@@ -15850,7 +15853,8 @@ fn keep_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()))
+    // (never onto a file that is there: it can be a hard link to another of the dropped files, and a copy would write into that one)
+    std::fs::hard_link(from, to).or_else(|e| if std::fs::symlink_metadata(to).is_ok() { Err(e) } else { std::fs::copy(from, to).map(|_| ()) })
 }
 
 /// How near the top or bottom edge of the sidebar's list a drag starts scrolling it, and how far a step goes (one every 16 ms).
@@ -15960,6 +15964,23 @@ mod archiver_drop_tests {
         assert_eq!(hold_archiver_drop(vec![own.clone()], &temp), (vec![own.clone()], None));
         // and so does a drop that mixes the two
         assert_eq!(hold_archiver_drop(vec![own.clone(), temp.join("7zEother").join("a")], &temp).0.len(), 2);
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn two_files_of_the_same_name_from_an_archiver_keep_their_own_contents() {
+        let temp = std::env::temp_dir().join(format!("rf-archsame-{}", std::process::id()));
+        let (a, b) = (temp.join("7zE1").join("a"), temp.join("7zE1").join("b"));
+        for (dir, text) in [(&a, "first"), (&b, "second")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("x.txt"), text).unwrap();
+        }
+        std::fs::rename(b.join("x.txt"), b.join("X.txt")).unwrap();
+        let (held, here) = hold_archiver_drop(vec![a.join("x.txt"), b.join("X.txt")], &temp);
+        assert!(here.is_some());
+        assert_eq!(std::fs::read(&held[0]).unwrap(), b"first");
+        assert_eq!(std::fs::read(&held[1]).unwrap(), b"second");
+        assert_eq!(std::fs::read(a.join("x.txt")).unwrap(), b"first", "the archiver's own file is not written to");
         let _ = std::fs::remove_dir_all(&temp);
     }
 
