@@ -3229,6 +3229,16 @@ pub struct FolderView {
     folder_count_cache: std::cell::Cell<Option<((u64, u64, usize), usize)>>,
 }
 
+/// A closing tab (or window) stops measuring its folders, as going to another folder does: the walks run on shared threads that keep
+/// reading the disk until told to stop, and the app can stay in the tray.
+impl Drop for FolderView {
+    fn drop(&mut self) {
+        for (b, _) in &self.size_batches {
+            b.cancel();
+        }
+    }
+}
+
 /// Cached selection aggregate `(count, total_size, has_dir)` keyed by `(selection_gen, entries_gen)`.
 #[derive(Default)]
 struct SelectionSummaryCache {
