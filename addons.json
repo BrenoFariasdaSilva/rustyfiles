@@ -1148,7 +1148,7 @@
     {
       "id": "rustytree",
       "name": "RustyTree",
-      "version": "2701.1.2",
+      "version": "2701.2.1",
       "license": "MIT",
       "by": "community",
       "author": "gad-ass",
@@ -1156,35 +1156,35 @@
       "source": "https://github.com/gad-ass/rustytree",
       "files": {
         "x64": {
-          "url": "https://github.com/gad-ass/rustytree/releases/download/v2701.1.2/rustytree-2701.1.2-x64.zip",
-          "sha256": "cb03eb18b6bb84cee876865d89fe25a82534b5f7051608d62ebc2a849331636d",
-          "size": 7269221
+          "url": "https://github.com/gad-ass/rustytree/releases/download/v2701.2.1/rustytree-2701.2.1-x64.zip",
+          "sha256": "ff52c3e81049e6738adc02150020a6a657d2a0d4ee526f4229693357b5d6551f",
+          "size": 7554364
         },
         "arm64": {
-          "url": "https://github.com/gad-ass/rustytree/releases/download/v2701.1.2/rustytree-2701.1.2-arm64.zip",
-          "sha256": "40501a94782663c37d69bc07cbafb271c3a48f83afd4adf93cf658ea9e494f9d",
-          "size": 6821707
+          "url": "https://github.com/gad-ass/rustytree/releases/download/v2701.2.1/rustytree-2701.2.1-arm64.zip",
+          "sha256": "89f79457f5f35712af41c2d73c2db480c5dfba8e646458c8a617d097e99a8ea9",
+          "size": 7083068
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://github.com/gad-ass/rustytree/releases/download/v2701.1.2/rustytree-256.png",
+      "icon": "https://github.com/gad-ass/rustytree/releases/download/v2701.2.1/rustytree-256.png",
       "summary": "See what takes up the space on a drive: a folder tree beside a map of tiles",
-      "description": "RustyTree scans a drive or a folder and shows the folder tree and a treemap side by side, already while it scans. Tiles are coloured by size, file type, age or depth, and there are lists of the largest files, of the file types and of files with the same content, where a whole image sequence or simulation counts as one. It remembers its last scans of a folder, on your computer only, and shows what has grown since. A filter shows only the files you ask for, and numbered pictures are one row and one tile. It lists older versions too (film_v1, film_v2), says where something does not fit together, and marks nothing by itself. Space shows a file before you delete it, in the preview of rustyfiles (1.3.3 or later); if you do not have it, RustyTree offers to download the portable one for the preview. Deleting goes to the Recycle Bin only, after a question, and is refused where the bin would not keep the file. A strip at the bottom collects what you drag to it, moves it all after one question, and can empty the bin, after a question too. It follows rustyfiles' theme, accent, font, text size, glass and language; 209 of its 319 texts were translated by machine. It needs no administrator rights; a faster scan of NTFS drives asks for them only when you choose it. It uses the network only if you say yes to that download. The program is unsigned.",
+      "description": "RustyTree scans a drive or a folder and shows the folder tree and a treemap side by side, already while it scans. Tiles are coloured by size, file type, age or depth, and there are lists of the largest files, of the file types and of files with the same content, where a whole image sequence or simulation counts as one. It remembers its last scans of a folder, on your computer only, and shows what has grown since. A filter shows only the files you ask for, and numbered pictures are one row and one tile. It lists older versions too (film_v1, film_v2), says where something does not fit together, and marks nothing by itself. Space shows a file before you delete it, in the preview of rustyfiles (1.3.3 or later); if you do not have it, RustyTree offers to download the portable one for the preview. Deleting goes to the Recycle Bin only, after a question, and is refused where the bin would not keep the file. What RustyTree moved there it can put back, also later. A strip at the bottom collects what you drag to it, moves it all after one question, and can empty the bin, after a question too. It follows rustyfiles' theme, accent, font, text size, glass and language; 249 of its 360 texts were translated by machine. It needs no administrator rights; a faster scan of NTFS drives asks for them only when you choose it. It uses the network only if you say yes to that download. The program is unsigned.",
       "usage": "Install it, press Open and choose a drive or a folder. Click a tile to find the file in the tree, double-click to look at one folder alone. The settings can add \"Scan with RustyTree\" to the menu of folders and drives (off until you turn it on); removing the add-on removes it.",
       "screenshots": [
-        "https://raw.githubusercontent.com/gad-ass/rustytree/v2701.1.2/docs/pictures/map.png",
-        "https://raw.githubusercontent.com/gad-ass/rustytree/v2701.1.2/docs/pictures/older-versions.png",
-        "https://raw.githubusercontent.com/gad-ass/rustytree/v2701.1.2/docs/pictures/changes.png"
+        "https://raw.githubusercontent.com/gad-ass/rustytree/v2701.2.1/docs/pictures/map.png",
+        "https://raw.githubusercontent.com/gad-ass/rustytree/v2701.2.1/docs/pictures/older-versions.png",
+        "https://raw.githubusercontent.com/gad-ass/rustytree/v2701.2.1/docs/pictures/changes.png"
       ],
       "locales": {
         "zh-Hans": {
           "summary": "查看磁盘空间被什么占用：文件夹树与方块图并排显示",
-          "description": "RustyTree 扫描磁盘或文件夹，并在扫描过程中并排显示文件夹树和矩形树图。方块按大小、文件类型、新旧程度或层级着色，提供最大文件、文件类型及重复内容文件列表（整组图像序列或仿真数据算作一项）。它会记住文件夹最近几次的扫描结果（仅保存在本机），并显示此后增大的内容。筛选器只显示你指定的文件，编号图片合并为一行和一个方块。它还会列出旧版本（如 film_v1、film_v2）、指出不匹配之处，且不自动做任何标记。按空格键可在删除前通过 rustyfiles 预览文件（1.3.3 或更高版本）；若未安装，RustyTree 会询问是否下载便携版仅用于预览。删除仅移入回收站，且需先确认；若回收站无法保留该文件则拒绝删除。可将项目拖到底部栏中收集，确认一次后一起移入回收站；也可在确认后清空回收站。跟随 rustyfiles 的主题、强调色、字体、字号、玻璃效果和语言；319 条文案中有 209 条为机器翻译。无需管理员权限；仅当你选择更快扫描 NTFS 驱动器时才请求管理员权限。仅在你同意下载预览组件时才联网。程序未签名。",
+          "description": "RustyTree 扫描磁盘或文件夹，并在扫描过程中并排显示文件夹树和矩形树图。方块按大小、文件类型、新旧程度或层级着色，提供最大文件、文件类型及重复内容文件列表（整组图像序列或仿真数据算作一项）。它会记住文件夹最近几次的扫描结果（仅保存在本机），并显示此后增大的内容。筛选器只显示你指定的文件，编号图片合并为一行和一个方块。它还会列出旧版本（如 film_v1、film_v2）、指出不匹配之处，且不自动做任何标记。按空格键可在删除前通过 rustyfiles 预览文件（1.3.3 或更高版本）；若未安装，RustyTree 会询问是否下载便携版仅用于预览。删除仅移入回收站，且需先确认；若回收站无法保留该文件则拒绝删除。由 RustyTree 移入回收站的内容可以放回原处，以后也可以。可将项目拖到底部栏中收集，确认一次后一起移入回收站；也可在确认后清空回收站。跟随 rustyfiles 的主题、强调色、字体、字号、玻璃效果和语言；360 条文案中有 249 条为机器翻译。无需管理员权限；仅当你选择更快扫描 NTFS 驱动器时才请求管理员权限。仅在你同意下载预览组件时才联网。程序未签名。",
           "usage": "安装后点击“打开”，选择磁盘或文件夹。点击方块可在树中定位文件，双击可只看某个文件夹。设置中可将“用 RustyTree 扫描”加入文件夹和磁盘菜单（默认关闭）；卸载插件时会移除该项。"
         },
         "fr-FR": {
           "summary": "Voyez ce qui occupe l’espace sur un lecteur : une arborescence de dossiers à côté d’une carte de tuiles",
-          "description": "RustyTree analyse un lecteur ou un dossier et affiche côte à côte l’arborescence des dossiers et une carte proportionnelle, dès le début de l’analyse. Les tuiles sont colorées selon la taille, le type de fichier, l’âge ou la profondeur, et il y a des listes des fichiers les plus volumineux, des types de fichiers et des fichiers au contenu identique, où toute une séquence d’images ou une simulation compte pour un seul élément. Il garde en mémoire ses dernières analyses d’un dossier, sur votre ordinateur uniquement, et montre ce qui a grossi depuis. Un filtre n’affiche que les fichiers que vous demandez, et les images numérotées forment une seule ligne et une seule tuile. Il liste aussi les anciennes versions (film_v1, film_v2), signale les incohérences et ne marque rien de lui-même. La touche Espace montre un fichier avant que vous le supprimiez, dans l’aperçu de rustyfiles (1.3.3 ou ultérieur) ; si vous ne l’avez pas, RustyTree propose de télécharger la version portable pour l’aperçu. La suppression envoie uniquement vers la Corbeille, après une question, et elle est refusée là où la Corbeille ne conserverait pas le fichier. Une bande en bas rassemble ce que vous y faites glisser, déplace le tout après une seule question et peut vider la Corbeille, là aussi après une question. Il suit le thème, la couleur d’accentuation, la police, la taille du texte, le verre et la langue de rustyfiles ; 209 de ses 319 textes ont été traduits par une machine. Il ne nécessite pas de droits d’administrateur ; une analyse plus rapide des lecteurs NTFS ne les demande que lorsque vous la choisissez. Il n’utilise le réseau que si vous acceptez ce téléchargement. Le programme n’est pas signé.",
+          "description": "RustyTree analyse un lecteur ou un dossier et affiche côte à côte l’arborescence des dossiers et une carte proportionnelle, dès le début de l’analyse. Les tuiles sont colorées selon la taille, le type de fichier, l’âge ou la profondeur, et il y a des listes des fichiers les plus volumineux, des types de fichiers et des fichiers au contenu identique, où toute une séquence d’images ou une simulation compte pour un seul élément. Il garde en mémoire ses dernières analyses d’un dossier, sur votre ordinateur uniquement, et montre ce qui a grossi depuis. Un filtre n’affiche que les fichiers que vous demandez, et les images numérotées forment une seule ligne et une seule tuile. Il liste aussi les anciennes versions (film_v1, film_v2), signale les incohérences et ne marque rien de lui-même. La touche Espace montre un fichier avant que vous le supprimiez, dans l’aperçu de rustyfiles (1.3.3 ou ultérieur) ; si vous ne l’avez pas, RustyTree propose de télécharger la version portable pour l’aperçu. La suppression envoie uniquement vers la Corbeille, après une question, et elle est refusée là où la Corbeille ne conserverait pas le fichier. Ce que RustyTree y a déplacé, il peut le remettre en place, même plus tard. Une bande en bas rassemble ce que vous y faites glisser, déplace le tout après une seule question et peut vider la Corbeille, là aussi après une question. Il suit le thème, la couleur d’accentuation, la police, la taille du texte, le verre et la langue de rustyfiles ; 249 de ses 360 textes ont été traduits par une machine. Il ne nécessite pas de droits d’administrateur ; une analyse plus rapide des lecteurs NTFS ne les demande que lorsque vous la choisissez. Il n’utilise le réseau que si vous acceptez ce téléchargement. Le programme n’est pas signé.",
           "usage": "Installez-le, appuyez sur Ouvrir et choisissez un lecteur ou un dossier. Cliquez sur une tuile pour trouver le fichier dans l’arborescence, double-cliquez pour examiner un seul dossier. Les paramètres peuvent ajouter « Scan with RustyTree » au menu des dossiers et des lecteurs (désactivé tant que vous ne l’activez pas) ; supprimer le module complémentaire le retire."
         }
       }
