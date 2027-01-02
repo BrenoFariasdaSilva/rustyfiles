@@ -308,11 +308,24 @@ fn escape(s: &str) -> String {
 }
 
 /// The value of attribute `name` in the text of a tag (`A HREF="…" ADD_DATE="…"`), whatever its case.
+/// The name must start an attribute of its own: a `DATA-HREF` before the real `HREF`, or the words
+/// inside another attribute's value, are not it.
 fn attr(tag: &str, name: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
-    let at = lower.find(&format!("{name}=\""))? + name.len() + 2;
-    let end = tag[at..].find('"')? + at;
-    Some(tag[at..end].to_string())
+    let needle = format!("{name}=\"");
+    let mut from = 0;
+    while let Some(found) = lower[from..].find(&needle) {
+        let at = from + found;
+        let starts_attr = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let in_quotes = lower[..at].matches('"').count() % 2 == 1;
+        if starts_attr && !in_quotes {
+            let value = at + needle.len();
+            let end = tag[value..].find('"')? + value;
+            return Some(tag[value..end].to_string());
+        }
+        from = at + needle.len();
+    }
+    None
 }
 
 pub(crate) fn percent_decode(s: &str) -> String {
@@ -484,7 +497,14 @@ mod tests {
     // (not `super::*`: GPUI's own `test` attribute would come with it and stand for the standard one)
     use std::sync::Arc;
 
-    use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, load, parse_html, save, to_html};
+    use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, attr, load, parse_html, save, to_html};
+
+    #[test]
+    fn an_attribute_is_not_read_out_of_another_name_or_value() {
+        assert_eq!(attr(r#"A DATA-HREF="https://wrong.example" HREF="https://right.example""#, "href").as_deref(), Some("https://right.example"));
+        assert_eq!(attr(r#"A TITLE="href=&quot;https://wrong.example&quot;" HREF="https://right.example""#, "href").as_deref(), Some("https://right.example"));
+        assert_eq!(attr(r#"A HREF="https://right.example""#, "href").as_deref(), Some("https://right.example"));
+    }
 
     const SAMPLE: &str = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
 <META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
