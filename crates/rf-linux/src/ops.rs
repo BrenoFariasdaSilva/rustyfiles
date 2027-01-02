@@ -106,14 +106,22 @@ impl Run<'_> {
 
 /// `name (2).ext`, `name (3).ext`… the first one free in `dir`.
 fn keep_both_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
-    free_name(dir, name, is_dir, &HashSet::new())
+    free_name(dir, name, is_dir, &HashSet::<PathBuf>::new(), &mut 2)
 }
 
 /// The same, also skipping the names `taken` already has: a plan can send several sources of one
-/// name to one folder before any of them is on disk (issue 2536).
-fn free_name(dir: &Path, name: &str, is_dir: bool, taken: &HashSet<&Path>) -> PathBuf {
+/// name to one folder before any of them is on disk (issue 2536). `next` remembers where the
+/// numbering got to within one operation, so the hundredth copy does not stat `name (2)` through
+/// `name (100)` again; a name freed meanwhile is skipped, which only changes the number chosen.
+fn free_name<T: std::borrow::Borrow<Path> + std::hash::Hash + Eq>(
+    dir: &Path,
+    name: &str,
+    is_dir: bool,
+    taken: &HashSet<T>,
+    next: &mut u32,
+) -> PathBuf {
     let (stem, ext) = if is_dir { (name, "") } else { split_ext(name) };
-    for n in 2..100_000 {
+    for n in (*next).max(2)..100_000 {
         let end = if ext.is_empty() { format!(" ({n})") } else { format!(" ({n}).{ext}") };
         // (a name takes 255 bytes at most: one that leaves no room for the number is made shorter)
         let mut cut = stem.len().min(255usize.saturating_sub(end.len()));
@@ -122,9 +130,11 @@ fn free_name(dir: &Path, name: &str, is_dir: bool, taken: &HashSet<&Path>) -> Pa
         }
         let p = dir.join(format!("{}{end}", &stem[..cut]));
         if std::fs::symlink_metadata(&p).is_err() && !taken.contains(p.as_path()) {
+            *next = n + 1;
             return p;
         }
     }
+    *next = 100_000;
     dir.join(name)
 }
 
@@ -654,6 +664,9 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     let mut conflict_indices = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
     let mut newer_only: HashSet<PathBuf> = HashSet::new();
+    // where keep-both numbering got to per name, and the names it already handed out
+    let mut numbering: std::collections::HashMap<(String, bool), u32> = std::collections::HashMap::new();
+    let mut kept_names: HashSet<PathBuf> = HashSet::new();
     for src in sources {
         let Some(name) = tracker.arriving_name(src) else { continue };
         let dst = dest_dir.join(&name);
@@ -663,7 +676,11 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                 continue;
             }
             let is_dir = src.is_dir();
-            plan.push((src.clone(), keep_both_name(dest_dir, &name.to_string_lossy(), is_dir)));
+            let name = name.to_string_lossy().into_owned();
+            let next = numbering.entry((name.clone(), is_dir)).or_insert(2);
+            let dst = free_name(dest_dir, &name, is_dir, &kept_names, next);
+            kept_names.insert(dst.clone());
+            plan.push((src.clone(), dst));
             continue;
         }
         if is_inside(dest_dir, src) {
@@ -717,7 +734,9 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                 Resolve::KeepBoth => {
                     replacements.remove(&plan[i]);
                     let name = c.dst.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    plan[i].1 = keep_both_name(dest_dir, &name, c.src_dir);
+                    let next = numbering.entry((name.clone(), c.src_dir)).or_insert(2);
+                    plan[i].1 = free_name(dest_dir, &name, c.src_dir, &kept_names, next);
+                    kept_names.insert(plan[i].1.clone());
                 }
                 Resolve::As(name) => {
                     replacements.remove(&plan[i]);
@@ -738,7 +757,9 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     for (src, dst) in plan.iter_mut() {
         if taken.contains(dst.as_path()) {
             let name = dst.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            *dst = free_name(dest_dir, &name, src.is_dir(), &taken);
+            let is_dir = src.is_dir();
+            let next = numbering.entry((name.clone(), is_dir)).or_insert(2);
+            *dst = free_name(dest_dir, &name, is_dir, &taken, next);
         }
         taken.insert(dst.as_path());
     }
@@ -1631,6 +1652,21 @@ mod tests {
         assert!(!exists(&module));
         assert_eq!(left, 0o555, "a folder the link leads to keeps its permissions");
         assert!(outside.join("kept.txt").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn keep_both_numbering_resumes_where_it_left_off() {
+        let d = scratch("numbering");
+        std::fs::write(d.join("report.txt"), b"x").unwrap();
+        std::fs::write(d.join("report (2).txt"), b"x").unwrap();
+        let mut next = 2;
+        let mut taken: HashSet<PathBuf> = HashSet::new();
+        let first = free_name(&d, "report.txt", false, &taken, &mut next);
+        assert_eq!(first, d.join("report (3).txt"));
+        taken.insert(first);
+        let second = free_name(&d, "report.txt", false, &taken, &mut next);
+        assert_eq!(second, d.join("report (4).txt"), "two same-name conflicts get different names");
         let _ = std::fs::remove_dir_all(&d);
     }
 
