@@ -211,18 +211,72 @@ struct Dates {
     today: String,
 }
 
+/// What a pattern asks for, worked out once for a whole compute: which dates it uses and
+/// today's text. A date many items share is formatted once and kept by its day.
+struct Pattern {
+    uses_modified: bool,
+    uses_created: bool,
+    today: String,
+    dates: HashMap<i64, String>,
+}
+
+impl Pattern {
+    fn prepare(pattern: &str) -> Self {
+        Self {
+            uses_modified: pattern.contains("{date}"),
+            uses_created: pattern.contains("{created}"),
+            today: if pattern.contains("{today}") { chrono::Local::now().format("%Y-%m-%d").to_string() } else { String::new() },
+            dates: HashMap::new(),
+        }
+    }
+
+    fn date(&mut self, ms: i64) -> &str {
+        self.dates.entry(ms).or_insert_with(|| format_date(ms))
+    }
+}
+
 /// Expands `{n}`, `{n:03}`, `{name}`, `{ext}`, `{date}`, `{created}`, `{today}`; unknown braces are kept literally.
-fn expand_pattern(pattern: &str, n: i64, stem: &str, ext: &str, dates: &Dates) -> String {
-    expand_template(pattern, |tok| match tok {
-        "name" => Some(stem.to_string()),
-        "ext" => Some(ext.trim_start_matches('.').to_string()),
-        "date" => Some(dates.modified.clone()),
-        "created" => Some(dates.created.clone()),
-        "today" => Some(dates.today.clone()),
-        "n" => Some(n.to_string()),
-        t if t.starts_with("n:") => t[2..].parse::<usize>().ok().map(|w| format!("{n:0w$}", w = w.min(32))),
-        _ => None,
-    })
+fn expand_pattern(pattern: &str, n: i64, stem: &str, ext: &str, item: &RenameItem, prepared: &mut Pattern) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(pattern.len() + stem.len() + 16);
+    let mut rest = pattern;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let tok = &after[..close];
+        match tok {
+            "name" => out.push_str(stem),
+            "ext" => out.push_str(ext.trim_start_matches('.')),
+            "date" if prepared.uses_modified => out.push_str(prepared.date(item.modified_ms)),
+            "created" if prepared.uses_created => out.push_str(prepared.date(item.created_ms)),
+            "today" => out.push_str(&prepared.today),
+            "n" => {
+                let _ = write!(out, "{n}");
+            }
+            t if t.starts_with("n:") => match t[2..].parse::<usize>() {
+                Ok(w) => {
+                    let _ = write!(out, "{n:0w$}", w = w.min(32));
+                }
+                Err(_) => {
+                    out.push('{');
+                    out.push_str(tok);
+                    out.push('}');
+                }
+            },
+            _ => {
+                out.push('{');
+                out.push_str(tok);
+                out.push('}');
+            }
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 // CONIN$/CONOUT$ and COM/LPT with a superscript ¹, ² or ³ are device names too, as archive
@@ -378,7 +432,7 @@ fn numbered_groups(replace: &str, groups: usize) -> String {
     out
 }
 
-fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Result<regex::Regex, RenameError>>, numbered: Option<&str>) -> Result<String, RenameError> {
+fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Result<regex::Regex, RenameError>>, numbered: Option<&str>, prepared: &mut Pattern) -> Result<String, RenameError> {
     let (stem, ext) = split_ext(&item.name, item.is_dir);
     let (target, tail): (&str, &str) = if spec.include_ext { (&item.name, "") } else { (stem, ext) };
     let body = match &spec.mode {
@@ -397,14 +451,7 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
         Mode::Pattern { pattern, start, step } => {
             let n = start.saturating_add(step.saturating_mul(idx as i64));
             let name_tok = if spec.include_ext { item.name.as_str() } else { stem };
-            // (a date is formatted only when the pattern uses it)
-            let when = |tok: &str, ms: i64| if pattern.contains(tok) { format_date(ms) } else { String::new() };
-            let dates = Dates {
-                modified: when("{date", item.modified_ms),
-                created: when("{created", item.created_ms),
-                today: when("{today", chrono::Local::now().timestamp_millis()),
-            };
-            expand_pattern(pattern, n, name_tok, ext, &dates)
+            expand_pattern(pattern, n, name_tok, ext, item, prepared)
         }
         Mode::Case(k) => {
             // The extension (when included) is never cased with locale rules: ".AVI" must
@@ -436,11 +483,17 @@ pub fn compute(items: &[RenameItem], spec: &RenameSpec) -> Vec<Result<String, Re
         (Mode::FindReplace { replace, regex: true, .. }, Some(Ok(re))) => Some(numbered_groups(replace, re.captures_len())),
         _ => None,
     };
+    // The pattern's dates are prepared once for the whole compute, not scanned for and
+    // formatted again per item per keystroke; today is also one day for the whole batch.
+    let mut prepared = match &spec.mode {
+        Mode::Pattern { pattern, .. } => Pattern::prepare(pattern),
+        _ => Pattern { uses_modified: false, uses_created: false, today: String::new(), dates: HashMap::new() },
+    };
     let mut out: Vec<Result<String, RenameError>> = items
         .iter()
         .enumerate()
         .map(|(i, it)| {
-            let n = transform(it, i, spec, re.as_ref(), numbered.as_deref())?;
+            let n = transform(it, i, spec, re.as_ref(), numbered.as_deref(), &mut prepared)?;
             // (a name that stays needs no permission: "2026-12-27 12:30.png" is an ordinary one on Linux, and one such file among the
             // selected ones stopped the whole rename)
             if n != it.name {
