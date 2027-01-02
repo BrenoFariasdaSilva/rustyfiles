@@ -371,6 +371,11 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
     // 2. loops: would a rule of the same folder take the result again?
     let mut looping: HashSet<usize> = HashSet::new();
     for c in &cands {
+        // A rule already known to loop is reported once and makes no steps, so its other
+        // files are not cloned and checked again.
+        if looping.contains(&c.rule) {
+            continue;
+        }
         let f = &facts[c.fact];
         let (Ok(Dest::Move(dest)), Some(dest_norm)) = (&c.dest, &c.dest_norm) else { continue };
         if *dest_norm == c.src_norm {
@@ -757,6 +762,17 @@ mod tests {
         let p = run(&[r], &[file(DL, "IMG_1.jpg")], &[]);
         assert_eq!(p.steps.len(), 1);
         assert!(p.loops.is_empty());
+    }
+
+    #[test]
+
+    #[cfg_attr(not(windows), ignore = "Windows paths and APIs; a Unix test comes when the Mac port uses this")]
+    fn a_looping_rule_over_many_files_is_reported_once_and_makes_no_steps() {
+        let r = rule(1, "önek", vec![Condition::Name { op: NameOp::Contains, text: "img".into() }], Action::Rename { template: "Foto_{name}.{ext}".into() });
+        let facts: Vec<FileFact> = (0..1_000).map(|i| file(DL, &format!("IMG_{i}.jpg"))).collect();
+        let p = run(&[r], &facts, &[]);
+        assert!(p.steps.is_empty());
+        assert_eq!(p.loops, [(1, "önek".to_string())]);
     }
 
     #[test]
