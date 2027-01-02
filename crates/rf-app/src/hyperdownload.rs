@@ -520,8 +520,12 @@ pub fn label_of(url: &str) -> String {
 
 /// Whether a text is a link HyperDownload takes (http, https, magnet).
 pub fn is_link(text: &str) -> bool {
-    let t = text.trim().to_ascii_lowercase();
-    (t.starts_with("http://") || t.starts_with("https://") || t.starts_with("magnet:?")) && !t.contains(char::is_whitespace)
+    // Check the first bytes first: pasting a large block of text into a folder must not copy and scan all of it
+    // just to learn it does not start with a link scheme.
+    let t = text.trim();
+    let b = t.as_bytes();
+    let prefix = |p: &str| b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p.as_bytes());
+    (prefix("http://") || prefix("https://") || prefix("magnet:?")) && !t.contains(char::is_whitespace)
 }
 
 /// Downloads `url` into `dir` as a card of the Status Center. When the add-on is missing, says so and offers its page.
@@ -990,6 +994,10 @@ mod tests {
         assert!(is_link(" magnet:?xt=urn:btih:abc&dn=Big+Buck+Bunny "));
         assert!(!is_link("C:\\folder"));
         assert!(!is_link("https://a b"));
+        assert!(is_link("HTTPS://example.com/a.zip"));
+        assert!(is_link("Magnet:?xt=urn:btih:abc"));
+        assert!(!is_link("https://example.com/a b.zip"));
+        assert!(!is_link(&"word ".repeat(20_000)));
         assert_eq!(label_of("https://example.com/files/a.zip?x=1"), "a.zip");
         assert_eq!(label_of("magnet:?xt=urn:btih:abc&dn=Big+Buck+Bunny"), "Big Buck Bunny");
     }
