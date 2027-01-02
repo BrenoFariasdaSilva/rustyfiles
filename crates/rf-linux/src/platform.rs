@@ -2514,7 +2514,7 @@ pub mod fileops {
 }
 
 pub mod foldersize {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::ffi::OsString;
     use std::io::Read;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -2730,6 +2730,8 @@ pub mod foldersize {
     #[derive(Default)]
     struct Inner {
         map: HashMap<PathBuf, CacheEntry>,
+        /// The same entries by insertion order, oldest first, so eviction never scans the map.
+        order: BTreeMap<u64, PathBuf>,
         seq: u64,
     }
 
@@ -2760,9 +2762,27 @@ pub mod foldersize {
             }
         }
 
+        fn put(g: &mut Inner, path: PathBuf, entry: CacheEntry) {
+            let seq = entry.seq;
+            if let Some(old) = g.map.insert(path.clone(), entry) {
+                g.order.remove(&old.seq);
+            }
+            g.order.insert(seq, path);
+        }
+
+        fn remove(g: &mut Inner, path: &Path) -> bool {
+            match g.map.remove(path) {
+                Some(old) => {
+                    g.order.remove(&old.seq);
+                    true
+                }
+                None => false,
+            }
+        }
+
         fn trim(g: &mut Inner, capacity: usize) {
             while g.map.len() > capacity {
-                let Some(oldest) = g.map.iter().min_by_key(|(_, e)| e.seq).map(|(k, _)| k.clone()) else { break };
+                let Some((_, oldest)) = g.order.pop_first() else { break };
                 g.map.remove(&oldest);
             }
         }
@@ -2787,14 +2807,14 @@ pub mod foldersize {
             let Ok(mut g) = self.inner.lock() else { return };
             g.seq += 1;
             let seq = g.seq;
-            g.map.insert(dir.to_path_buf(), CacheEntry { size, seq, provisional: false });
+            Self::put(&mut g, dir.to_path_buf(), CacheEntry { size, seq, provisional: false });
             Self::trim(&mut g, self.capacity);
             drop(g);
             self.mark_dirty();
         }
 
         pub fn invalidate(&self, dir: &Path) {
-            let removed = self.inner.lock().ok().and_then(|mut g| g.map.remove(dir)).is_some();
+            let removed = self.inner.lock().map(|mut g| Self::remove(&mut g, dir)).unwrap_or(false);
             if removed {
                 self.mark_dirty();
             }
@@ -2813,7 +2833,7 @@ pub mod foldersize {
                 let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::new();
                 for dir in dirs {
                     for a in dir.as_ref().ancestors() {
-                        if seen.insert(a) && g.map.remove(a).is_some() {
+                        if seen.insert(a) && Self::remove(&mut g, a) {
                             removed = true;
                         }
                     }
@@ -2828,6 +2848,7 @@ pub mod foldersize {
             if let Ok(mut g) = self.inner.lock() {
                 if !g.map.is_empty() {
                     g.map.clear();
+                    g.order.clear();
                     drop(g);
                     self.mark_dirty();
                 }
@@ -2903,12 +2924,18 @@ pub mod foldersize {
                 let p = PathBuf::from(OsString::from_vec(p.to_vec()));
                 g.seq += 1;
                 let seq = g.seq;
-                g.map.entry(p).and_modify(|e| {
-                    if e.provisional {
-                        e.size = size;
-                        e.seq = seq;
+                match g.map.get(&p).map(|e| (e.seq, e.provisional)) {
+                    Some((old_seq, true)) => {
+                        g.order.remove(&old_seq);
+                        if let Some(e) = g.map.get_mut(&p) {
+                            e.size = size;
+                            e.seq = seq;
+                        }
+                        g.order.insert(seq, p);
                     }
-                }).or_insert(CacheEntry { size, seq, provisional: true });
+                    Some(_) => {}
+                    None => Self::put(&mut g, p, CacheEntry { size, seq, provisional: true }),
+                }
                 loaded += 1;
             }
             Self::trim(&mut g, self.capacity);
@@ -3036,6 +3063,24 @@ pub mod foldersize {
             assert_eq!(d.get(&root), None);
             assert_eq!(d.provisional(&root), Some(s));
             std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn the_cache_evicts_the_oldest_inserted_first() {
+            let c = FolderSizeCache::new(3);
+            for name in ["a", "b", "c", "d"] {
+                c.insert(Path::new(name), FolderSize::default());
+            }
+            assert_eq!(c.last_known(Path::new("a")), None, "the oldest went first");
+            assert!(c.last_known(Path::new("d")).is_some());
+            // measuring b again makes it the newest, so c is next out
+            c.insert(Path::new("b"), FolderSize::default());
+            c.insert(Path::new("e"), FolderSize::default());
+            assert_eq!(c.last_known(Path::new("c")), None);
+            assert!(c.last_known(Path::new("b")).is_some());
+            c.invalidate(Path::new("b"));
+            c.insert(Path::new("f"), FolderSize::default());
+            assert!(c.last_known(Path::new("d")).is_some(), "a forgotten entry leaves no stale order behind");
         }
 
         #[test]
