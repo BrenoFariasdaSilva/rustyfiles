@@ -2888,8 +2888,12 @@ pub mod foldersize {
             };
             let Some(n) = take(4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else { return 0 };
             let Ok(mut g) = self.inner.lock() else { return 0 };
+            // the file holds the newest first (see save_to), so the first entry read is the
+            // newest: it takes the highest sequence number, not the lowest
+            let base = g.seq;
+            g.seq += n as u64;
             let mut loaded = 0;
-            for _ in 0..n {
+            for i in 0..n {
                 let Some(num) = take(32) else { break };
                 let word = |i: usize| u64::from_le_bytes(num[i * 8..i * 8 + 8].try_into().unwrap());
                 let size = FolderSize {
@@ -2901,8 +2905,7 @@ pub mod foldersize {
                 let Some(len) = take(4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else { break };
                 let Some(p) = take(len as usize) else { break };
                 let p = PathBuf::from(OsString::from_vec(p.to_vec()));
-                g.seq += 1;
-                let seq = g.seq;
+                let seq = base + (n - i) as u64;
                 g.map.entry(p).and_modify(|e| {
                     if e.provisional {
                         e.size = size;
@@ -3035,6 +3038,23 @@ pub mod foldersize {
             assert!(d.load_from(&file) >= 1);
             assert_eq!(d.get(&root), None);
             assert_eq!(d.provisional(&root), Some(s));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn loading_the_cache_keeps_its_order() {
+            let root = tree("loadorder");
+            let file = root.join("foldersizes.bin");
+            let c = FolderSizeCache::new(3);
+            for name in ["a", "b", "c"] {
+                c.insert(&root.join(name), FolderSize::default());
+            }
+            c.save_to(&file, 100).unwrap();
+            let d = FolderSizeCache::new(3);
+            assert_eq!(d.load_from(&file), 3);
+            d.insert(&root.join("d"), FolderSize::default());
+            assert_eq!(d.last_known(&root.join("a")), None, "the oldest remembered size went first");
+            assert!(d.last_known(&root.join("c")).is_some(), "the newest remembered size stayed");
             std::fs::remove_dir_all(&root).unwrap();
         }
 
