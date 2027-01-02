@@ -389,6 +389,41 @@ unsafe fn global_bytes(h: HGLOBAL, limit: Option<u64>) -> Vec<u8> {
     }
 }
 
+/// Writes a global block into `file` from the locked block itself, in bounded pieces so progress and cancel are
+/// heard during a large one: the whole block was copied into a new allocation first. `Ok(false)`: cancelled.
+unsafe fn global_write(h: HGLOBAL, limit: Option<u64>, file: &mut std::fs::File, wrote: &mut dyn FnMut(u64), cancel: &AtomicBool) -> anyhow::Result<bool> {
+    unsafe {
+        let len = GlobalSize(h);
+        let len = limit.map_or(len, |l| len.min(usize::try_from(l).unwrap_or(usize::MAX)));
+        let p = GlobalLock(h) as *const u8;
+        if p.is_null() {
+            return Ok(true);
+        }
+        let bytes = std::slice::from_raw_parts(p, len);
+        let mut done = 0usize;
+        let mut result = Ok(true);
+        while done < len {
+            if cancel.load(Ordering::Relaxed) {
+                result = Ok(false);
+                break;
+            }
+            let n = (len - done).min(1 << 20);
+            match file.write_all(&bytes[done..done + n]) {
+                Ok(()) => {
+                    wrote(n as u64);
+                    done += n;
+                }
+                Err(e) => {
+                    result = Err(e.into());
+                    break;
+                }
+            }
+        }
+        let _ = GlobalUnlock(h);
+        result
+    }
+}
+
 /// Pours the contents of item `index` into `file`. `Ok(false)`: cancelled part way.
 fn pour(data: &IDataObject, contents: u16, p: &Planned, file: &mut std::fs::File, buf: &mut Vec<u8>, wrote: &mut dyn FnMut(u64), cancel: &AtomicBool) -> anyhow::Result<bool> {
     let medium = ask(data, contents, p.index as i32, (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0 | TYMED_ISTORAGE.0) as u32).context("the source did not hand the file over")?;
@@ -423,10 +458,7 @@ fn pour(data: &IDataObject, contents: u16, p: &Planned, file: &mut std::fs::File
     }
     if medium.0.tymed == TYMED_HGLOBAL.0 as u32 {
         // SAFETY: the medium says its union holds a global block
-        let bytes = unsafe { global_bytes(medium.0.u.hGlobal, p.size) };
-        file.write_all(&bytes)?;
-        wrote(bytes.len() as u64);
-        return Ok(true);
+        return unsafe { global_write(medium.0.u.hGlobal, p.size, file, wrote, cancel) };
     }
     if medium.0.tymed == TYMED_ISTORAGE.0 as u32 {
         // SAFETY: the medium says its union holds a storage
@@ -703,10 +735,29 @@ fn stream_once(
         }
     }
     if medium.0.tymed == TYMED_HGLOBAL.0 as u32 {
-        // SAFETY: the medium says its union holds a global block
-        let bytes = unsafe { global_bytes(medium.0.u.hGlobal, p.size) };
-        if !bytes.is_empty() && !stop.load(Ordering::Acquire) {
-            let _ = tx.send(StreamEvent::Chunk(bytes));
+        // SAFETY: the medium says its union holds a global block; it is sent in bounded chunks from the
+        // locked block, not copied whole into one allocation first
+        unsafe {
+            let h = medium.0.u.hGlobal;
+            let len = GlobalSize(h);
+            let len = p.size.map_or(len, |l| len.min(usize::try_from(l).unwrap_or(usize::MAX)));
+            let ptr = GlobalLock(h) as *const u8;
+            if !ptr.is_null() {
+                let bytes = std::slice::from_raw_parts(ptr, len);
+                for part in bytes.chunks(STREAM_CHUNK) {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut buf = take_chunk_buf(free_rx);
+                    buf.clear();
+                    buf.extend_from_slice(part);
+                    *sent = true;
+                    if tx.send(StreamEvent::Chunk(buf)).is_err() {
+                        break;
+                    }
+                }
+                let _ = GlobalUnlock(h);
+            }
         }
         return Ok(());
     }
