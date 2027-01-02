@@ -34,6 +34,10 @@ impl ItemId {
     pub fn virtual_item(k: VirtualKind) -> Self {
         ItemId(k.parsing_name())
     }
+    /// The id for a name already lower-cased, as the model's maps keep it.
+    fn from_key(origin: FolderOrigin, key: &str) -> Self {
+        ItemId(format!("{}:{key}", match origin { FolderOrigin::User => "u", FolderOrigin::Public => "p" }))
+    }
     pub fn file(origin: FolderOrigin, name: &str) -> Self {
         match origin {
             FolderOrigin::User => Self::user(name),
@@ -110,8 +114,13 @@ pub struct Visibility {
 }
 
 impl Visibility {
+    /// The file lists' filter with these settings, made once for a whole listing: making it per file cloned the hide-by-name list
+    /// every time, and testing a file built a whole entry for it.
+    fn filter(&self) -> Filter {
+        Filter { show_hidden: self.show_hidden, show_system: self.show_system, dot_hidden: self.dot_hidden, hide_names: self.hide_names.clone(), ..Default::default() }
+    }
     fn accepts(&self, f: &DesktopFile) -> bool {
-        Filter { show_hidden: self.show_hidden, show_system: self.show_system, dot_hidden: self.dot_hidden, hide_names: self.hide_names.clone(), ..Default::default() }.accepts(&f.to_entry())
+        self.filter().accepts_fields(&f.name, f.is_dir, f.attrs)
     }
 }
 
@@ -244,12 +253,14 @@ impl DesktopModel {
                 });
             }
         }
+        let filter = self.vis.filter();
         for (origin, files, other) in [(FolderOrigin::User, &self.user, &self.public), (FolderOrigin::Public, &self.public, &self.user)] {
-            let mut shown: Vec<&DesktopFile> = files.values().filter(|f| self.vis.accepts(f)).collect();
-            shown.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| natural_cmp(&a.name, &b.name)));
-            for f in shown {
+            // the map key is the name lower-cased already: the id and the other folder's lookup use it as it is
+            let mut shown: Vec<(&String, &DesktopFile)> = files.iter().filter(|(_, f)| filter.accepts_fields(&f.name, f.is_dir, f.attrs)).collect();
+            shown.sort_by(|a, b| b.1.is_dir.cmp(&a.1.is_dir).then_with(|| natural_cmp(&a.1.name, &b.1.name)));
+            for (key, f) in shown {
                 out.push(DesktopItem {
-                    id: ItemId::file(origin, &f.name),
+                    id: ItemId::from_key(origin, key),
                     origin: match origin {
                         FolderOrigin::User => Origin::User,
                         FolderOrigin::Public => Origin::Public,
@@ -260,7 +271,7 @@ impl DesktopModel {
                     modified_ms: f.modified_ms,
                     attrs: f.attrs,
                     dimmed: f.attrs & attrs::HIDDEN != 0,
-                    same_name_elsewhere: other.contains_key(&f.name.to_lowercase()),
+                    same_name_elsewhere: other.contains_key(key.as_str()),
                     cloud_placeholder: f.attrs & (attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS) != 0,
                     recycle_full: None,
                 });
@@ -466,12 +477,13 @@ mod tests {
 
     #[test]
     fn visibility_is_the_same_rule_as_the_file_lists() {
-        let samples = [f("a"), hidden("h", 0), hidden("s", attrs::SYSTEM), f(".d"), DesktopFile { attrs: attrs::SYSTEM, ..f("sys") }];
+        let samples = [f("a"), hidden("h", 0), hidden("s", attrs::SYSTEM), f(".d"), DesktopFile { attrs: attrs::SYSTEM, ..f("sys") }, f("x.tmp"), dir("x.tmp")];
         for sh in [false, true] {
             for ss in [false, true] {
                 for dot in [false, true] {
-                    let v = Visibility { show_hidden: sh, show_system: ss, dot_hidden: dot, ..Default::default() };
-                    let flt = Filter { show_hidden: sh, show_system: ss, dot_hidden: dot, ..Default::default() };
+                    let hide = crate::entry::name_patterns("*.tmp");
+                    let v = Visibility { show_hidden: sh, show_system: ss, dot_hidden: dot, hide_names: hide.clone() };
+                    let flt = Filter { show_hidden: sh, show_system: ss, dot_hidden: dot, hide_names: hide, ..Default::default() };
                     for s in &samples {
                         assert_eq!(v.accepts(s), flt.accepts(&s.to_entry()), "{sh} {ss} {dot} {}", s.name);
                     }

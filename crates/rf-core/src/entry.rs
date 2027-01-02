@@ -248,11 +248,27 @@ impl Filter {
             && (self.query.is_empty() || with_query(&self.query, |q| q.accepts(e)))
     }
 
-    fn keeps(&self, e: &Entry, matches_type: impl FnOnce() -> bool) -> bool {
-        if !self.show_hidden && (e.is_hidden() || (self.dot_hidden && e.name.starts_with('.'))) {
+    /// The hidden and system rules, on a name and its attributes alone.
+    fn shown_by_attrs(&self, name: &str, attrs: u32) -> bool {
+        let hidden = attrs & attrs::HIDDEN != 0;
+        if !self.show_hidden && (hidden || (self.dot_hidden && name.starts_with('.'))) {
             return false;
         }
-        if !self.show_system && e.is_system() && e.is_hidden() {
+        if !self.show_system && attrs & attrs::SYSTEM != 0 && hidden {
+            return false;
+        }
+        true
+    }
+
+    /// The parts of the filter that need only a name, whether it is a folder and its attributes: the hidden and system rules and
+    /// the hide-by-name list. The query, the dialog patterns and the picks are not asked. For a list that is not made of entries
+    /// (the desktop's), so it does not have to build one per file to be filtered.
+    pub(crate) fn accepts_fields(&self, name: &str, is_dir: bool, attrs: u32) -> bool {
+        self.shown_by_attrs(name, attrs) && (is_dir || self.hide_names.is_empty() || !matches_folded(&self.hide_names, name))
+    }
+
+    fn keeps(&self, e: &Entry, matches_type: impl FnOnce() -> bool) -> bool {
+        if !self.shown_by_attrs(&e.name, e.attrs) {
             return false;
         }
         // Keep folders in reach and shortcuts that may lead to them (issue 1298).
