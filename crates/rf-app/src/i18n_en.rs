@@ -2936,6 +2936,8 @@ pub const EN: &[(&str, &str)] = &[
     ("rustyfiles Explorer'ın yerine çalışırken Win+V'yi kullandığınız pano programı alır. rustyfiles'ın kendi pano geçmişi açıksa tuş onun olmaya devam eder.", "While rustyfiles runs in place of Explorer, Win+V goes to the clipboard program you use. If rustyfiles' own clipboard history is on, the key stays its own."),
     ("Açıkken Alt+` (Tab'ın üstündeki tuş) yalnızca öndeki uygulamanın pencerelerini gösteren değiştiriciyi açmaz: tuş öndeki programa ve diğer kısayollara gider. Alt+Tab değişmez.", "When on, Alt+` (the key above Tab) does not open the switcher with only the front app's windows: the key goes to the program in front and to other shortcuts. Alt+Tab is not changed."),
     ("Alt+Tab açıkken fareyle üzerine gelinen kart seçilir ve Alt bırakılınca o pencereye geçilir. Kapalıyken fare kartı yalnızca aydınlatır, seçim tuşlarda kalır.", "While Alt+Tab is open, hovering over a card selects it, and releasing Alt switches to that window. When off, hovering only highlights the card and you choose with the keys."),
+    ("Alt+Tab yalnızca bu ekrandaki pencereleri göstersin", "Alt+Tab shows only this screen's windows"),
+    ("Açıkken Alt+Tab yalnızca fare işaretçisinin bulunduğu ekrandaki pencereleri listeler. Alt+` değişmez.", "When on, Alt+Tab lists only the windows on the screen the pointer is on. Alt+` is not changed."),
     ("Değiştiricinin arkasında cam", "Glass behind the switcher"),
     ("Açıkken Alt+Tab paneli sıvı camla açılır. Kapalıyken panel düz ve opak bir zeminle açılır: cam da yok, saydamlık da yok.", "While on, the Alt+Tab panel opens on liquid glass. Off, it opens on a solid opaque panel instead: no glass and no transparency."),
     ("Dock'tan kaldır", "Remove from the dock"),

@@ -1557,6 +1557,16 @@ fn alt_tab_rows() -> Vec<Entry> {
             Control::Switch(|s| s.shell_own_switcher, |s, v| s.shell_own_switcher = v),
         ),
         e(
+            "dock-switcher-this-monitor",
+            "dock_switcher_this_monitor",
+            AltTab,
+            Needs::Switcher,
+            L::Monitor,
+            t!("Alt+Tab yalnızca bu ekrandaki pencereleri göstersin"),
+            Some(t!("Açıkken Alt+Tab yalnızca fare işaretçisinin bulunduğu ekrandaki pencereleri listeler. Alt+` değişmez.")),
+            Control::Switch(|s| s.dock_switcher_this_monitor, |s, v| s.dock_switcher_this_monitor = v),
+        ),
+        e(
             "dock-switcher-hover-selects",
             "dock_switcher_hover_selects",
             AltTab,
@@ -2971,7 +2981,7 @@ mod tests {
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_search_history", "dock_search_home", "dock_weather_city", "dock_weather_colors"]);
         assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_click_next_window", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step", "dock_scroll_volume_anywhere"]);
-        assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave"]);
+        assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_this_monitor", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
         assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_wide", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_hide_bell", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_volume_bar", "dock_network_brightness", "dock_clock_clips", "dock_show_desktop", "dock_language_hint"]);

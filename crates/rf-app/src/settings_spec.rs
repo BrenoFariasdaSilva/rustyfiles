@@ -543,6 +543,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_language_hint", Some(DockTray), Top),
     // 1.3 dock/alttab
     p("shell_own_switcher", Some(DockAltTab), Hero),
+    p("dock_switcher_this_monitor", Some(DockAltTab), Top),
     p("dock_switcher_hover_selects", Some(DockAltTab), Top),
     p("dock_switcher_glass", Some(DockAltTab), Top),
     p("dock_switcher_leave_grave", Some(DockAltTab), Top),
