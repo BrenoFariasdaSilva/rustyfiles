@@ -229,6 +229,8 @@ pub struct NavTree {
     /// Several nodes can stand for one folder (the profile folder is a root and also lies under its drive).
     index: HashMap<String, Vec<NodeId>>,
     rows: Vec<Row>,
+    /// The walk's stack, kept between rebuilds so expanding a branch does not allocate it again.
+    stack: Vec<(NodeId, u16)>,
     filter: TreeFilter,
     next_gen: u32,
     expand_seq: u64,
@@ -463,8 +465,21 @@ impl NavTree {
     }
 
     fn rebuild(&mut self) {
-        let mut rows = Vec::with_capacity(self.rows.len().max(64));
-        let mut stack: Vec<(NodeId, u16)> = self.roots.iter().rev().map(|&r| (r, 0)).collect();
+        // only the entries the old rows set are cleared: the rest already say "no row", however many dead nodes there are
+        for r in &self.rows {
+            if r.kind == RowKind::Node && (r.id as usize) < self.row_of.len() {
+                self.row_of[r.id as usize] = u32::MAX;
+            }
+        }
+        if self.row_of.len() < self.nodes.len() {
+            self.row_of.resize(self.nodes.len(), u32::MAX);
+        }
+        // the row list and the walk's stack are refilled, not allocated again on every expand, collapse and watcher update
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.clear();
+        let mut stack = std::mem::take(&mut self.stack);
+        stack.clear();
+        stack.extend(self.roots.iter().rev().map(|&r| (r, 0)));
         while let Some((id, depth)) = stack.pop() {
             rows.push(Row { id, depth, kind: RowKind::Node });
             let n = &self.nodes[id as usize];
@@ -481,14 +496,13 @@ impl NavTree {
                 }
             }
         }
-        self.row_of.clear();
-        self.row_of.resize(self.nodes.len(), u32::MAX);
         for (i, r) in rows.iter().enumerate() {
             if r.kind == RowKind::Node {
                 self.row_of[r.id as usize] = i as u32;
             }
         }
         self.rows = rows;
+        self.stack = stack;
         if let Some(c) = self.cursor
             && !self.live(c)
         {
@@ -885,7 +899,9 @@ impl NavTree {
             self.repath_below(id);
         }
         let n = &mut self.nodes[id as usize];
-        n.label = it.label.clone();
+        if n.label != it.label {
+            n.label = it.label.clone();
+        }
         n.hidden = it.hidden;
         n.system = it.system;
         n.own_icon = it.own_icon;
@@ -936,13 +952,15 @@ impl NavTree {
         let parent_key = self.nodes[id as usize].key.clone();
         let mut by_name: HashMap<String, NodeId> = old.iter().map(|&c| (name_in(&parent_key, &self.nodes[c as usize].name), c)).collect();
         let mut kids = Vec::with_capacity(items.len());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(items.len());
         for it in &items {
             let lk = name_in(&parent_key, &it.name);
-            if !seen.insert(lk.clone()) {
+            if seen.contains(&lk) {
                 continue;
             }
-            match by_name.remove(&lk) {
+            let old_child = by_name.remove(&lk);
+            seen.insert(lk);
+            match old_child {
                 Some(c) => {
                     self.apply_item(c, it);
                     kids.push(c);
