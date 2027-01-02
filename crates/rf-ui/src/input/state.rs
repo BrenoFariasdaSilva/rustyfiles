@@ -566,7 +566,7 @@ mod tests {
     #[test]
     fn the_kept_utf16_length_follows_every_text_change() {
         let mut v = Value { text: "a😀b".into(), ..Default::default() };
-        assert_eq!((v.utf16_len(), v.is_ascii(), v.utf16_at(5), v.bytes_range(4..4)), (4, false, 3, 5..5));
+        assert_eq!((v.utf16_len(), v.is_ascii(), v.utf16_at(5), v.bytes_range(4..4)), (4, false, 3, 6..6));
         v.replace(0..6, "hello");
         assert_eq!((v.utf16_len(), v.is_ascii(), v.utf16_at(99), v.bytes_range(99..99)), (5, true, 5, 5..5));
         v.set_text("猫".into());
