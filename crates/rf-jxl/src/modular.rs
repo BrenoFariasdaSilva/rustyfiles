@@ -187,14 +187,35 @@ pub fn encode_channels(chans: &[Chan], stream: u32, tree: &Tree, out: &mut Vec<T
     }
 }
 
-/// One channel that is coded with a single leaf of the tree (the gradient predictor, one distribution), without the
-/// work of evaluating the tree for every pixel.
-pub fn encode_gradient(ch: &Chan, pred: u8, id: u32, out: &mut Vec<Token>) {
+/// The alpha channel of `rgba` (4 bytes a pixel, `img_w` pixels a row), the rectangle at `x0, y0` of `w` by `h`,
+/// coded with a single leaf (the gradient predictor, one distribution) but read from the bytes: building an i32 plane of it first
+/// was 4 bytes a pixel written and read back for nothing.
+pub fn encode_alpha_gradient(rgba: &[u8], img_w: usize, x0: usize, y0: usize, w: usize, h: usize, pred: u8, id: u32, out: &mut Vec<Token>) {
     assert_eq!(pred, PRED_GRADIENT);
-    let (w, h) = (ch.w, ch.h);
     out.reserve(w * h);
     for y in 0..h {
-        gradient_row(&ch.data, w, y, id, out);
+        let row = &rgba[((y0 + y) * img_w + x0) * 4..((y0 + y) * img_w + x0 + w) * 4];
+        if y == 0 {
+            let mut left = 0;
+            for p in row.chunks_exact(4) {
+                let v = p[3] as i32;
+                out.push(Token { ctx: id, val: pack_signed(v.wrapping_sub(left)) });
+                left = v;
+            }
+            continue;
+        }
+        let top = &rgba[((y0 + y - 1) * img_w + x0) * 4..((y0 + y - 1) * img_w + x0 + w) * 4];
+        let mut left = row[3] as i32;
+        let mut topleft = top[3] as i32;
+        out.push(Token { ctx: id, val: pack_signed(left.wrapping_sub(topleft)) });
+        for x in 1..w {
+            let v = row[x * 4 + 3] as i32;
+            let t = top[x * 4 + 3] as i32;
+            let guess = clamped_gradient(left, t, topleft);
+            out.push(Token { ctx: id, val: pack_signed(v.wrapping_sub(guess)) });
+            left = v;
+            topleft = t;
+        }
     }
 }
 
