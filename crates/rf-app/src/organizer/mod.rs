@@ -274,18 +274,24 @@ pub fn protected() -> ProtectedPaths {
 /// the path really leads to (a junction or symbolic link, a `subst` drive, 8.3 short names such as
 /// `C:\PROGRA~1`), which the text alone would not give away.
 pub fn refusal(protected: &ProtectedPaths, folder: &Path, subfolders: bool) -> Option<rf_core::organize::Refusal> {
+    refusal_with_real(protected, &real_places(protected), folder, subfolders)
+}
+
+/// [`refusal`] with the protected places' real paths already resolved: a page or plan checking many rules
+/// resolves them once, not once per rule per frame. The folder itself is still resolved on every check.
+pub fn refusal_with_real(protected: &ProtectedPaths, real_protected: &ProtectedPaths, folder: &Path, subfolders: bool) -> Option<rf_core::organize::Refusal> {
     protected.refuse(folder, subfolders).or_else(|| {
         let real = std::fs::canonicalize(folder).ok()?;
         // The real path is compared with the protected places as they are written AND as their own real paths: a protected place can
         // be written in another spelling than the one the system resolves to (a short 8.3 name such as C:\Users\RUNNER~1, which is
         // what %TEMP% holds on some machines; a place that is itself reached through a link), and then the two texts never meet.
-        protected.refuse(&real, subfolders).or_else(|| real_places(protected).refuse(&real, subfolders))
+        protected.refuse(&real, subfolders).or_else(|| real_protected.refuse(&real, subfolders))
     })
 }
 
 /// The protected places with every path replaced by the real path the system resolves it to (a place that cannot be resolved, for
 /// example because it does not exist, stays as it is written).
-fn real_places(p: &ProtectedPaths) -> ProtectedPaths {
+pub fn real_places(p: &ProtectedPaths) -> ProtectedPaths {
     let real = |x: &PathBuf| std::fs::canonicalize(x).unwrap_or_else(|_| x.clone());
     ProtectedPaths {
         windows: p.windows.as_ref().map(real),
@@ -320,16 +326,17 @@ pub fn make_plan(rules: &[Rule], source: &Source, skip: &std::collections::HashS
     // like the others the engine refuses.
     let mut rules: Vec<Rule> = rules.to_vec();
     let mut resolved: Vec<(u32, String, rf_core::organize::Unusable)> = Vec::new();
+    let real_protected = real_places(protected);
     for r in rules.iter_mut().filter(|r| r.enabled) {
         if protected.refuse(&r.folder, r.subfolders).is_none()
-            && let Some(why) = refusal(protected, &r.folder, r.subfolders)
+            && let Some(why) = refusal_with_real(protected, &real_protected, &r.folder, r.subfolders)
         {
             resolved.push((r.id, r.name.clone(), rf_core::organize::Unusable::Refused(why)));
             r.enabled = false;
         }
     }
     let mut facts: Vec<FileFact> = match source {
-        Source::Scan { root, subfolders } if refusal(protected, root, *subfolders).is_none() => rf_win::organize::scan(root, *subfolders, classify, protected, cancelled),
+        Source::Scan { root, subfolders } if refusal_with_real(protected, &real_protected, root, *subfolders).is_none() => rf_win::organize::scan(root, *subfolders, classify, protected, cancelled),
         Source::Scan { .. } => Vec::new(),
         Source::Paths(paths) => rf_win::organize::facts_for_paths(paths, classify),
     };
