@@ -448,6 +448,10 @@ fn newest_downloads(mut out: Vec<Recent>, limit: usize, filter: &RecentFilter) -
 
 /// How many entries of one folder are looked at, at most (a Downloads folder of thousands of files must not slow Home down).
 const DOWNLOADS_LOOKED_AT: usize = 2000;
+/// How many entries the folders one level down may hold between them before Home stops looking:
+/// one shared budget, where each folder once had a cap of its own and two thousand changed
+/// folders could ask about four million files between them.
+const DOWNLOADS_FOLDER_BUDGET: usize = 20_000;
 
 /// The files made in `dir` since `since` (ms), and in its folders ONE level down whose contents changed since then.
 ///
@@ -459,21 +463,37 @@ fn arrived_in(dir: &std::path::Path, since: i64) -> Vec<Recent> {
     let Ok(rd) = std::fs::read_dir(dir) else { return out };
     let mut folders = Vec::new();
     for e in rd.flatten().take(DOWNLOADS_LOOKED_AT) {
-        let Ok(meta) = e.metadata() else { continue };
-        if meta.is_dir() {
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() {
             // (a link or a junction is not followed: it can lead anywhere)
-            if !meta.file_type().is_symlink() && meta.modified().is_ok_and(|t| ms_of(t) >= since) {
+            if !kind.is_symlink() && e.metadata().is_ok_and(|m| m.modified().is_ok_and(|t| ms_of(t) >= since)) {
                 folders.push(e.path());
             }
             continue;
         }
+        // a download still being written is turned away by its name, before its metadata is asked for
+        if still_downloading(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else { continue };
         if let Some(r) = arrived_file(&e, &meta, since) {
             out.push(r);
         }
     }
+    // one budget for all the folders together: the cap is there so a big Downloads folder does
+    // not slow Home down, and a cap per folder let two thousand changed folders ask about
+    // four million files between them
+    let mut looked_at = 0;
     for folder in folders {
+        if looked_at >= DOWNLOADS_FOLDER_BUDGET {
+            break;
+        }
         let Ok(rd) = std::fs::read_dir(&folder) else { continue };
-        for e in rd.flatten().take(DOWNLOADS_LOOKED_AT) {
+        for e in rd.flatten().take(DOWNLOADS_FOLDER_BUDGET - looked_at) {
+            looked_at += 1;
+            if still_downloading(&e.file_name().to_string_lossy()) {
+                continue;
+            }
             let Ok(meta) = e.metadata() else { continue };
             if !meta.is_dir()
                 && let Some(r) = arrived_file(&e, &meta, since)
