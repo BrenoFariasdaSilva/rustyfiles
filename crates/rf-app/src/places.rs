@@ -47,11 +47,17 @@ pub fn set_drive_place_icon(path: std::path::PathBuf, key: &'static str, cx: &mu
 /// The names pinned folders are shown with: a name two or more of them share gets its parent folder after it ("work (Clients)",
 /// "work (Projects)"), so that each says where it is (a Discord report: two pins named "work" could not be told apart).
 pub fn pin_labels(pins: &[(String, &std::path::Path)]) -> Vec<String> {
+    // how many pins share each title, counted once: asking per pin made building the sidebar
+    // quadratic in the pins, and the parent name was worked out for pins that never show it
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (title, _) in pins {
+        *counts.entry(title).or_default() += 1;
+    }
     pins.iter()
         .map(|(title, path)| {
-            let shared = pins.iter().filter(|(t, _)| t == title).count() > 1;
-            let parent = path.parent().and_then(|p| rf_core::history::address_name(p).or_else(|| Some(p.file_name()?.to_string_lossy().into_owned())));
-            match parent.filter(|_| shared) {
+            let shared = counts.get(title.as_str()).is_some_and(|n| *n > 1);
+            let parent = shared.then(|| path.parent()).flatten().and_then(|p| rf_core::history::address_name(p).or_else(|| Some(p.file_name()?.to_string_lossy().into_owned())));
+            match parent {
                 Some(parent) => format!("{title} ({parent})"),
                 None => title.clone(),
             }
