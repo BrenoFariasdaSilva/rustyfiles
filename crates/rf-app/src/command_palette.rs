@@ -634,7 +634,7 @@ mod tests {
         [r"D:\Projeler\rustyfiles", r"C:\Users\me\Downloads", r"C:\Windows"]
             .iter()
             .enumerate()
-            .map(|(i, p)| Visit { path: PathBuf::from(p), last_ms: 10 - i as i64, count: 1 })
+            .map(|(i, p)| Visit::new(PathBuf::from(p), 10 - i as i64, 1))
             .collect()
     }
 
