@@ -5,7 +5,7 @@
 //! and value units as Windows so settings, sorting, grouping, and the built-in Duration column work
 //! identically across platforms without adding any dependencies.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -323,7 +323,20 @@ fn read_xdg_comment(path: &Path) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Owner names by uid, asked once each: a folder of 10,000 files with one owner was 10,000
+/// system lookups. A renamed account keeps its old name here until the app restarts.
+static OWNER_NAMES: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+
 fn owner_name(uid: u32) -> Option<String> {
+    if let Some(name) = OWNER_NAMES.lock().as_ref().and_then(|names| names.get(&uid)) {
+        return Some(name.clone());
+    }
+    let name = owner_name_uncached(uid)?;
+    OWNER_NAMES.lock().get_or_insert_with(HashMap::new).insert(uid, name.clone());
+    Some(name)
+}
+
+fn owner_name_uncached(uid: u32) -> Option<String> {
     let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut buf = vec![0u8; 1024];
     let mut result: *mut libc::passwd = std::ptr::null_mut();
