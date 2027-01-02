@@ -2193,6 +2193,22 @@ pub mod fileinfo {
     /// Read-only is the write permission of a file; Hidden, System and Archive cannot be kept here (see `fileattrs`).
     pub fn set_attrs(path: &Path, set: u32, clear: u32) -> std::io::Result<()> { crate::fileattrs::set(path, set, clear) }
     pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> bool) -> std::io::Result<usize> { crate::fileattrs::set_tree(dir, set, clear, cancel) }
+    /// The two dates Properties can change (issue 1301). `None`: that one is left as it is.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Dates {
+        pub created: Option<std::time::SystemTime>,
+        pub modified: Option<std::time::SystemTime>,
+    }
+    /// Only the modified date: Linux has no call that changes when a file was created.
+    pub fn set_dates(path: &Path, dates: Dates) -> std::io::Result<Dates> {
+        let mut was = Dates::default();
+        if let Some(t) = dates.modified {
+            let file = std::fs::File::open(path)?;
+            was.modified = Some(file.metadata()?.modified()?);
+            file.set_times(std::fs::FileTimes::new().set_modified(t))?;
+        }
+        Ok(was)
+    }
     pub fn set_compressed(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn volume_caps(_path: &Path) -> (bool, bool) { (false, false) }

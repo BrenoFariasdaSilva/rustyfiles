@@ -27,7 +27,7 @@ use gpui::*;
 use rf_core::{Entry, EntryKind, format};
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::compat::Compat;
-use rf_win::fileinfo::{ARCHIVE, COMPRESSED, ENCRYPTED, Info, NOT_INDEXED};
+use rf_win::fileinfo::{ARCHIVE, COMPRESSED, Dates, ENCRYPTED, Info, NOT_INDEXED};
 
 use crate::image_cache::ImageCache;
 use crate::preview::group;
@@ -316,7 +316,34 @@ struct Totals {
     /// None before the first file; Some(Some(ext)) while every selected file has `ext`
     /// ("" = none); Some(None) once they differ.
     same_ext: Option<Option<String>>,
+    /// When the selected items were created and modified, in the same way: `Some(None)` once they differ.
+    dates: [Option<Option<i64>>; 2],
     done: bool,
+}
+
+/// How a date is typed: the same everywhere, as "01/02" is another day in another country.
+const DATE_TYPED: &str = "%Y-%m-%d %H:%M:%S";
+
+/// A file's date as it is typed. "" for one that is not kept.
+fn date_text(ms: i64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&chrono::Local).format(DATE_TYPED).to_string()).unwrap_or_default()
+}
+
+/// The date typed, in this PC's time zone; the seconds may be left out. `None` for what is no date, an hour the clocks jumped over and
+/// a year Windows cannot keep.
+fn date_typed(text: &str) -> Option<std::time::SystemTime> {
+    use chrono::{Datelike as _, TimeZone as _};
+    let text = text.trim();
+    let at = [DATE_TYPED, "%Y-%m-%d %H:%M"].iter().find_map(|f| chrono::NaiveDateTime::parse_from_str(text, f).ok())?;
+    if !(1602..=9999).contains(&at.year()) {
+        return None;
+    }
+    let at = chrono::Local.from_local_datetime(&at).earliest()?.timestamp();
+    let off = std::time::Duration::from_secs(at.unsigned_abs());
+    if at < 0 { std::time::UNIX_EPOCH.checked_sub(off) } else { std::time::UNIX_EPOCH.checked_add(off) }
 }
 
 /// A checkbox over one attribute bit: None = mixed across the selection; `was` = on load.
@@ -470,6 +497,10 @@ pub struct PropsView {
     media: Vec<(&'static str, String)>,
     name: Option<Entity<InputState>>,
     attrs: Attrs,
+    /// The created and the modified date while they are typed, each with the text it began with.
+    dates: [Option<(Entity<InputState>, String)>; 2],
+    /// The dates this window has given the items: a total still being counted read the ones before.
+    dates_set: Dates,
     /// The volume can compress / encrypt (Advanced attributes shows those only then).
     caps: (bool, bool),
     advanced_open: bool,
@@ -628,6 +659,8 @@ impl PropsView {
             media: Vec::new(),
             name,
             attrs: Attrs::default(),
+            dates: [None, None],
+            dates_set: Dates::default(),
             caps: (false, false),
             advanced_open: false,
             recurse: false,
@@ -817,6 +850,9 @@ impl PropsView {
                         continue;
                     };
                     merge_attrs(&mut acc, info.attrs, i == 0);
+                    for (all, ms) in t.dates.iter_mut().zip([info.created_ms, info.modified_ms]) {
+                        *all = Some(all.unwrap_or(Some(ms)).filter(|first| *first == ms));
+                    }
                     if info.is_dir {
                         t.sel_dirs += 1;
                         t.dirs += 1;
@@ -859,6 +895,7 @@ impl PropsView {
                 let ok = this
                     .update(cx, |v, cx| {
                         v.totals = Some(t);
+                        v.show_dates_set();
                         v.blocked = blocked;
                         if read_attrs && (first || done) {
                             v.attrs = attrs_from(acc);
@@ -1017,10 +1054,72 @@ impl PropsView {
         }
     }
 
+    /// The dates typed, when different from the ones there were. An error: one of them is no date.
+    fn dates_now(&self, cx: &App) -> Result<Dates, ()> {
+        let typed = |ix: usize| -> Result<Option<std::time::SystemTime>, ()> {
+            let Some((input, was)) = &self.dates[ix] else { return Ok(None) };
+            let text = input.read(cx).value();
+            let text = text.trim();
+            if text.is_empty() || text == was { Ok(None) } else { date_typed(text).map(Some).ok_or(()) }
+        };
+        Ok(Dates { created: typed(0)?, modified: typed(1)? })
+    }
+
+    /// A date's "Change…": the row becomes a text box.
+    fn edit_date(&mut self, ix: usize, ms: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let text = date_text(ms);
+        let input = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("2026-12-31 14:30");
+            i.set_value(text.clone(), window, cx);
+            i
+        });
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.dates[ix] = Some((input, text));
+        cx.notify();
+    }
+
+    /// The created, modified and accessed dates; the first two can be changed (issue 1301).
+    fn render_dates(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // (an archive keeps some of the three times or none, and a Linux file system may keep no creation time: the ones that
+        // are not kept are left out, not shown empty; only 0 is "no time", a negative one is before 1970)
+        let kept = |ms: i64| (ms != 0).then_some(Some(ms));
+        let [created, modified, accessed] = match (&self.info, &self.totals) {
+            (Some(Ok(i)), _) => [i.created_ms, i.modified_ms, i.accessed_ms].map(kept),
+            // (several items: the date they share, or that they have several)
+            (None, Some(t)) => [t.dates[0], t.dates[1], None],
+            _ => return None,
+        };
+        let in_archive = self.in_archive();
+        // (nothing changes a file inside an archive in its place, and Linux has no call for the created date)
+        let dated = |ix: usize, id: &'static str, label: &'static str, ms: Option<Option<i64>>| {
+            if let Some((input, _)) = &self.dates[ix] {
+                return Some(field_row(p, label, input));
+            }
+            let ms = ms?;
+            let text = ms.map_or_else(|| t!("Birden çok tarih").to_string(), format::datetime_full);
+            if in_archive || (ix == 0 && cfg!(target_os = "linux")) {
+                return Some(row(p, label, text));
+            }
+            let change = link_button(p, id, L::CalendarClock, t!("Değiştir…")).on_click(cx.listener(move |v, _, window, cx| v.edit_date(ix, ms.unwrap_or(0), window, cx)));
+            Some(row_with(p, label, text, change.into_any_element()))
+        };
+        let rows: Vec<AnyElement> = [
+            dated(0, "change-created", t!("Oluşturulma"), created),
+            dated(1, "change-modified", t!("Değiştirilme"), modified),
+            accessed.flatten().map(|ms| row(p, t!("Erişim"), format::datetime_full(ms))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!rows.is_empty()).then(|| card(p, rows))
+    }
+
     /// An edit that writes the file itself or something stored in it.
     fn file_dirty(&self, cx: &App) -> bool {
         self.renamed_to(cx).is_some()
             || self.attrs.changed()
+            || self.dates_now(cx) != Ok(Dates::default())
             || (self.blocked && self.unblock)
             || self.link_now(cx) != self.link_loaded
             || self.url_now(cx).is_some()
@@ -1061,6 +1160,11 @@ impl PropsView {
                 return;
             }
         }
+        let Ok(dates) = self.dates_now(cx) else {
+            self.error = Some(t!("Tarihi şöyle yazın: 2026-12-31 14:30").into());
+            cx.notify();
+            return;
+        };
         // attribute bits to set / clear, compression and encryption to switch
         let a = self.attrs;
         let (mut set, mut clear) = (0u32, 0u32);
@@ -1201,6 +1305,20 @@ impl PropsView {
             if let Some((_, tags)) = &folder_tags_edit {
                 rf_win::folder_custom::set_folder_tags(&paths[0], tags).map_err(|e| named(&paths[0], &format!("{e:#}")))?;
             }
+            // (after everything that writes into the file and gives it a new modified date)
+            if dates != Dates::default() {
+                let mut done = Vec::new();
+                let set = paths.iter().try_for_each(|p| {
+                    let was = rf_win::fileinfo::set_dates(p, dates).map_err(|e| named(p, &e))?;
+                    done.push((p.clone(), was, dates));
+                    Ok::<_, String>(())
+                });
+                // (also when one of them failed: the ones before it have their new dates)
+                if !done.is_empty() {
+                    crate::undo::push(crate::undo::UndoOp::Dated { items: done });
+                }
+                set?;
+            }
             let mut renamed = None;
             if let Some(n) = new_name {
                 let from = paths[0].clone();
@@ -1240,6 +1358,9 @@ impl PropsView {
                         }
                         v.paths = paths;
                         v.attrs.commit();
+                        v.dates = [None, None];
+                        v.dates_set = Dates { created: dates.created.or(v.dates_set.created), modified: dates.modified.or(v.dates_set.modified) };
+                        v.show_dates_set();
                         v.recurse = false;
                         if v.unblock {
                             (v.blocked, v.unblock) = (false, false);
@@ -1275,6 +1396,19 @@ impl PropsView {
             });
         })
         .detach();
+    }
+
+    fn show_dates_set(&mut self) {
+        for (ix, at) in [self.dates_set.created, self.dates_set.modified].into_iter().enumerate() {
+            let Some(at) = at else { continue };
+            let ms = chrono::DateTime::<chrono::Utc>::from(at).timestamp_millis();
+            if let Some(Ok(i)) = &mut self.info {
+                *(if ix == 0 { &mut i.created_ms } else { &mut i.modified_ms }) = ms;
+            }
+            if let Some(t) = &mut self.totals {
+                t.dates[ix] = Some(Some(ms));
+            }
+        }
     }
 
     /// Items inside an archive: Windows has no file to show (issue 1271), so its Properties link is not offered.
@@ -1524,18 +1658,7 @@ impl PropsView {
         }
         out.push(card(p, card1));
 
-        if let Some(Ok(i)) = &self.info {
-            // (an archive keeps some of the three times or none, and a Linux file system may keep no creation time: the ones that
-            // are not kept are left out, not shown empty; only 0 is "no time", a negative one is before 1970)
-            let times: Vec<AnyElement> = [(t!("Oluşturulma"), i.created_ms), (t!("Değiştirilme"), i.modified_ms), (t!("Erişim"), i.accessed_ms)]
-                .into_iter()
-                .filter(|(_, ms)| *ms != 0)
-                .map(|(label, ms)| row(p, label, format::datetime_full(ms)))
-                .collect();
-            if !times.is_empty() {
-                out.push(card(p, times));
-            }
-        }
+        out.extend(self.render_dates(p, cx));
 
         // (the attributes of an item inside an archive cannot be set: there is no file to set them on)
         if !self.in_archive() {
@@ -2558,6 +2681,19 @@ fn row_with(p: &Palette, k: &'static str, v: String, action: AnyElement) -> AnyE
         .into_any_element()
 }
 
+/// A row whose value is a text box.
+fn field_row(p: &Palette, k: &'static str, input: &Entity<InputState>) -> AnyElement {
+    h_flex()
+        .w_full()
+        .gap_3()
+        .items_center()
+        .py(px(4.))
+        .text_sm()
+        .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child(k))
+        .child(text_field(p, input))
+        .into_any_element()
+}
+
 fn section(p: &Palette, title: &'static str) -> AnyElement {
     div().pt_1().pb(px(2.)).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(title).into_any_element()
 }
@@ -2884,9 +3020,22 @@ impl Render for PropsView {
 #[cfg(test)]
 mod tests {
     use super::{
-        ARCHIVE, AtomicBool, Lock, NOT_INDEXED, Path, READONLY, admin_box, admin_click, attrs_from, breakable, is_pe, is_root, merge_attrs, signable,
-        title_bar_content_width, unbreakable, walk,
+        ARCHIVE, AtomicBool, Lock, NOT_INDEXED, Path, READONLY, admin_box, admin_click, attrs_from, breakable, date_text, date_typed, is_pe, is_root,
+        merge_attrs, signable, title_bar_content_width, unbreakable, walk,
     };
+
+    #[test]
+    fn a_date_reads_back_as_it_was_typed_and_nonsense_is_no_date() {
+        let ms = |text: &str| date_typed(text).map(|t| chrono::DateTime::<chrono::Utc>::from(t).timestamp_millis());
+        for text in ["2026-12-31 14:30:05", "1965-07-02 08:00:00"] {
+            assert_eq!(date_text(ms(text).unwrap()), text);
+        }
+        assert_eq!(date_text(ms(" 2026-12-31 14:30 ").unwrap()), "2026-12-31 14:30:00");
+        assert_eq!(date_text(0), "", "a date that is not kept");
+        for text in ["", "2026-12-31", "31.12.2026 14:30", "2026-02-30 10:00", "2026-12-31 25:00", "1500-01-01 00:00", "26-01-01 00:00", "tomorrow"] {
+            assert_eq!(date_typed(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn a_copied_location_keeps_the_text_a_terminal_can_open() {
