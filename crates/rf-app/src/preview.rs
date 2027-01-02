@@ -140,6 +140,10 @@ pub struct Preview {
     /// With the "Office files read by rustyfiles" setting (`preview_office_reader`) a chosen kind is read here, marked or not: then
     /// `Some(true)` means "read here" and `downloaded` tells the two apart, for the line over the text.
     internet: Option<(PathBuf, Option<bool>)>,
+    /// The target is an Illustrator file of which only the small picture saved in it can be shown (read off the UI thread): a line
+    /// under the picture says so, whether Adobe's preview handler shows that picture or we do.
+    small_only: bool,
+    _small_only_task: Option<Task<()>>,
     /// The Office file of `internet` that Windows marked as downloaded from the internet (the line over its text says why Office's
     /// preview is not shown; a file read here because of the setting has no such line).
     downloaded: Option<PathBuf>,
@@ -547,6 +551,16 @@ fn downloaded_note(p: &Palette) -> AnyElement {
         .text_xs()
         .text_color(p.text_secondary)
         .child(t!("İnternetten indirildiği için Office önizleme göstermiyor; metnini rustyfiles okudu."))
+        .into_any_element()
+}
+
+/// The line under the picture of an Illustrator file that has no artwork in it which another program could draw.
+fn small_only_note(p: &Palette) -> AnyElement {
+    div()
+        .w_full()
+        .text_xs()
+        .text_color(p.text_secondary)
+        .child(t!("Illustrator bu dosyayı PDF içeriği olmadan kaydetti; yalnızca içindeki küçük resim gösterilebiliyor."))
         .into_any_element()
 }
 
@@ -988,6 +1002,8 @@ impl Preview {
             images,
             _task: None,
             internet: None,
+            small_only: false,
+            _small_only_task: None,
             downloaded: None,
             _internet_task: None,
             handlers: Default::default(),
@@ -2249,6 +2265,26 @@ impl Preview {
         // by the path alone (no disk access on the UI thread): a parent named like an archive
         let in_archive = self.target.as_ref().is_some_and(|(path, _)| path.ancestors().skip(1).any(|a| a.as_os_str().len() > 3 && crate::archive_view::is_browsable(a)));
         self.in_archive = in_archive;
+        self.small_only = false;
+        self._small_only_task = None;
+        if let Some((path, e)) = &self.target
+            && e.ext.eq_ignore_ascii_case("ai")
+            && !e.is_dir()
+            && !e.is_cloud_placeholder()
+            && !in_archive
+        {
+            let p = path.clone();
+            let work = cx.background_spawn(async move { rf_win::design::has_only_small_picture(&p) });
+            // (a new selection drops the task)
+            self._small_only_task = Some(cx.spawn(async move |this, cx| {
+                if work.await {
+                    let _ = this.update(cx, |v, cx| {
+                        v.small_only = true;
+                        cx.notify();
+                    });
+                }
+            }));
+        }
         self.internet = None;
         self.downloaded = None;
         self._internet_task = None;
@@ -3234,6 +3270,7 @@ impl Preview {
                 c.children(self.histogram.as_ref().and_then(|h| h.chart(&p)))
             })
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
+            .when(self.small_only, |c| c.child(small_only_note(&p)))
             .child(
                 div()
                     .text_sm()
