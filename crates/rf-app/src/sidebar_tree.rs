@@ -1110,12 +1110,12 @@ impl SidebarTree {
         {
             cx.stop_propagation();
             let now = self.now();
-            let items: Vec<(NodeId, String)> = self
+            let items: Vec<(NodeId, &str)> = self
                 .model
                 .rows()
                 .iter()
                 .filter(|r| r.kind == rf_core::navtree::RowKind::Node && (self.pin.is_none() || r.depth > 0))
-                .map(|r| (r.id, self.model.info(r, now).label.to_string()))
+                .map(|r| (r.id, self.model.info(r, now).label))
                 .collect();
             let cursor = self.model.cursor_row().and_then(|i| self.model.rows().get(i)).map(|r| r.id);
             if let Some(id) = self.typed.key(ch, now, &items, cursor.as_ref()) {
