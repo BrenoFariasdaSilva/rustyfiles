@@ -4348,8 +4348,23 @@ impl Settings {
     /// Only `dismissed_update` and the update channel, for the first thing `main` does (`installer::startup`): it needs those two, and
     /// reading them through [`Settings::load_readonly`] cost a full parse of the file before the second launch even forwarded.
     pub fn update_choices_only() -> (Option<String>, UpdateChannel) {
-        let read = || -> Option<toml::Table> { toml::from_str(rf_core::read_config(&path()?).ok()?.trim_start_matches('\u{feff}')).ok() };
-        Self::update_choices(&read().unwrap_or_default())
+        let read = || Self::update_choices_text(rf_core::read_config(&path()?).ok()?.trim_start_matches('\u{feff}'));
+        read().unwrap_or_default()
+    }
+
+    /// The two choices in a settings file's text, without building a value for every other key in it:
+    /// only these three are taken out of the parse, the rest is read past. A file that is not TOML at
+    /// all gives the defaults, as the whole-table read did.
+    fn update_choices_text(text: &str) -> Option<(Option<String>, UpdateChannel)> {
+        #[derive(Deserialize, Default)]
+        struct Choices {
+            dismissed_update: Option<toml::Value>,
+            beta_updates: Option<toml::Value>,
+            update_channel: Option<toml::Value>,
+        }
+        let choices: Choices = toml::from_str(text).ok()?;
+        let channel = choices.beta_updates.or(choices.update_channel).and_then(|v| v.try_into().ok());
+        Some((choices.dismissed_update.as_ref().and_then(|v| v.as_str()).map(str::to_string), channel.unwrap_or_default()))
     }
 
     /// The two in the settings file's table, under either name the channel has had.
@@ -4828,6 +4843,20 @@ mod locked_file_tests {
         assert!(matches!(Settings::read_file_at(&p, true, Duration::ZERO), FileRead::Bad));
         assert!(!p.exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod update_choices_tests {
+    use super::{Settings, UpdateChannel};
+
+    #[test]
+    fn only_the_two_choices_are_taken_from_the_file() {
+        let text = "dismissed_update = \"1.2.3\"\nbeta_updates = true\nsidebar_width = 311.0\n[session]\ntabs = [\"a\", \"b\"]\n";
+        assert_eq!(Settings::update_choices_text(text), Some((Some("1.2.3".into()), UpdateChannel::Canary)));
+        assert_eq!(Settings::update_choices_text("update_channel = \"nightly\"\ndismissed_update = 3\n"), Some((None, UpdateChannel::Nightly)));
+        assert_eq!(Settings::update_choices_text("beta_updates = 3\nupdate_channel = \"nightly\"\n"), Some((None, UpdateChannel::Stable)));
+        assert_eq!(Settings::update_choices_text("dismissed_update = \"1.2.3\"\nbroken = [\n"), None);
     }
 }
 
