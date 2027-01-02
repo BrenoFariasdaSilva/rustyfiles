@@ -435,7 +435,7 @@ pub fn occurrences(events: &[Event], from: NaiveDate, to: NaiveDate, offset_minu
                 let last = until.map_or(to, |u| u.min(to)) + apart;
                 // (nor is each one as many days long, where the clocks changed in between)
                 let longest = Duration::days(span(begins, Duration::zero())) + apart;
-                for day in starts(first, r, last).into_iter().filter(|&day| day + longest >= from) {
+                for day in starts_from(first, r, last, from - longest).into_iter().filter(|&day| day + longest >= from) {
                     let since = day - first;
                     if except_there.iter().any(|w| w.date() == day) || until_there.is_some_and(|u| day > u) {
                         continue;
@@ -457,17 +457,49 @@ pub fn occurrences(events: &[Event], from: NaiveDate, to: NaiveDate, offset_minu
 
 /// The starts of a rule's occurrences from `first`, up to `last` (or its COUNT).
 fn starts(first: NaiveDate, r: &Rule, last: NaiveDate) -> Vec<NaiveDate> {
+    starts_from(first, r, last, first)
+}
+
+/// The starts at or after `not_before`, up to `last`. A series that began years before the
+/// range being shown used to generate every start from its first day and throw nearly all
+/// of them away; the periods before the range are now skipped in one step of arithmetic.
+/// A rule with a COUNT is generated from the start as before, since which occurrences the
+/// count has already used is the whole question there. The step cap is kept: a series whose
+/// range lies past it answers as it did.
+fn starts_from(first: NaiveDate, r: &Rule, last: NaiveDate, not_before: NaiveDate) -> Vec<NaiveDate> {
     let mut out = Vec::new();
     let mut days = Vec::new();
-    for step in 0..MAX_STEPS {
+    let interval = i64::from(r.interval.max(1));
+    // with a COUNT every start from the first day counts, so none of them is left out here
+    let not_before = if r.count.is_some() { first } else { not_before };
+    let skip = if not_before > first {
+        // whole periods between the first day and the range, less one period of slack so
+        // the period the range begins in is always generated whole
+        let periods = match r.freq {
+            Freq::Daily => (not_before - first).num_days(),
+            Freq::Weekly => {
+                let back = Duration::days(i64::from(first.weekday().days_since(r.week_start)));
+                ((not_before - (first - back)).num_days()) / 7
+            }
+            Freq::Monthly => i64::from(not_before.year() - first.year()) * 12 + i64::from(not_before.month()) - i64::from(first.month()),
+            Freq::Yearly => i64::from(not_before.year() - first.year()),
+        };
+        (periods / interval - 1).max(0)
+    } else {
+        0
+    };
+    if skip >= i64::from(MAX_STEPS) {
+        return out;
+    }
+    for step in skip..i64::from(MAX_STEPS) {
         days.clear();
         // (a step too big to name a day with is past any range, so the series is over)
-        let Some(begin) = period(first, r, i64::from(step) * i64::from(r.interval.max(1)), &mut days) else { break };
+        let Some(begin) = period(first, r, step * interval, &mut days) else { break };
         if begin > last {
             break;
         }
         for (i, &day) in days.iter().enumerate() {
-            if day < first || !(r.by_set_pos.is_empty() || r.by_set_pos.iter().any(|&n| is_nth(n, i, days.len()))) {
+            if day < first || day < not_before || !(r.by_set_pos.is_empty() || r.by_set_pos.iter().any(|&n| is_nth(n, i, days.len()))) {
                 continue;
             }
             if day > last || r.count.is_some_and(|c| out.len() >= c as usize) {
@@ -852,6 +884,29 @@ BEGIN:VEVENT\r\nUID:c\r\nSUMMARY:Gym (moved)\r\nRECURRENCE-ID;TZID=Europe/Istanb
 BEGIN:VEVENT\r\nUID:d\r\nSUMMARY:Birthday\r\nDTSTART;VALUE=DATE:19920229\r\nRRULE:FREQ=YEARLY\r\nEND:VEVENT\r\n\
 BEGIN:VEVENT\r\nUID:e\r\nSUMMARY:Called off\r\nSTATUS:CANCELLED\r\nDTSTART:20261209T120000\r\nEND:VEVENT\r\n\
 END:VCALENDAR\r\n";
+
+    #[test]
+    fn an_old_series_is_shown_in_a_recent_range() {
+        let text = "\
+BEGIN:VEVENT\r\nUID:daily\r\nSUMMARY:Daily\r\nDTSTART;VALUE=DATE:19900101\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:weekly\r\nSUMMARY:Weekly\r\nDTSTART;VALUE=DATE:19900103\r\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR;WKST=SU\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:monthly\r\nSUMMARY:Monthly\r\nDTSTART;VALUE=DATE:19900109\r\nRRULE:FREQ=MONTHLY;BYDAY=2TU\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:yearly\r\nSUMMARY:Yearly\r\nDTSTART;VALUE=DATE:19900229\r\nRRULE:FREQ=YEARLY\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:counted\r\nSUMMARY:Counted\r\nDTSTART;VALUE=DATE:20261201\r\nRRULE:FREQ=DAILY;COUNT=10\r\nEND:VEVENT\r\n";
+        let events = parse(text);
+        let jan = occurrences(&events, d(2027, 1, 1), d(2027, 1, 31), |_| 0);
+        let of = |name: &str| jan.iter().filter(|o| o.summary == name).map(|o| o.day).collect::<Vec<_>>();
+        assert_eq!(of("Daily").len(), 31);
+        assert_eq!(of("Daily")[0], d(2027, 1, 1));
+        // every other week from Wednesday 3 Jan 1990, Monday/Wednesday/Friday
+        assert_eq!(of("Weekly"), [d(2027, 1, 1), d(2027, 1, 11), d(2027, 1, 13), d(2027, 1, 15), d(2027, 1, 25), d(2027, 1, 27), d(2027, 1, 29)]);
+        // the second Tuesday of January 2027
+        assert_eq!(of("Monthly"), [d(2027, 1, 12)]);
+        assert!(of("Yearly").is_empty(), "29 February: not in 2027");
+        assert!(of("Counted").is_empty(), "its ten days were in December");
+        let feb = occurrences(&events, d(2028, 2, 1), d(2028, 2, 29), |_| 0);
+        assert_eq!(feb.iter().filter(|o| o.summary == "Yearly").map(|o| o.day).collect::<Vec<_>>(), [d(2028, 2, 29)]);
+    }
 
     #[test]
     fn a_published_calendar_is_read_into_its_days() {
