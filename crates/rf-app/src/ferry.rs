@@ -623,17 +623,19 @@ fn arrived(transfer: u64, from: String, paths: Vec<String>, cx: &mut App) {
 
 /// Marks a received file, or every file in a received folder (links are not followed).
 fn mark_tree(path: &std::path::Path, from: &str) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
-    if meta.is_dir() {
-        if let Ok(rd) = std::fs::read_dir(path) {
-            for e in rd.flatten() {
-                mark_tree(&e.path(), from);
+    // its own stack: a received folder nested thousands deep must not overflow the thread's
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&path) {
+                stack.extend(rd.flatten().map(|e| e.path()));
             }
+        } else if meta.is_file()
+            && let Err(e) = rf_win::fileinfo::mark_downloaded(&path, from)
+        {
+            log::info!("ferry: cannot mark {}: {e}", path.display());
         }
-    } else if meta.is_file()
-        && let Err(e) = rf_win::fileinfo::mark_downloaded(path, from)
-    {
-        log::info!("ferry: cannot mark {}: {e}", path.display());
     }
 }
 
