@@ -2010,11 +2010,42 @@ pub fn pins_to_move(cx: &App, sources: &[PathBuf]) -> Vec<PathBuf> {
 pub fn pins_follow_batch(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
     crate::layouts::follow(cx, pairs);
     crate::bookmarks::follow(cx, pairs);
-    let mut after = cx.global::<crate::settings::Settings>().clone();
-    if follow_together(&mut after, pairs) {
-        crate::settings::update(cx, move |s| *s = after);
+    // A batch that touches nothing the settings track skips the clone of all of them and the
+    // scan of every tracked list for every pair in it.
+    if batch_can_follow(cx.global::<crate::settings::Settings>(), pairs) {
+        let mut after = cx.global::<crate::settings::Settings>().clone();
+        if follow_together(&mut after, pairs) {
+            crate::settings::update(cx, move |s| *s = after);
+        }
     }
     crate::organizer::follow(cx, pairs);
+}
+
+/// Whether any pair of the batch could move something [`follow_in`] tracks: its old path is one of the tracked
+/// folders, or a folder above one. The tracked folders are the same fields `follow_in` touches, gathered once with
+/// their parents, instead of scanning them all again for every pair. A renamed network folder can also be tracked
+/// under another spelling of its address, which only the full scan sorts out, so it always counts.
+fn batch_can_follow(s: &crate::settings::Settings, pairs: &[(PathBuf, PathBuf)]) -> bool {
+    if pairs.iter().any(|(from, _)| crate::workspace::network_pin::address(from).is_some()) {
+        return true;
+    }
+    let mut tracked: Vec<PathBuf> = Vec::new();
+    tracked.extend(s.pinned.iter().flatten().cloned());
+    tracked.extend(s.pinned_names.iter().map(|(path, _)| path.clone()));
+    tracked.extend(s.sidebar_groups.iter().flat_map(|g| g.folders.iter().cloned()));
+    tracked.extend(s.projects.iter().flat_map(|project| project.pinned.iter().cloned()));
+    tracked.extend(s.projects.iter().flat_map(|project| project.groups.iter().flat_map(|g| g.folders.iter().cloned())));
+    tracked.extend(s.projects_outside_pinned.iter().flatten().cloned());
+    tracked.extend(s.projects_outside_groups.iter().flat_map(|g| g.folders.iter().cloned()));
+    tracked.extend(s.drive_places.iter().cloned());
+    tracked.extend(s.drive_place_icons.iter().map(|(path, _)| path.clone()));
+    tracked.extend(s.folder_aliases.values().cloned());
+    tracked.extend(s.background_image.iter().cloned());
+    tracked.extend(s.dialog_folders.values().map(PathBuf::from));
+    tracked.extend(s.dialog_last_folders.values().map(PathBuf::from));
+    let at_or_above: std::collections::HashSet<PathBuf> =
+        tracked.iter().flat_map(|path| path.ancestors().map(|at| at.to_path_buf())).collect();
+    pairs.iter().any(|(from, _)| at_or_above.contains(from))
 }
 
 /// [`follow_in`] for the items of one batch, which may take each other's names (two that swap, numbers that shift by one): each goes
@@ -2388,6 +2419,33 @@ mod pins_follow_tests {
         assert_eq!(s.pinned_names, [(p("b"), "First".to_string())]);
         assert_eq!(s.sidebar_groups[0].folders, [p("a"), p("2")]);
         assert!(!super::follow_together(&mut s, &[(p("x"), p("y"))]), "nothing of it is pinned");
+    }
+
+    #[test]
+    fn a_batch_that_touches_nothing_tracked_skips_the_pin_scan() {
+        let p = |name: &str| Path::new("top").join(name);
+        let group = |folders| rf_settings::SidebarGroup { name: "g".into(), folders, folded: false };
+        let project = rf_settings::Project { pinned: vec![p("project")], groups: vec![group(vec![p("project-group")])], ..Default::default() };
+        let s = crate::settings::Settings {
+            pinned: Some(vec![p("pin").join("inner")]),
+            pinned_names: vec![(p("named"), "Mine".into())],
+            sidebar_groups: vec![group(vec![p("group")])],
+            projects: vec![project],
+            projects_outside_pinned: Some(vec![p("outside")]),
+            projects_outside_groups: vec![group(vec![p("outside-group")])],
+            drive_places: vec![p("drive")],
+            drive_place_icons: vec![(p("drive-icon"), "phone".into())],
+            folder_aliases: [("alias".to_string(), p("aliased"))].into(),
+            background_image: Some(p("background.png")),
+            dialog_folders: [("a.exe".to_string(), p("dialog").display().to_string())].into(),
+            dialog_last_folders: [("a.exe".to_string(), p("dialog-last").display().to_string())].into(),
+            ..Default::default()
+        };
+        assert!(!super::batch_can_follow(&s, &[(p("elsewhere"), p("moved"))]), "nothing tracked is under it");
+        assert!(!super::batch_can_follow(&s, &[(p("pin").join("inner").join("deeper"), p("moved"))]), "below a pin is not the pin");
+        for from in ["pin", "named", "group", "project", "project-group", "outside", "outside-group", "drive", "drive-icon", "aliased", "background.png", "dialog", "dialog-last"] {
+            assert!(super::batch_can_follow(&s, &[(p(from), p("moved"))]), "{from} is tracked");
+        }
     }
 
     #[test]
