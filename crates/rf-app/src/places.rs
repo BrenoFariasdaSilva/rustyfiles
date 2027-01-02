@@ -758,16 +758,34 @@ fn windows_recent(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
         return Vec::new();
     };
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let mut links: Vec<(std::time::SystemTime, PathBuf)> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    links.sort_by(|a, b| b.0.cmp(&a.0));
-    links.truncate(limit * 3);
+    // only the newest few are kept, however many shortcuts the folder holds: a bounded
+    // heap of the newest `limit * 3`, ties keeping the order the folder was read in,
+    // which is the order the old stable sort and truncate kept
+    let keep = limit * 3;
+    let mut newest: std::collections::BinaryHeap<std::cmp::Reverse<(std::time::SystemTime, std::cmp::Reverse<usize>, PathBuf)>> =
+        std::collections::BinaryHeap::new();
+    for (at, e) in rd.filter_map(|e| e.ok()).enumerate() {
+        if !std::path::Path::new(&e.file_name()).extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+            continue;
+        }
+        let Some(t) = e.metadata().ok().and_then(|m| m.modified().ok()) else { continue };
+        if keep == 0 {
+            continue;
+        }
+        if newest.len() < keep {
+            newest.push(std::cmp::Reverse((t, std::cmp::Reverse(at), e.path())));
+        } else if newest.peek().is_some_and(|worst| t > worst.0.0) {
+            newest.pop();
+            newest.push(std::cmp::Reverse((t, std::cmp::Reverse(at), e.path())));
+        }
+    }
+    let mut kept: Vec<(std::time::SystemTime, usize, PathBuf)> = newest.into_iter().map(|r| (r.0.0, r.0.1.0, r.0.2)).collect();
+    kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let links: Vec<(std::time::SystemTime, PathBuf)> = kept.into_iter().map(|(t, _, p)| (t, p)).collect();
     let mut cache = LINK_TARGETS.lock().unwrap_or_else(|p| p.into_inner());
     // (only the links of this reading stay: the folder's old ones are gone)
-    cache.retain(|k, _| links.iter().any(|(_, l)| l == k));
+    let kept_links: std::collections::HashSet<&PathBuf> = links.iter().map(|(_, l)| l).collect();
+    cache.retain(|k, _| kept_links.contains(k));
     let mut out: Vec<Recent> = Vec::new();
     let mut awaited = false;
     for (t, link) in links {
