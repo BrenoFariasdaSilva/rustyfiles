@@ -185,7 +185,7 @@ impl PropSource for SystemSource {
         }
 
         if want_media {
-            fill_media_cells(path, names, &mut cells);
+            fill_media_cells(path, names, &mut cells, lmd.is_file().then(|| lmd.len()));
         }
         if want_pic && has_picture_ext(path)
             && let Some(pic) = crate::platform::props::picture_info(path)
@@ -287,9 +287,11 @@ fn fill_video_cells(names: &[Arc<str>], cells: &mut [PropCell], probe: &MediaPro
     }
 }
 
-fn fill_media_cells(path: &Path, names: &[Arc<str>], cells: &mut [PropCell]) {
+fn fill_media_cells(path: &Path, names: &[Arc<str>], cells: &mut [PropCell], known_size: Option<u64>) {
     if has_video_probe_ext(path) {
-        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        // The caller already statted the file; only a link needs asking again,
+        // for the size of what it points at.
+        let size = known_size.unwrap_or_else(|| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
         let probe = rf_core::media_duration::probe(path);
         fill_video_cells(names, cells, &probe, size);
     } else if has_audio_ext(path)
