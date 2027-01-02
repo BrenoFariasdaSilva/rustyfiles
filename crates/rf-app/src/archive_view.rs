@@ -5,7 +5,7 @@
 //!
 //! Every function here touches the disk: call them off the UI thread.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1132,9 +1132,10 @@ fn copy_stamp(root: &Path) -> Option<Vec<(PathBuf, i64, u64)>> {
 /// Remembers that `copies` were extracted from `members` (in order) for a drag out of an archive.
 pub(crate) fn note_dragged(members: &[PathBuf], copies: &[PathBuf]) {
     let mut archives: Vec<(PathBuf, i64, u64)> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     for m in members {
         if let Some((archive, _)) = split(m)
-            && !archives.iter().any(|(a, _, _)| *a == archive)
+            && seen.insert(archive.clone())
         {
             let (changed, size) = archive_stamp(&archive);
             archives.push((archive, changed, size));
@@ -1151,12 +1152,26 @@ pub(crate) fn note_dragged(members: &[PathBuf], copies: &[PathBuf]) {
 pub(crate) fn dragged_members(sources: &[PathBuf]) -> Option<Vec<PathBuf>> {
     let d = DRAGGED.lock().ok()?;
     let pairs = &d.as_ref()?.pairs;
-    sources.iter().map(|s| pairs.iter().find(|(copy, _)| copy == s).map(|(_, m)| m.clone())).collect()
+    if sources.len() <= 32 {
+        return sources.iter().map(|s| pairs.iter().find(|(copy, _)| copy == s).map(|(_, m)| m.clone())).collect();
+    }
+    let mut by_copy: HashMap<&Path, &PathBuf> = HashMap::with_capacity(pairs.len());
+    for (copy, member) in pairs {
+        by_copy.entry(copy.as_path()).or_insert(member);
+    }
+    sources.iter().map(|s| by_copy.get(s.as_path()).map(|m| (*m).clone())).collect()
 }
 
 /// The copies in `pairs` (copy, member) for `items`, in the items' order; None when an item is not among the members. Pure.
 fn copies_for(pairs: &[(PathBuf, PathBuf)], items: &[PathBuf]) -> Option<Vec<PathBuf>> {
-    items.iter().map(|i| pairs.iter().find(|(_, m)| m == i).map(|(copy, _)| copy.clone())).collect()
+    if items.len() <= 32 {
+        return items.iter().map(|i| pairs.iter().find(|(_, m)| m == i).map(|(copy, _)| copy.clone())).collect();
+    }
+    let mut by_member: HashMap<&Path, &PathBuf> = HashMap::with_capacity(pairs.len());
+    for (copy, member) in pairs {
+        by_member.entry(member.as_path()).or_insert(copy);
+    }
+    items.iter().map(|i| by_member.get(i.as_path()).map(|c| (*c).clone())).collect()
 }
 
 /// The copies of the last drag out of an archive, for dragging the same members again (issue 7116): a drag that was let go
@@ -1170,11 +1185,16 @@ pub(crate) fn dragged_copies(items: &[PathBuf]) -> Option<Vec<PathBuf>> {
         return None;
     }
     let copies = copies_for(&d.pairs, items)?;
+    let mut first_at: HashMap<&Path, usize> = HashMap::new();
+    if copies.len() > 32 {
+        first_at.reserve(d.pairs.len());
+        for (i, (copy, _)) in d.pairs.iter().enumerate() {
+            first_at.entry(copy.as_path()).or_insert(i);
+        }
+    }
     let unchanged = copies.iter().all(|c| {
-        d.pairs
-            .iter()
-            .position(|(copy, _)| copy == c)
-            .and_then(|i| d.stamps.get(i))
+        let at = if copies.len() > 32 { first_at.get(c.as_path()).copied() } else { d.pairs.iter().position(|(copy, _)| copy == c) };
+        at.and_then(|i| d.stamps.get(i))
             .and_then(|stamp| stamp.as_ref())
             .is_some_and(|stamp| copy_stamp(c).as_ref() == Some(stamp))
     });
