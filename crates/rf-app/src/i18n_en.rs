@@ -3750,6 +3750,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Dosya Gezgini görünümünde \"Aç\" satırı, dosyanın ya da klasörün kendi simgesi yerine diğer satırlardaki gibi sade bir simge gösterir. rustyfiles'ın kendi görünümünde zaten böyledir.", "In the File Explorer look, \"Open\" shows a plain icon like the other rows instead of the file's or folder's own icon. rustyfiles' own look does this already."),
     ("Simge düğmeleri yerine satırlar", "Rows instead of icon buttons"),
     ("Menünün üstündeki simge düğmeleri (kes, kopyala, yapıştır, yeniden adlandır, sil…) gösterilmez; bu komutlar menünün başında adları ve kısayollarıyla satır olarak listelenir.", "The icon buttons at the top of the menu (cut, copy, paste, rename, delete…) are not shown; those commands are listed as rows at the start of the menu, with their names and shortcuts."),
+    ("Menü simge düğmelerinin altında adlar", "Names under the menu icon buttons"),
+    ("Menünün üstündeki simge düğmelerinin (kes, kopyala, yapıştır, yeniden adlandır, sil…) altında kısa adlarını gösterir. \"Simge düğmeleri yerine satırlar\" ya da \"Her zaman klasik tarzda menü (rustyfiles)\" açıkken etkisi yoktur.", "Shows short names under the icon buttons at the top of the menu (cut, copy, paste, rename, delete…). Has no effect when \"Rows instead of icon buttons\" or \"Always classic-style menu (rustyfiles)\" is on."),
     ("Vurgu rengi pencerenin üstünde", "Accent colour at the top of the window"),
     ("Seçili sekme, adres çubuğu ve komut çubuğu vurgu renginin hafif bir tonunu alır, her biri kendi anahtarıyla.", "The selected tab, the address bar and the command bar take a light tint of the accent colour, each on its own switch."),
     ("Seçili sekme", "Selected tab"),
