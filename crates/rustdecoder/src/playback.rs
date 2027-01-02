@@ -93,6 +93,7 @@ fn feed(mut dec: AudioDecoder, sink: Arc<dyn AudioSink>, rx: std::sync::mpsc::Re
     let mut in_ch = info.channels as usize;
     sink.set_input(info.sample_rate, out_ch);
     let mut done = false;
+    let mut front: Vec<f32> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         // a seek is handled before anything else; the wait below also wakes for it
         let msg = if done || sink.buffered() >= QUEUE_AHEAD {
@@ -129,7 +130,8 @@ fn feed(mut dec: AudioDecoder, sink: Arc<dyn AudioSink>, rx: std::sync::mpsc::Re
         }
         match dec.next_block() {
             Ok(Some(b)) if pair => {
-                let front: Vec<f32> = b.samples.chunks_exact(in_ch).flat_map(|f| [f[0], f[1]]).collect();
+                front.clear();
+                front.extend(b.samples.chunks_exact(in_ch).flat_map(|f| [f[0], f[1]]));
                 sink.push(b.pts, &front);
             }
             Ok(Some(b)) => sink.push(b.pts, &b.samples),
