@@ -69,6 +69,10 @@ fn is_installer_label(text: &str) -> bool {
     if stem == "msiexec" || stem == "uninst" || stem == "setup" || stem == "install" || stem == "installer" || stem == "uninstall" || stem == "uninstaller" {
         return true;
     }
+    // an NSIS uninstaller runs as a copy of itself in the temporary folder, "Un_A.exe" or "Un.exe" (issue 9315)
+    if file.ends_with(".exe") && (stem == "un" || stem.strip_prefix("un_").is_some_and(|rest| rest.len() == 1)) {
+        return true;
+    }
     if let Some(rest) = stem.strip_prefix("unins") {
         if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
             return true;
@@ -198,6 +202,22 @@ pub fn load(path: &Path, exists: impl Fn(&Path) -> bool) -> Vec<Recent> {
     apps.sort_by(|a, b| b.used_ms.cmp(&a.used_ms));
     apps.truncate(KEPT);
     apps
+}
+
+/// The keys of the remembered apps that were uninstalled since they were noted: the program, or the shortcut that starts it, is no
+/// longer on its drive. One on a drive that is away, or on the network, is kept. Blocks (disk): a worker thread.
+///
+/// WHY (issue 9315): only [`load`] looked, so an app uninstalled while the dock ran stood there until the next start.
+pub fn gone(list: &[Recent]) -> Vec<String> {
+    list.iter()
+        .filter(|r| match &r.app.launch {
+            LaunchRec::Exe { path, .. } => crate::apps::program_is_gone(Some(path)),
+            // (its folder is asked too: a folder that is not there either may be a drive that is away)
+            LaunchRec::Link { path } => matches!(path.try_exists(), Ok(false)) && path.parent().is_some_and(Path::exists),
+            LaunchRec::Packaged { .. } => false,
+        })
+        .map(|r| r.key.clone())
+        .collect()
 }
 
 /// Writes the list whole to a temporary file next to `path` and renames it over the old one, so a crash in the middle leaves the
@@ -341,6 +361,32 @@ mod tests {
         // A normal app inside a folder named "setup" is still kept.
         assert!(!is_never_recent(r"c:\users\setup\apps\editor.exe"));
         assert!(is_never_recent(r"c:\program files\foo\unins000.exe"));
+    }
+
+    #[test]
+    fn an_uninstallers_copy_in_the_temporary_folder_is_never_a_recent_app() {
+        assert!(is_never_recent(r"c:\users\me\appdata\local\temp\~nsu.tmp\un_a.exe"));
+        assert!(is_never_recent(r"C:\Users\me\AppData\Local\Temp\~nsuA.tmp\Un.exe"));
+        assert!(!is_never_recent(r"c:\apps\unity.exe"));
+        assert!(!is_never_recent(r"c:\apps\un_real.exe"));
+        assert!(!is_never_recent("Un"), "a name alone does not tell");
+    }
+
+    #[test]
+    fn an_app_uninstalled_while_the_dock_runs_is_told() {
+        let dir = std::env::temp_dir().join(format!("rf-recents-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("here.exe"), b"x").unwrap();
+        let mut list = Vec::new();
+        note(&mut list, &[app("a", false, &[1], false), app("b", false, &[2], false), app("c", false, &[3], false), app("d", false, &[4], false)], 100);
+        let exe = |path: PathBuf| LaunchRec::Exe { path, args: String::new() };
+        list[0].app.launch = exe(dir.join("here.exe"));
+        list[1].app.launch = exe(dir.join("gone.exe"));
+        list[2].app.launch = LaunchRec::Link { path: dir.join("gone.lnk") };
+        list[3].app.launch = LaunchRec::Link { path: dir.join("no folder").join("gone.lnk") };
+        assert_eq!(gone(&list), [list[1].key.clone(), list[2].key.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
