@@ -1337,10 +1337,51 @@ pub(crate) fn show_dialog(title: &'static str, form: impl rf_ui::dialog::Form, w
 struct PickerWindows(std::collections::HashSet<WindowId>);
 impl Global for PickerWindows {}
 
+/// The windows that were opened for an archive, each with the size it opened at. They keep a size of their own, apart from the folder
+/// windows' (issue 8608). Such a window stays one when it goes on to a folder: it is as small as the user made it for the archive.
+#[derive(Default)]
+struct ArchiveWindows(std::collections::HashMap<WindowId, Size<Pixels>>);
+impl Global for ArchiveWindows {}
+
+/// Called once, while the window is being made.
+pub(crate) fn mark_archive_window(window: &Window, cx: &mut App) {
+    cx.default_global::<ArchiveWindows>().0.insert(window.window_handle().window_id(), restored_size(window));
+}
+
+pub(crate) fn is_archive_window(id: WindowId, cx: &App) -> bool {
+    cx.try_global::<ArchiveWindows>().is_some_and(|w| w.0.contains_key(&id))
+}
+
+/// The window's place, for a new window that opens beside it. From a window that was opened for an archive the new one takes the folder
+/// windows' size: a folder is not shown as small as the archive (an archive takes its own size in `open_main_window_handle`).
+fn folder_window_bounds(window: &Window, cx: &App) -> Bounds<Pixels> {
+    let b = window.bounds();
+    if !is_archive_window(window.window_handle().window_id(), cx) {
+        return b;
+    }
+    let saved = cx.global::<crate::settings::Settings>().window.and_then(|[_, _, w, h, _]| crate::usable_size([w, h]));
+    // (it is often larger than the archive's: it must not reach out of the screen)
+    crate::sized_bounds(b.origin, saved.unwrap_or(b.size), window.display(cx).map(|d| d.visible_bounds()))
+}
+
+/// The window's size when it is not maximized.
+fn restored_size(window: &Window) -> Size<Pixels> {
+    match window.window_bounds() {
+        WindowBounds::Windowed(b) | WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => b.size,
+    }
+}
+
+/// Whether the user gave the window another size than it opened at (`opened`). A pixel is left for the rounding at a display's scale.
+fn resized(opened: Size<Pixels>, now: Size<Pixels>) -> bool {
+    (opened.width - now.width).abs() > px(1.) || (opened.height - now.height).abs() > px(1.)
+}
+
 #[derive(Clone)]
 struct MainPlacement {
     bounds: [f32; 5],
     display: Option<(String, [f32; 2])>,
+    /// `Some` for a window that was opened for an archive: whether the user has resized it.
+    archive: Option<bool>,
 }
 
 impl MainPlacement {
@@ -1358,7 +1399,9 @@ impl MainPlacement {
             WindowBounds::Windowed(b) => (b, 0.),
             WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, 1.),
         };
-        if b.size.width < px(500.) || b.size.height < px(350.) {
+        let archive = cx.try_global::<ArchiveWindows>().and_then(|w| w.0.get(&window.window_handle().window_id())).map(|opened| resized(*opened, b.size));
+        // (an archive's window may be as small as a window can be made)
+        if archive.is_none() && (b.size.width < px(500.) || b.size.height < px(350.)) {
             return None;
         }
         let bounds = [f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height), max];
@@ -1375,12 +1418,22 @@ impl MainPlacement {
                 let offset = b.origin - d.bounds().origin;
                 Some((d.uuid().ok()?.to_string(), [f32::from(offset.x), f32::from(offset.y)]))
             });
-        Some(Self { bounds, display })
+        Some(Self { bounds, display, archive })
     }
 
     fn apply(self, settings: &mut crate::settings::Settings) {
-        settings.window = Some(self.bounds);
-        settings.window_display = self.display;
+        match self.archive {
+            None => {
+                settings.window = Some(self.bounds);
+                settings.window_display = self.display;
+            }
+            // (one that was not resized says nothing: the next one goes on following the folder windows)
+            Some(resized) => {
+                if resized {
+                    settings.archive_window_size = Some([self.bounds[2], self.bounds[3]]);
+                }
+            }
+        }
     }
 }
 
@@ -1405,6 +1458,9 @@ pub(crate) fn save_closed_placement(id: WindowId, cx: &mut App) {
     if let Some(placement) = cx.default_global::<MainPlacements>().0.remove(&id) {
         cx.update_global::<crate::settings::Settings, _>(|s, _| placement.apply(s));
         cx.global::<crate::settings::Settings>().save();
+    }
+    if cx.has_global::<ArchiveWindows>() {
+        cx.global_mut::<ArchiveWindows>().0.remove(&id);
     }
 }
 
@@ -2489,8 +2545,9 @@ pub(crate) fn windows_to_save(cx: &mut App) -> Vec<crate::restart_windows::Saved
             let ws = ws.read(cx);
             let (tabs, panes, marks) = ws.session_now(cx);
             let session = crate::settings::NamedSession { name: ws.session_name.clone().unwrap_or_default(), tabs, panes, active: ws.active, marks };
+            let archive = is_archive_window(window.window_handle().window_id(), cx);
             let (bounds, display) = placement.map_or((None, None), |p| (Some(p.bounds), p.display));
-            crate::restart_windows::SavedWindow { session, bounds, display }
+            crate::restart_windows::SavedWindow { session, bounds, display, archive }
         });
         out.extend(saved.ok());
     }
@@ -4886,7 +4943,7 @@ impl Workspace {
             FolderEvent::OpenInNewWindow(loc) if this.open_pinned_address(loc, Some(FolderEvent::OpenInNewWindow), window, cx) => {}
             FolderEvent::OpenInNewWindow(loc) => {
                 let loc = loc.clone();
-                let mut b = window.bounds();
+                let mut b = folder_window_bounds(window, cx);
                 b.origin.x += px(36.);
                 b.origin.y += px(36.);
                 cx.defer(move |cx| {
@@ -9518,7 +9575,7 @@ impl Workspace {
             Item::action(t!("Aç"), MenuIcon::Lucide(L::SquareArrowOutUpRight), with(|ws, p, w, cx| ws.navigate(Location::Path(p), w, cx))),
             Item::action(t!("Yeni sekmede aç"), MenuIcon::Lucide(L::SquarePlus), with(|ws, p, w, cx| ws.open_tab_as_set(Location::Path(p), false, w, cx))),
             Item::action(t!("Yeni pencerede aç"), MenuIcon::Lucide(L::AppWindow), with(|_, p, w, cx| {
-                let mut b = w.bounds();
+                let mut b = folder_window_bounds(w, cx);
                 b.origin.x += px(36.);
                 b.origin.y += px(36.);
                 cx.defer(move |cx| {
@@ -10197,7 +10254,7 @@ impl Workspace {
                     None if this.tabs.len() >= 2 => {
                         this.release_tab(ix, window, cx);
                         // the new window's corner where the pointer is, a little up and left so the tab strip is under it
-                        let mut b = window.bounds();
+                        let mut b = folder_window_bounds(window, cx);
                         b.origin = point(px(at.0 as f32 / scale - 60.), px(at.1 as f32 / scale - 16.));
                         let open = stays_open(&loc);
                         cx.defer(move |cx| {
@@ -10227,7 +10284,7 @@ impl Workspace {
         }
         let loc = self.tabs[ix].left.read(cx).location().clone();
         self.release_tab(ix, window, cx);
-        let mut b = window.bounds();
+        let mut b = folder_window_bounds(window, cx);
         b.origin.x += px(48.);
         b.origin.y += px(48.);
         let open = stays_open(&loc);
@@ -17505,7 +17562,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewWindow, window, cx| {
                 // New window at the current folder, offset from this one.
                 let loc = this.active_tab().read(cx).location().clone();
-                let mut b = window.bounds();
+                let mut b = folder_window_bounds(window, cx);
                 b.origin.x += px(36.);
                 b.origin.y += px(36.);
                 cx.defer(move |cx| {

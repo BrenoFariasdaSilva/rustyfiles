@@ -1697,6 +1697,10 @@ pub struct Settings {
     pub window: Option<[f32; 5]>,
     /// Display UUID and the normal window's origin relative to that display.
     pub window_display: Option<(String, [f32; 2])>,
+    /// The size of a window that was opened for an archive, once the user resized one (logical px). Apart from `window`: such a window is
+    /// often made small, to drag files out of it, and folder windows must not open that small after it (issue 8608).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_window_size: Option<[f32; 2]>,
 
     // ---- General
     pub date_format: DatePref,
@@ -3358,6 +3362,7 @@ impl Default for Settings {
             dialog_windows_off: Vec::new(),
             window: None,
             window_display: None,
+            archive_window_size: None,
             date_format: DatePref::Application,
             startup: StartupPref::Continue,
             startup_pages: Vec::new(),
