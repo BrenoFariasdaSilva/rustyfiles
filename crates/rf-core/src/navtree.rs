@@ -820,7 +820,7 @@ impl NavTree {
                 n.live && n.expanded && under(&n.key)
             })
             .collect();
-        self.reopen.retain(|(_, key)| !under(Path::new(key)));
+        self.reopen.retain(|(_, key)| !under(key));
         self.forget_released(now_ms);
         self.released.extend(roots.iter().map(|r| (norm(Path::new(r)), now_ms)));
         if open.is_empty() {

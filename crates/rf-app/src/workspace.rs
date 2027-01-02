@@ -6407,7 +6407,7 @@ impl Workspace {
         for tree in self.side_tree.views() {
             tree.update(cx, |t, cx| t.release_paths(gone.paths, cx));
         }
-        self.tabs.iter_mut().for_each(|t| t.tree.release_paths(paths));
+        self.tabs.iter_mut().for_each(|t| t.tree.release_paths(gone.paths));
     }
 
     fn release_drive(&mut self, letter: char, cx: &mut Context<Self>) {
