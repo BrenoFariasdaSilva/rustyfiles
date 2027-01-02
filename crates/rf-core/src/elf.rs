@@ -188,10 +188,12 @@ fn parse_parts(b: &[u8], parts: &[(u64, Vec<u8>)]) -> Option<(ElfInfo, Option<(u
                             Some(name) if name.len() < s.len() || s.len() as u64 >= filesz => {
                                 out.interpreter = Some(String::from_utf8_lossy(name).into_owned());
                             }
-                            _ => interp_beyond = Some((offset, filesz.min(MAX_PART))),
+                            _ if parts.iter().all(|(at, _)| *at != offset) => interp_beyond = Some((offset, filesz.min(MAX_PART))),
+                            _ => {}
                         }
                     }
-                    None => interp_beyond = Some((offset, filesz.min(MAX_PART))),
+                    None if parts.iter().all(|(at, _)| *at != offset) => interp_beyond = Some((offset, filesz.min(MAX_PART))),
+                    None => {}
                 }
             }
             _ => {}
