@@ -46,13 +46,13 @@ struct State {
     /// Cached `hyperdownload::window_exe().is_some()` keyed by `addons::CHANGES`.
     hd_window_exe: Option<(u64, bool)>,
     hd_window_exe_checking: bool,
-    manifest: Option<Result<Manifest, String>>,
+    manifest: Option<Result<std::rc::Rc<Manifest>, String>>,
     loading: bool,
     busy: HashMap<String, Busy>,
     /// The last thing that went wrong with an add-on (shown under it until the next try).
     errors: HashMap<String, String>,
     /// The themes of the store (`themes.json`), read when the page is first shown.
-    themes: Option<Result<ThemeList, String>>,
+    themes: Option<Result<std::rc::Rc<ThemeList>, String>>,
     themes_loading: bool,
     /// "Refresh" is reading the list now; what went wrong with the last such read (the list shown stays the one read before).
     refreshing: bool,
@@ -193,7 +193,7 @@ impl ListRead {
                 st.installed_cache.insert(id, (self.seen, have));
             }
         }
-        st.manifest = Some(Ok(self.manifest));
+        st.manifest = Some(Ok(std::rc::Rc::new(self.manifest)));
         if again {
             start_addon_order(cx);
         }
@@ -1461,7 +1461,7 @@ fn check_one(id: String, cx: &mut App) {
                         st.up_to_date.insert(id.clone());
                     }
                     st.errors.remove(&id);
-                    st.manifest = Some(Ok(m));
+                    st.manifest = Some(Ok(std::rc::Rc::new(m)));
                 }
                 Err(e) => {
                     st.errors.insert(id, e);
@@ -2191,7 +2191,7 @@ fn load_themes(cx: &mut App) {
             .await;
         cx.update(|cx| {
             let (got, have) = match got {
-                Ok((l, have)) => (Ok(l), have),
+                Ok((l, have)) => (Ok(std::rc::Rc::new(l)), have),
                 Err(e) => (Err(e), Default::default()),
             };
             let st = cx.global_mut::<State>();
