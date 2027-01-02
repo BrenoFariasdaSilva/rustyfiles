@@ -19,7 +19,7 @@ use crate::fileops::{Tracker, Transfer};
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// What the walk found: files (and links) to count, bytes to show.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Totals {
     items: u32,
     bytes: u64,
@@ -744,15 +744,24 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     }
     drop(taken);
 
+    // each item counted once, before the move: a rename changes nothing about the tree, so
+    // the numbers are kept beside the plan instead of walking the destination again
     let mut totals = Totals::default();
-    for (src, _) in &plan {
-        measure(src, &mut totals);
-    }
+    let measured: Vec<Totals> = plan
+        .iter()
+        .map(|(src, _)| {
+            let mut one = Totals::default();
+            measure(src, &mut one);
+            totals.items += one.items;
+            totals.bytes += one.bytes;
+            one
+        })
+        .collect();
     let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new(), newer_only: false, stayed: 0 };
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(totals.items.max(1), 0, None);
 
-    'items: for item in &mut plan {
+    'items: for (item, counted) in plan.iter_mut().zip(&measured) {
         if run.cancelled() {
             return Ok(false);
         }
@@ -769,10 +778,8 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                 // fails leaves the old file as it was.
                 match std::fs::rename(src, dst) {
                     Ok(()) => {
-                        let mut t = Totals::default();
-                        measure(dst, &mut t);
-                        run.drop_bytes(t.bytes);
-                        run.done_items = run.done_items.saturating_add(t.items.saturating_sub(1));
+                        run.drop_bytes(counted.bytes);
+                        run.done_items = run.done_items.saturating_add(counted.items.saturating_sub(1));
                         run.step(dst);
                         tracker.results.lock().unwrap().push((src.clone(), dst.clone()));
                         continue;
