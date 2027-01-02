@@ -2188,7 +2188,13 @@ fn format_task_title(win_title: Option<&str>, app_name: &str) -> String {
         return app_name.to_string();
     };
     let app = app_name.trim();
-    if app.is_empty() || wt.to_lowercase().contains(&app.to_lowercase()) {
+    // The common case needs no lowercased copies of both strings to test containment.
+    let contains = if wt.is_ascii() && app.is_ascii() {
+        !app.is_empty() && wt.as_bytes().windows(app.len()).any(|w| w.eq_ignore_ascii_case(app.as_bytes()))
+    } else {
+        wt.to_lowercase().contains(&app.to_lowercase())
+    };
+    if app.is_empty() || contains {
         wt.to_string()
     } else {
         format!("{wt} - {app}")
@@ -2606,7 +2612,9 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
                         });
                     let hover_bg = pal.hover_fill().hsla();
-                    rf_ui::a11y::toggle_button(div().id(("dock-item", ix)), task_button_title(item, &self.last_groups, self.last_foreground), in_front)
+                    // Worked out once per cell: the accessibility label and the visible title are the same words.
+                    let title = task_button_title(item, &self.last_groups, self.last_foreground);
+                    rf_ui::a11y::toggle_button(div().id(("dock-item", ix)), title.clone(), in_front)
                         .absolute()
                         .left(u(0.0))
                         .bottom(u(task_foot))
@@ -2634,7 +2642,7 @@ impl Render for MiddleIsland {
                                     .text_size(u(title_size))
                                     .text_color(if in_front { pal.text().hsla() } else { pal.text_secondary().hsla() })
                                     .when(in_front, |d| d.font_weight(gpui::FontWeight::MEDIUM))
-                                    .child(task_button_title(item, &self.last_groups, self.last_foreground)),
+                                    .child(title),
                             )
                         })
                         .when_some(hud, |d, (glyph, text, fill)| {
@@ -3305,6 +3313,7 @@ mod tests {
     fn task_button_title_shows_window_title_and_app_name() {
         assert_eq!(format_task_title(Some("notes.rs - Visual Studio Code"), "Visual Studio Code"), "notes.rs - Visual Studio Code");
         assert_eq!(format_task_title(Some("draft.md"), "Notepad"), "draft.md - Notepad");
+        assert_eq!(format_task_title(Some("DRAFT.MD - notepad"), "Notepad"), "DRAFT.MD - notepad");
         assert_eq!(format_task_title(Some("   "), "Explorer"), "Explorer");
         assert_eq!(format_task_title(None, "Explorer"), "Explorer");
     }
