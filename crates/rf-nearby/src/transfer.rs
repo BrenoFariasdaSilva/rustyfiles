@@ -190,6 +190,7 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
     let mut stream = conn.open_uni().await?;
     proto::write_frame(&mut stream, &FileHeader { index, offset }).await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let (back_tx, back_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let path = path.to_path_buf();
     let reader = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
         use std::io::Read as _;
@@ -209,7 +210,10 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
         }
         let mut file = file.take(size - offset);
         loop {
-            let mut buf = vec![0u8; BLOCK];
+            // buffers the sender has finished with come back, already at full length, so they are
+            // neither allocated nor zeroed again
+            let mut buf = back_rx.try_recv().unwrap_or_default();
+            buf.resize(BLOCK, 0);
             let n = read_full(&mut file, &mut buf)?;
             if n == 0 {
                 break;
@@ -226,6 +230,7 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
     while let Some(buf) = rx.recv().await {
         stream.write_all(&buf).await?;
         done.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        let _ = back_tx.send(buf);
     }
     let hash = reader.await??;
     stream.finish()?;
