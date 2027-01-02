@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 
 use chrono::{Datelike, FixedOffset, Local};
 
-use super::rule::{Action, FileFact, FileKind, Rule, RuleProblem, clean_value, ext_of, stem_of, trim_name};
+use super::rule::{Action, FileFact, FileKind, PreparedFact, PreparedRule, Rule, RuleProblem, clean_value, ext_of, stem_of, trim_name};
 use super::safety::{ProtectedPaths, Refusal, is_inside, is_partial_download, norm, parent_slice};
 use crate::rename;
 
@@ -284,6 +284,8 @@ fn dest_root(rule: &Rule) -> Option<PathBuf> {
 struct Usable {
     idx: usize,
     root: String,
+    /// The rule's conditions cleaned and folded once for the whole plan.
+    prepared: PreparedRule,
     /// Where the rule sends files, as far as it is fixed, already through `norm`: shortcuts to
     /// it are left alone, and that is asked for every file the rule takes.
     dest_root_norm: Option<String>,
@@ -326,7 +328,7 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
             if let Some(why) = protected.refuse_norm(&root, r.subfolders) {
                 out.unusable.push((r.id, r.name.clone(), Unusable::Refused(why)));
             } else {
-                usable.push(Usable { idx, root, dest_root_norm: dest_root(r).map(|d| norm(&d)) });
+                usable.push(Usable { idx, root, prepared: r.prepare(), dest_root_norm: dest_root(r).map(|d| norm(&d)) });
             }
         }
     }
@@ -338,6 +340,7 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
     }
 
     // 1. which rule takes which file, and where it wants it
+    let fold_names = usable.iter().any(|u| u.prepared.needs_folded());
     let mut cands: Vec<Cand> = Vec::new();
     for (fi, f) in facts.iter().enumerate() {
         if f.hidden || is_partial_download(&f.name) {
@@ -352,7 +355,8 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
             continue;
         }
         let parent = parent_slice(&src_norm);
-        let Some((ui, u)) = usable.iter().enumerate().find(|(_, u)| covers(u, &rules[u.idx], &parent) && rules[u.idx].matches(f, ctx.now_ms)) else { continue };
+        let folded = fold_names.then(|| PreparedFact::new(f));
+        let Some((ui, u)) = usable.iter().enumerate().find(|(_, u)| covers(u, &rules[u.idx], &parent) && u.prepared.matches(f, folded.as_ref(), ctx.now_ms)) else { continue };
         let rule = &rules[u.idx];
         if let (Some(target), Some(root)) = (&f.link_target, &u.dest_root_norm)
             && is_inside(&norm(target), root)
@@ -385,9 +389,10 @@ pub fn plan(rules: &[Rule], facts: &[FileFact], ctx: &PlanContext) -> Plan {
         result.path = dest.clone();
         result.name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         result.kind = (ctx.classify)(&ext_of(&result.name).to_lowercase());
+        let folded = fold_names.then(|| PreparedFact::new(&result));
         let again = by_root.get(root.as_str()).into_iter().flatten().any(|&x| {
             let xr = &rules[usable[x].idx];
-            (xr.subfolders || &*dest_dir == root.as_str()) && xr.matches(&result, ctx.now_ms)
+            (xr.subfolders || &*dest_dir == root.as_str()) && usable[x].prepared.matches(&result, folded.as_ref(), ctx.now_ms)
         });
         if again {
             looping.insert(c.rule);
