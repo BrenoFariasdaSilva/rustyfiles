@@ -203,18 +203,18 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
     // a file in it)
     let mut reserved = HashSet::new();
     let mut written = HashSet::new();
-    let parents: HashSet<String> = items
-        .iter()
-        .filter_map(|i| safe_rel(&i.name))
-        .inspect(|rel| {
-            if clash == Clash::Replace {
-                reserved.insert(rel.to_string_lossy().to_lowercase());
-            }
-        })
-        .flat_map(|rel| rel.ancestors().skip(1).map(|p| p.to_string_lossy().to_lowercase()).collect::<Vec<_>>())
-        .collect();
+    // each name is made safe once and kept for the loop below, not worked out again per item
+    let rels: Vec<Option<PathBuf>> = items.iter().map(|i| safe_rel(&i.name)).collect();
+    let mut parents: HashSet<String> = HashSet::new();
+    for rel in rels.iter().flatten() {
+        if clash == Clash::Replace {
+            reserved.insert(rel.to_string_lossy().to_lowercase());
+        }
+        parents.extend(rel.ancestors().skip(1).map(|p| p.to_string_lossy().to_lowercase()));
+    }
     for (index, item) in items.iter().enumerate() {
-        let Some(rel) = safe_rel(&item.name) else { continue };
+        let Some(rel) = &rels[index] else { continue };
+        let rel = rel.clone();
         let key = rel.to_string_lossy().to_lowercase();
         let is_dir = item.is_dir || parents.contains(&key);
         let mut parts: Vec<String> = rel.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -232,17 +232,18 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
             replace = false;
         }
         let first = parts[0].clone();
+        let first_lower = first.to_lowercase();
         let folder = is_dir || parts.len() > 1;
-        let known = if folder { folders.get(&first.to_lowercase()).cloned() } else { None };
+        let known = if folder { folders.get(&first_lower).cloned() } else { None };
         let name = known.unwrap_or_else(|| {
-            let there = !used.contains(&first.to_lowercase()) && taken(&dest.join(&first));
+            let there = !used.contains(&first_lower) && taken(&dest.join(&first));
             let name = match clash {
                 Clash::Skip if there => None,
                 Clash::Replace => Some(first.clone()),
                 _ => Some(free_name(&first, folder, |n| !used.contains(&n.to_lowercase()) && !taken(&dest.join(n)))),
             };
             if folder {
-                folders.insert(first.to_lowercase(), name.clone());
+                folders.insert(first_lower.clone(), name.clone());
             }
             if let Some(n) = &name
                 && used.insert(n.to_lowercase())
