@@ -738,30 +738,44 @@ pub mod complete {
         if !dir.starts_with('/') {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        let Ok(entries) = std::fs::read_dir(dir) else { return out };
+        let mut out: Vec<(String, usize, PathBuf)> = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
             // A typed dot asks for the hidden ones (issue 2909): the rest stay out unless asked for.
             if !include_hidden && name.starts_with('.') && !prefix.starts_with('.') {
                 continue;
             }
-            if !name.to_lowercase().starts_with(&prefix) {
+            // the prefix, already lower-cased, against the name folded a character at a time:
+            // the same answer as lower-casing the whole name, without copying it
+            let mut folded = name.chars().flat_map(|c| c.to_lowercase());
+            if !prefix.chars().all(|p| folded.next() == Some(p)) {
                 continue;
             }
-            // (a link to a folder counts, as it does in the file list)
-            let path = PathBuf::from(dir).join(entry.file_name());
-            if !path.is_dir() {
+            // (a link to a folder counts, as it does in the file list; only a link needs asking)
+            let path = PathBuf::from(dir).join(&file_name);
+            let is_dir = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => true,
+                Ok(kind) if !kind.is_symlink() => false,
+                _ => path.is_dir(),
+            };
+            if !is_dir {
                 continue;
             }
-            out.push(path);
+            let at = out.len();
+            out.push((name.into_owned(), at, path));
         }
-        out.sort_by(|a, b| {
-            rf_core::sort::natural_cmp(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy())
-        });
-        out.truncate(limit);
-        out
+        // only the ones shown are sorted; the read order breaks ties, as the stable sort did
+        let by_name = |a: &(String, usize, PathBuf), b: &(String, usize, PathBuf)| {
+            rf_core::sort::natural_cmp(&a.0, &b.0).then(a.1.cmp(&b.1))
+        };
+        if out.len() > limit {
+            out.select_nth_unstable_by(limit - 1, by_name);
+            out.truncate(limit);
+        }
+        out.sort_by(by_name);
+        out.into_iter().map(|(_, _, path)| path).collect()
     }
 
     /// `~` and `~/...` with the user's folder, as a shell and the address bar read them; any other
