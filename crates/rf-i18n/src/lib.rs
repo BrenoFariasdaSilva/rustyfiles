@@ -501,6 +501,12 @@ pub fn key_id(key: &str) -> u32 {
     key.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
 }
 
+/// The id of an English-keyed text ("en:<en>"), hashed from its two parts so `tx` does not
+/// build a string on every frame just to hash it. The id is the same as `key_id` of the joined text.
+fn en_key_id(en: &str) -> u32 {
+    "en:".bytes().chain(en.bytes()).fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
 /// Looks `key` up in the active non-Turkish language (None when missing).
 fn lookup(key: &str) -> Option<&'static str> {
     match active() {
@@ -546,7 +552,7 @@ pub fn tx(tr: &'static str, en: &'static str) -> &'static str {
     match active() {
         Lang::Tr | Lang::System => tr,
         Lang::En => en,
-        Lang::Other(i) => table(i).and_then(|t| t.get(key_id(&format!("en:{en}")))).unwrap_or(en),
+        Lang::Other(i) => table(i).and_then(|t| t.get(en_key_id(en))).unwrap_or(en),
     }
 }
 
@@ -713,6 +719,7 @@ mod tests {
     fn ids_match_the_tools() {
         // python: fnv1a32("Aranacak metin") in scripts → 29b4f21c
         assert_eq!(format!("{:08x}", key_id("Aranacak metin")), "29b4f21c");
+        assert_eq!(en_key_id("Light"), key_id("en:Light"));
     }
 
     #[test]
