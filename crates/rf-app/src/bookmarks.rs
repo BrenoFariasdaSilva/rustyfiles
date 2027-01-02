@@ -235,36 +235,61 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Vec<Bookmark>) + 'static) {
 /// (old, new) paths of one batch.
 pub fn follow(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
     ensure_loaded(cx);
-    if is_loading(cx) || followed(&mut cx.global::<Bookmarks>().items.to_vec(), pairs) {
+    // A read-only pass first: the tree is cloned only when a bookmark will actually move.
+    if is_loading(cx) || followed(&cx.global::<Bookmarks>().items, pairs) {
         let pairs = pairs.to_vec();
         update(cx, move |items| {
-            followed(items, &pairs);
+            followed_apply(items, &pairs);
         });
     }
 }
 
-/// [`follow`] on the list itself. Whether any did. Every target is looked up once, so two folders may take each other's names. A
+/// The renamed path a bookmark target goes to, if any: the nearest renamed folder above it (or itself).
+fn followed_to(old: &Path, map: &std::collections::HashMap<&Path, &Path>) -> Option<PathBuf> {
+    old.ancestors().find_map(|a| {
+        map.get(a).map(|to| {
+            let rest = old.strip_prefix(a).unwrap_or(Path::new(""));
+            if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) }
+        })
+    })
+}
+
+/// The pairs by their old path: the last of a repeated old path wins, as the longest-match scan had it.
+fn pair_map(pairs: &[(PathBuf, PathBuf)]) -> std::collections::HashMap<&Path, &Path> {
+    pairs.iter().map(|(from, to)| (from.as_path(), to.as_path())).collect()
+}
+
+/// Whether any bookmark would follow `pairs`, without touching the list.
+fn followed(items: &[Bookmark], pairs: &[(PathBuf, PathBuf)]) -> bool {
+    fn walk(items: &[Bookmark], map: &std::collections::HashMap<&Path, &Path>) -> bool {
+        items.iter().any(|item| match item {
+            Bookmark::Folder { children, .. } => walk(children, map),
+            Bookmark::Link { target, .. } => local_path(target).is_some_and(|old| followed_to(&old, map).is_some()),
+        })
+    }
+    walk(items, &pair_map(pairs))
+}
+
+/// [`follow`] on the list itself. Every target is looked up once, so two folders may take each other's names. A
 /// bookmark that has the name of its folder or file gets the new one; a name of the user's own stays.
-fn followed(items: &mut [Bookmark], pairs: &[(PathBuf, PathBuf)]) -> bool {
-    let mut changed = false;
-    for item in items {
-        match item {
-            Bookmark::Folder { children, .. } => changed |= followed(children, pairs),
-            Bookmark::Link { name, target } => {
-                let Some(old) = local_path(target) else { continue };
-                let goes = |(from, to): &(PathBuf, PathBuf)| crate::places::pins_after(std::slice::from_ref(&old), from, Some(to))?.pop();
-                // (the nearest one, when a folder and something in it were both renamed)
-                let nearest = pairs.iter().filter_map(|p| Some((p.0.as_os_str().len(), goes(p)?))).max_by_key(|(len, _)| *len);
-                let Some((_, new)) = nearest else { continue };
-                if *name == Bookmark::for_path(&old).name() {
-                    *name = Bookmark::for_path(&new).name().to_string();
+fn followed_apply(items: &mut [Bookmark], pairs: &[(PathBuf, PathBuf)]) {
+    let map = pair_map(pairs);
+    fn walk(items: &mut [Bookmark], map: &std::collections::HashMap<&Path, &Path>) {
+        for item in items {
+            match item {
+                Bookmark::Folder { children, .. } => walk(children, map),
+                Bookmark::Link { name, target } => {
+                    let Some(old) = local_path(target) else { continue };
+                    let Some(new) = followed_to(&old, map) else { continue };
+                    if *name == Bookmark::for_path(&old).name() {
+                        *name = Bookmark::for_path(&new).name().to_string();
+                    }
+                    *target = new.to_string_lossy().into_owned();
                 }
-                *target = new.to_string_lossy().into_owned();
-                changed = true;
             }
         }
     }
-    changed
+    walk(items, &map);
 }
 
 /// The bookmarks of tag `id` follow it: renamed from `old` to `new`, or deleted (`None`), which takes them off the bar.
@@ -562,6 +587,27 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bookmarks_follow_the_nearest_renamed_folder() {
+        let mut items = vec![
+            Bookmark::Link { name: "file.txt".into(), target: r"C:\Work\App\file.txt".into() },
+            Bookmark::Link { name: "Mine".into(), target: r"C:\Work\notes.txt".into() },
+            Bookmark::Link { name: "Other".into(), target: r"D:\Elsewhere\x.txt".into() },
+        ];
+        let pairs = vec![
+            (PathBuf::from(r"C:\Work"), PathBuf::from(r"C:\Job")),
+            (PathBuf::from(r"C:\Work\App"), PathBuf::from(r"C:\Apps\App2")),
+        ];
+        assert!(followed(&items, &pairs));
+        followed_apply(&mut items, &pairs);
+        let targets: Vec<&str> = items.iter().map(|b| match b { Bookmark::Link { target, .. } => target.as_str(), _ => "" }).collect();
+        assert_eq!(targets, [r"C:\Apps\App2\file.txt", r"C:\Job\notes.txt", r"D:\Elsewhere\x.txt"]);
+        // a swap: each takes the other's name, looked up once
+        let mut items = vec![Bookmark::Link { name: "A".into(), target: r"C:\A".into() }];
+        followed_apply(&mut items, &[(PathBuf::from(r"C:\A"), PathBuf::from(r"C:\B")), (PathBuf::from(r"C:\B"), PathBuf::from(r"C:\A"))]);
+        assert!(matches!(&items[0], Bookmark::Link { target, .. } if target == r"C:\B"));
     }
 
     #[test]
