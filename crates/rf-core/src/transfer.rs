@@ -180,6 +180,12 @@ impl SpeedHistory {
             self.buckets.push_back(0);
             self.at = ix;
         }
+        if ix.saturating_sub(self.at) > HISTORY_BARS as u64 {
+            // a gap past the kept bars: every old bar is gone, do not walk it bucket by bucket
+            self.buckets.clear();
+            self.buckets.resize(HISTORY_BARS, 0);
+            self.at = ix;
+        }
         while self.at < ix {
             // a stretch with no report is a stretch of 0
             self.buckets.push_back(0);
@@ -927,6 +933,19 @@ mod tests {
         assert!(n[0] > 0.85);
         assert_eq!(normalized(&[0.0, 0.0]), vec![0.0, 0.0]);
         assert!(normalized(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_history_after_a_long_gap_starts_from_empty_bars() {
+        let mut h = SpeedHistory::default();
+        h.push(0.0, 100);
+        h.push(2.0, 300);
+        let year = 365.0 * 24.0 * 3600.0;
+        h.push(year, 400);
+        // the 100 bytes since the last report land in the newest bar; the rest are empty
+        assert_eq!(h.bars(year).last(), Some(&200.0));
+        assert_eq!(h.bars(year).len(), HISTORY_BARS);
+        assert!(h.bars(year)[..HISTORY_BARS - 1].iter().all(|&b| b == 0.0));
     }
 
     #[test]
