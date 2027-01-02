@@ -59,7 +59,9 @@ pub fn entries(query: &str, ranking: &Ranking, local: &[Item], files: &[Item], s
     // (the "*" of a multiplication is not a wildcard: what the index matched with it is noise)
     let files = if answer.is_some() && query.contains('*') { &[] } else { files };
     // (a typed path is among the local rows, and the index may know the same place)
-    let files = files.iter().filter(|f| !local.iter().any(|l| l.target.key() == f.target.key())).cloned().collect();
+    // (each local key made once, not once per pair: a key formats and lowercases its path)
+    let local_keys: std::collections::HashSet<String> = local.iter().map(|l| l.target.key()).collect();
+    let files = files.iter().filter(|f| !local_keys.contains(&f.target.key())).cloned().collect();
     let merged = merge_with(ranking.weights(), local.to_vec(), files);
     let mut out: Vec<Entry> = answer.map(crate::quick_search::calc_item).into_iter().chain(merged).map(Entry::Item).collect();
     if state == Files::NoMain {
