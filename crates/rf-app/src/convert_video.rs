@@ -390,10 +390,10 @@ mod tests {
 
     #[test]
     fn only_a_selection_of_videos_gets_the_menu() {
-        let p = |s: &str| PathBuf::from(s);
-        assert!(!targets(&[p("a.mp4"), p("b.MKV")]).is_empty());
-        assert!(targets(&[p("a.mp4"), p("notes.txt")]).is_empty());
+        let e = |s: &str| s.to_string();
+        assert!(!targets(&[e("mp4"), e("mkv")]).is_empty());
+        assert!(targets(&[e("mp4"), e("txt")]).is_empty());
         assert!(targets(&[]).is_empty());
-        assert!(targets(&[p("a.png")]).is_empty());
+        assert!(targets(&[e("png")]).is_empty());
     }
 }
