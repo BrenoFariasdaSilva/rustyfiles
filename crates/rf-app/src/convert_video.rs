@@ -196,8 +196,7 @@ pub fn convert_all(
 
 
 /// The targets of the "Dönüştür" menu for a selection; empty unless every item is a video (told by the names alone).
-pub fn targets(items: &[PathBuf]) -> Vec<VideoTarget> {
-    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+pub fn targets(exts: &[String]) -> Vec<VideoTarget> {
     // (asked only when a video is there: the question starts a thread the first time)
     if !exts.is_empty() && exts.iter().all(|e| rf_convert::is_video(e)) {
         video::video_targets(exts.iter().map(String::as_str), rf_win::convert_video::encoders_cached())
