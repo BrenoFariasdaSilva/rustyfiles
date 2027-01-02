@@ -102,6 +102,15 @@ impl Question {
             Question::Pair { peer, .. } => format!("pair-{peer}"),
         }
     }
+
+    /// Whether this question is asked in a toast, without making its key string to look it up:
+    /// the window asks this of every question on every frame it draws.
+    fn in_toast(&self, f: &Ferry) -> bool {
+        match self {
+            Question::Offer(o) => f.toast_offers.contains(&o.id),
+            Question::Pair { peer, .. } => f.toast_pairs.contains(peer),
+        }
+    }
 }
 
 /// What it was started with: a change of any of these starts it anew (the crate takes them once).
@@ -123,8 +132,10 @@ pub struct Ferry {
     /// The transfers coming in, with the name of the device they come from (for the toast when they arrive).
     incoming: HashMap<u64, String>,
     questions: Vec<Question>,
-    /// The questions asked in a toast (by key); the others are asked in the window.
-    in_toast: std::collections::HashSet<String>,
+    /// The questions asked in a toast, by offer id and by pairing peer; the others are asked in the window.
+    /// Kept apart so checking one does not remake its key string (see [`Question::in_toast`]).
+    toast_offers: std::collections::HashSet<u64>,
+    toast_pairs: std::collections::HashSet<String>,
     /// The devices this PC's user said no to pairing with: that pairing's end is not a failure to tell them about.
     declined: std::collections::HashSet<String>,
     window: Option<WindowHandle<QuestionView>>,
@@ -227,6 +238,26 @@ fn start(w: Started, cx: &mut App) {
     }
 }
 
+impl Ferry {
+    fn toast_insert(&mut self, q: &Question) {
+        match q {
+            Question::Offer(o) => { self.toast_offers.insert(o.id); }
+            Question::Pair { peer, .. } => { self.toast_pairs.insert(peer.clone()); }
+        }
+    }
+
+    /// Takes the question with this key out of the toasts. Whether it was in one.
+    fn toast_remove(&mut self, key: &str) -> bool {
+        if let Some(id) = key.strip_prefix("offer-").and_then(|n| n.parse::<u64>().ok()) {
+            self.toast_offers.remove(&id)
+        } else if let Some(peer) = key.strip_prefix("pair-") {
+            self.toast_pairs.remove(peer)
+        } else {
+            false
+        }
+    }
+}
+
 fn stop(cx: &mut App) {
     let f = cx.global_mut::<Ferry>();
     f.started = None;
@@ -234,8 +265,11 @@ fn stop(cx: &mut App) {
     f.problem = None;
     f.questions.clear();
     f.declined.clear();
-    for key in f.in_toast.drain() {
-        rf_win::toast_post::remove(crate::installer::APP_ID, &key);
+    for id in f.toast_offers.drain() {
+        rf_win::toast_post::remove(crate::installer::APP_ID, &format!("offer-{id}"));
+    }
+    for peer in f.toast_pairs.drain() {
+        rf_win::toast_post::remove(crate::installer::APP_ID, &format!("pair-{peer}"));
     }
     f.incoming.clear();
     f.viewing = None;
@@ -432,10 +466,10 @@ fn ask(q: Question, cx: &mut App) {
     let toasted = toast_question(&q, cx);
     let f = cx.global_mut::<Ferry>();
     f.questions.retain(|x| x.key() != key);
-    f.questions.push(q);
     if toasted {
-        f.in_toast.insert(key.clone());
+        f.toast_insert(&q);
     }
+    f.questions.push(q);
     f.next_ask += 1;
     let this = f.next_ask;
     f.asked.insert(key.clone(), this);
@@ -480,7 +514,7 @@ fn forget_question(key: &str, cx: &mut App) {
     let f = cx.global_mut::<Ferry>();
     f.questions.retain(|x| x.key() != key);
     f.asked.remove(key);
-    if f.in_toast.remove(key) {
+    if f.toast_remove(key) {
         rf_win::toast_post::remove(crate::installer::APP_ID, key);
     }
     sync_window(cx);
@@ -561,7 +595,7 @@ fn on_toast(arg: &str, cx: &mut App) {
         }
         // a click on the question's toast itself: it goes away, so the question moves to the window
         "show" => {
-            cx.global_mut::<Ferry>().in_toast.remove(rest);
+            cx.global_mut::<Ferry>().toast_remove(rest);
             sync_window(cx);
         }
         "open" => {
@@ -642,7 +676,7 @@ fn mark_tree(path: &std::path::Path, from: &str) {
 /// The question window: open while a question is asked in it (not in a toast), closed when none is, redrawn when they change.
 fn sync_window(cx: &mut App) {
     let Some(f) = cx.try_global::<Ferry>() else { return };
-    let empty = f.questions.iter().all(|q| f.in_toast.contains(&q.key()));
+    let empty = f.questions.iter().all(|q| q.in_toast(f));
     let window = f.window;
     // (an answer comes from a click IN the window, while the window is busy and cannot be updated: the update failed, the handle
     // was dropped all the same, and the empty window stayed on the screen with nothing to close it, issue 394; so it is done next)
@@ -737,7 +771,7 @@ impl Render for QuestionView {
         // (the questions asked in a toast are not asked here too)
         let questions: Vec<Question> = cx
             .try_global::<Ferry>()
-            .map(|f| f.questions.iter().filter(|q| !f.in_toast.contains(&q.key())).cloned().collect())
+            .map(|f| f.questions.iter().filter(|q| !q.in_toast(f)).cloned().collect())
             .unwrap_or_default();
         let Some(q) = questions.first().cloned() else {
             // nothing left to ask: the window goes, whatever lost it (it stayed on the screen, empty, issue 394)
