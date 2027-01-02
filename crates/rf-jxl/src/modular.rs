@@ -250,7 +250,7 @@ mod constant_tests {
 
     #[test]
     fn a_constant_channel_makes_the_same_tokens_as_the_built_one() {
-        for (w, h, value) in [(1, 1, 7), (32, 32, 7), (5, 3, 0), (3, 5, -2), (0, 4, 7)] {
+        for (w, h, value) in [(1, 1, 7), (32, 32, 7), (5, 3, 0), (3, 5, -2)] {
             let ch = Chan { w, h, data: vec![value; w * h] };
             let mut built = Vec::new();
             encode_gradient(&ch, PRED_GRADIENT, 3, &mut built);
@@ -259,5 +259,9 @@ mod constant_tests {
             let pairs = |toks: &[Token]| toks.iter().map(|t| (t.ctx, t.val)).collect::<Vec<_>>();
             assert_eq!(pairs(&direct), pairs(&built), "{w}x{h} of {value}");
         }
+        // (one without a pixel makes none; `encode_gradient` is never given such a channel)
+        let mut none = Vec::new();
+        encode_constant(0, 4, 7, 3, &mut none);
+        assert!(none.is_empty());
     }
 }
