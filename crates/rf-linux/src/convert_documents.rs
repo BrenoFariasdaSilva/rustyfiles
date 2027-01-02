@@ -7,8 +7,9 @@
 //! Runs on a worker thread: decoding blocks.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use rf_convert::{Picture, PictureFormat, PictureOptions};
 
@@ -196,9 +197,46 @@ pub(crate) fn need_poppler() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How long poppler may take to read a PDF, or to draw a page for the preview.
+const SHOW_WITHIN: Duration = Duration::from_secs(60);
+/// How long it may take for one page of a conversion, which may be asked for at many dots an inch.
+const DRAW_WITHIN: Duration = Duration::from_secs(600);
+
+/// Runs `cmd` and gives what it said, as `Command::output` does, but ends it after `limit`: a PDF poppler never finishes with held
+/// its worker thread and left the program running for good (issue 9029).
+fn output_within(cmd: &mut Command, limit: Duration) -> anyhow::Result<std::process::Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn()?;
+    // (read while it runs: a program whose pipe is full waits for ever)
+    fn all(from: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            if let Some(mut from) = from {
+                let _ = from.read_to_end(&mut said);
+            }
+            said
+        })
+    }
+    let (stdout, stderr) = (all(child.stdout.take()), all(child.stderr.take()));
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(5)),
+            other => {
+                crate::thumbnails::stop_group(&mut child);
+                other?;
+                anyhow::bail!("poppler did not finish within {} s", limit.as_secs());
+            }
+        }
+    };
+    Ok(std::process::Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() })
+}
+
 /// How many pages `pdf` has and how big they are. A PDF with a password, or one poppler cannot read, is an error with poppler's words.
 pub(crate) fn pdf_info(pdf: &Path) -> anyhow::Result<PdfInfo> {
-    let out = Command::new("pdfinfo").args(["-f", "1", "-l", "100000"]).arg(std::path::absolute(pdf)?).output()?;
+    let out = output_within(Command::new("pdfinfo").args(["-f", "1", "-l", "100000"]).arg(std::path::absolute(pdf)?), SHOW_WITHIN)?;
     anyhow::ensure!(out.status.success(), "{}", poppler_said(&out));
     let info = parse_pdfinfo(&String::from_utf8_lossy(&out.stdout));
     anyhow::ensure!(info.pages > 0, "the PDF has no pages");
@@ -243,11 +281,13 @@ impl Drop for Scratch {
 fn draw_page(pdf: &Path, n: u32, dpi: u32, scratch: &Scratch) -> anyhow::Result<(u32, u32, Vec<u8>)> {
     let base = scratch.0.join("page");
     let page = n.to_string();
-    let out = Command::new("pdftoppm")
-        .args(["-png", "-singlefile", "-r", &dpi.to_string(), "-f", &page, "-l", &page])
-        .arg(std::path::absolute(pdf)?)
-        .arg(&base)
-        .output()?;
+    let out = output_within(
+        Command::new("pdftoppm")
+            .args(["-png", "-singlefile", "-r", &dpi.to_string(), "-f", &page, "-l", &page])
+            .arg(std::path::absolute(pdf)?)
+            .arg(&base),
+        DRAW_WITHIN,
+    )?;
     anyhow::ensure!(out.status.success(), "page {n}: {}", poppler_said(&out));
     let file = base.with_extension("png");
     let img = image::open(&file)?.into_rgba8();
@@ -262,11 +302,13 @@ pub(crate) fn render_page(pdf: &Path, n: u32, width: u32) -> anyhow::Result<imag
     let scratch = Scratch::new()?;
     let base = scratch.0.join("page");
     let page = n.to_string();
-    let out = Command::new("pdftoppm")
-        .args(["-png", "-singlefile", "-scale-to-x", &width.to_string(), "-scale-to-y", "-1", "-f", &page, "-l", &page])
-        .arg(std::path::absolute(pdf)?)
-        .arg(&base)
-        .output()?;
+    let out = output_within(
+        Command::new("pdftoppm")
+            .args(["-png", "-singlefile", "-scale-to-x", &width.to_string(), "-scale-to-y", "-1", "-f", &page, "-l", &page])
+            .arg(std::path::absolute(pdf)?)
+            .arg(&base),
+        SHOW_WITHIN,
+    )?;
     anyhow::ensure!(out.status.success(), "page {n}: {}", poppler_said(&out));
     Ok(image::open(base.with_extension("png"))?.into_rgba8())
 }
@@ -395,6 +437,17 @@ mod tests {
         assert!((f64::from(dpi) * 80.0).powi(2) <= MAX_PAGE_PIXELS as f64, "{dpi} dpi");
         // nothing is ever asked of poppler at 0 dpi
         assert_eq!(dpi_for(595.0, 842.0, 0), 1);
+    }
+
+    #[test]
+    fn a_program_that_does_not_end_is_ended() {
+        let start = Instant::now();
+        assert!(output_within(Command::new("sleep").arg("60"), Duration::from_millis(50)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(30));
+        // more than a pipe holds, and both outputs
+        let out = output_within(Command::new("sh").args(["-c", "head -c 300000 /dev/zero; echo said >&2"]), Duration::from_secs(30)).unwrap();
+        assert!(out.status.success());
+        assert_eq!((out.stdout.len(), out.stderr.as_slice()), (300_000, b"said\n".as_slice()));
     }
 
     #[test]

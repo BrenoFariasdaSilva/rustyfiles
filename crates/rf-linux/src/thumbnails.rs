@@ -309,7 +309,7 @@ fn fill_codes(word: &str, path: &str, uri: &str, out: &str, px: &str) -> String 
 
 /// Ends a program that was started as its own process group, and every program it started: a thumbnailer that is a script left its
 /// converter running (issue 9031).
-fn stop_group(child: &mut std::process::Child) {
+pub(crate) fn stop_group(child: &mut std::process::Child) {
     if let Ok(group) = libc::pid_t::try_from(child.id()) {
         // SAFETY: only sends a signal. The child is not waited for yet, so its number is still its own.
         unsafe { libc::killpg(group, libc::SIGKILL) };
