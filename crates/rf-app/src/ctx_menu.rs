@@ -3000,7 +3000,8 @@ fn variable_names(items: &[PathBuf], dir: &std::path::Path) -> Vec<String> {
         .filter(|n| n.chars().count() >= 2)
         .collect();
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
-    names.dedup();
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
     names
 }
 
@@ -3010,13 +3011,20 @@ fn variable_names(items: &[PathBuf], dir: &std::path::Path) -> Vec<String> {
 pub(crate) fn command_key(title: &str, names: &[String]) -> (String, String) {
     const MARK: char = '\u{1}';
     let mut t = title.replace('&', "");
+    // (taking a name out only puts MARK in its place, so no ellipsis can appear that was not there)
+    let ellipsis = t.contains("...") || t.contains('\u{2026}');
     for n in names {
-        if let Some(cut) = without_name(&t, n, MARK) {
+        if n.len() <= t.len()
+            && let Some(cut) = without_name(&t, n, MARK)
+        {
             t = cut;
             continue;
         }
+        if !ellipsis {
+            continue;
+        }
         // a start of the name, of 6 characters or more, cut short with an ellipsis
-        let cuts: Vec<usize> = n.char_indices().map(|(i, _)| i).filter(|&i| n[..i].chars().count() >= 6).collect();
+        let cuts: Vec<usize> = n.char_indices().skip(6).map(|(i, _)| i).collect();
         for &end in cuts.iter().rev() {
             let start = &n[..end];
             if let Some(cut) = ["...", "…"].iter().find_map(|e| without_name(&t, &format!("{start}{e}"), MARK)) {
