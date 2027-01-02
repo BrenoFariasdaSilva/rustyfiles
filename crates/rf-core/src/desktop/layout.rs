@@ -156,6 +156,9 @@ struct Board<'a> {
     grids: Vec<Grid>,
     order: Vec<usize>,
     taken: Vec<HashSet<Cell>>,
+    /// Where the first free cell on each monitor can start being looked for: taken cells only grow while a board lives, so
+    /// every cell before this is taken for good. Without it, placing each fresh icon re-tested every taken cell before it.
+    next_free: Vec<usize>,
     exact: Vec<HashSet<(Cell, i32, i32)>>,
     align: bool,
     placed: &'a mut BTreeMap<ItemId, Placement>,
@@ -171,13 +174,30 @@ impl Board<'_> {
         self.exact[m].insert((c, dx, dy));
         self.placed.insert(id.clone(), Placement { monitor: m, cell: c, dx, dy });
     }
-    /// First free cell on `m`, else on the other monitors in order.
-    fn put_first_free(&mut self, id: &ItemId, prefer: Option<usize>) -> bool {
-        let mut tries: Vec<usize> = prefer.into_iter().collect();
-        tries.extend(self.order.iter().copied().filter(|m| Some(*m) != prefer));
-        for m in tries {
-            if let Some(c) = self.grids[m].first_free(&self.taken[m]) {
+    /// The first free cell on `m`, if it has one.
+    fn put_first_on(&mut self, id: &ItemId, m: usize) -> bool {
+        match self.grids[m].first_free_from(&self.taken[m], self.next_free[m]) {
+            Some((c, i)) => {
+                self.next_free[m] = i + 1;
                 self.put(id, m, c, 0, 0);
+                true
+            }
+            None => {
+                self.next_free[m] = self.grids[m].len();
+                false
+            }
+        }
+    }
+    /// First free cell on the preferred monitor, else on the other monitors in order.
+    fn put_first_free(&mut self, id: &ItemId, prefer: Option<usize>) -> bool {
+        if let Some(m) = prefer
+            && self.put_first_on(id, m)
+        {
+            return true;
+        }
+        for i in 0..self.order.len() {
+            let m = self.order[i];
+            if Some(m) != prefer && self.put_first_on(id, m) {
                 return true;
             }
         }
@@ -266,7 +286,7 @@ impl Store {
         let n = monitors.len();
         let align = self.align_to_grid;
         let mut placed = BTreeMap::new();
-        let mut board = Board { grids, order: order.clone(), taken: vec![HashSet::new(); n], exact: vec![HashSet::new(); n], align, placed: &mut placed };
+        let mut board = Board { grids, order: order.clone(), taken: vec![HashSet::new(); n], next_free: vec![0; n], exact: vec![HashSet::new(); n], align, placed: &mut placed };
 
         if self.auto_arrange {
             for id in items {
@@ -629,6 +649,7 @@ impl Store {
             grids,
             order: monitor_order(monitors),
             taken: vec![HashSet::new(); n],
+            next_free: vec![0; n],
             exact: vec![HashSet::new(); n],
             align: self.align_to_grid,
             placed: &mut out.placed,
@@ -638,9 +659,8 @@ impl Store {
         let mut homeless: Vec<&ItemId> = Vec::new();
         for id in listing.shown {
             let home = before.placed.get(id).map(|p| p.monitor).or(first);
-            match home.and_then(|m| board.grids[m].first_free(&board.taken[m]).map(|c| (m, c))) {
-                Some((m, c)) => board.put(id, m, c, 0, 0),
-                None => homeless.push(id),
+            if !home.is_some_and(|m| board.put_first_on(id, m)) {
+                homeless.push(id);
             }
         }
         for id in homeless {
