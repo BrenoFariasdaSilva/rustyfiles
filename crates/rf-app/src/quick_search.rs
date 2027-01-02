@@ -217,6 +217,7 @@ fn start_menu_program_dirs() -> Vec<PathBuf> {
 fn ensure_apps_watches() {
     APPS_WATCHES.get_or_init(|| {
         let mut out = Vec::new();
+        shortcuts_changed(&start_menu_program_dirs(), &mut SHORTCUTS.lock().unwrap_or_else(|p| p.into_inner()));
         for dir in start_menu_program_dirs() {
             if !dir.is_dir() {
                 continue;
@@ -230,13 +231,64 @@ fn ensure_apps_watches() {
     });
 }
 
+/// A file of the Start menu's folders as it was last seen: its size and change time, and a hash of what is in it.
+type SeenFile = (u64, Option<SystemTime>, u64);
+
+/// The files of the Start menu's folders as they were when "All apps" was last asked for because of them.
+static SHORTCUTS: std::sync::LazyLock<Mutex<HashMap<PathBuf, SeenFile>>> = std::sync::LazyLock::new(Default::default);
+
+/// Whether a file under `dirs` came, went or holds something else than in `seen`, which is brought up to date. Only a file whose size
+/// or time changed is read. Blocks (disk).
+fn shortcuts_changed(dirs: &[PathBuf], seen: &mut HashMap<PathBuf, SeenFile>) -> bool {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut now = HashMap::with_capacity(seen.len());
+    let mut changed = false;
+    let mut left = dirs.to_vec();
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            let path = entry.path();
+            if meta.is_dir() {
+                left.push(path);
+                continue;
+            }
+            let (len, time) = (meta.len(), meta.modified().ok());
+            let old = seen.get(&path);
+            let hash = match old {
+                Some(&(l, t, hash)) if l == len && t == time => hash,
+                _ => {
+                    let mut h = DefaultHasher::new();
+                    std::fs::read(&path).unwrap_or_default().hash(&mut h);
+                    h.finish()
+                }
+            };
+            changed |= old.is_none_or(|o| o.2 != hash);
+            now.insert(path, (len, time, hash));
+        }
+    }
+    changed |= now.len() != seen.len();
+    *seen = now;
+    changed
+}
+
+/// Counts the changes: one that comes while the list is being read again has it read once more.
+static APPS_CHANGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Whether the thread of [`invalidate_apps`] runs: one at a time, so that many changes in a row do not pile up listings.
+static APPS_FOLLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called by the folder watch. WHY it looks at the files first (issue 9362): every event in the Start menu's folders, also one that
+/// changes no shortcut (an attribute, the same file written again), had the shell list all apps four times, and each listing makes
+/// Windows' State Repository read its database for every packaged app.
 fn invalidate_apps() {
-    if APPS_DIRTY.swap(true, std::sync::atomic::Ordering::AcqRel) {
+    use std::sync::atomic::Ordering;
+    if !shortcuts_changed(&start_menu_program_dirs(), &mut SHORTCUTS.lock().unwrap_or_else(|p| p.into_inner())) {
         return;
     }
-    std::thread::Builder::new()
-        .name("quick-search-refresh-apps".into())
-        .spawn(|| {
+    APPS_CHANGE.fetch_add(1, Ordering::AcqRel);
+    APPS_DIRTY.store(true, Ordering::Release);
+    spawn_dirty_refresh_with(&APPS_FOLLOWED, || {
+        loop {
+            let change = APPS_CHANGE.load(Ordering::Acquire);
             let before = apps_if_read();
             if let Some(now) = refresh_apps_now()
                 && before.is_none_or(|b| *b != *now)
@@ -247,8 +299,11 @@ fn invalidate_apps() {
                 std::thread::sleep(wait);
                 read_apps_once_more();
             }
-        })
-        .ok();
+            if APPS_CHANGE.load(Ordering::Acquire) == change {
+                return;
+            }
+        }
+    });
 }
 
 /// Issue 2662: the shell's AppsFolder shows a change in the Start menu's folders only some seconds later (measured on Windows 11: about
@@ -3133,6 +3188,33 @@ impl Render for QuickSearch {
 
 #[cfg(test)]
 mod tests {
+    /// Issue 9362: an event in the Start menu's folders that changes no shortcut does not have the apps listed again.
+    #[test]
+    fn only_a_shortcut_that_came_went_or_differs_is_a_change() {
+        let root = std::env::temp_dir().join(format!("rf-start-shortcuts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Folder")).unwrap();
+        let (a, b) = (root.join("a.lnk"), root.join("Folder").join("b.lnk"));
+        std::fs::write(&a, b"one").unwrap();
+        let dirs = [root.clone(), root.join("not there")];
+        let mut seen = std::collections::HashMap::new();
+        assert!(super::shortcuts_changed(&dirs, &mut seen), "the first look");
+        assert!(!super::shortcuts_changed(&dirs, &mut seen), "nothing happened");
+        // the same file written again, with another time
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::write(&a, b"one").unwrap();
+        std::fs::File::options().write(true).open(&a).unwrap().set_modified(later).unwrap();
+        assert!(!super::shortcuts_changed(&dirs, &mut seen), "the same content");
+        std::fs::write(&a, b"another").unwrap();
+        assert!(super::shortcuts_changed(&dirs, &mut seen), "another content");
+        std::fs::write(&b, b"two").unwrap();
+        assert!(super::shortcuts_changed(&dirs, &mut seen), "a new one in a folder");
+        std::fs::remove_file(&b).unwrap();
+        assert!(super::shortcuts_changed(&dirs, &mut seen), "one that went");
+        assert!(!super::shortcuts_changed(&dirs, &mut seen));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn bookmarks_are_found_by_the_profile_folders() {
         let root = std::env::temp_dir().join(format!("rf-bookmark-profiles-{}", std::process::id()));
