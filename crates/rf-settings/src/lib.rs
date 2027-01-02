@@ -4561,8 +4561,8 @@ impl Settings {
         fn rescue(base: &mut toml::Table, path: Vec<String>, value: toml::Value) {
             let mut trial = base.clone();
             set_at(&mut trial, &path, value.clone());
-            if Settings::deserialize(toml::Value::Table(trial.clone())).is_ok() {
-                *base = trial;
+            if Settings::deserialize(toml::Value::Table(trial)).is_ok() {
+                set_at(base, &path, value);
                 return;
             }
             // A table is only taken apart where the defaults hold a table too (or hold nothing, because serializing the defaults
