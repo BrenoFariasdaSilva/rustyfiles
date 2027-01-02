@@ -322,7 +322,6 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
         let mut dc_tokens = Vec::new();
         modular::encode_channels(&vardct::dc_channels(&blocks, x0, y0, x1, y1), 1 + lg as u32, &tree, &mut dc_tokens);
         let (lw, lh) = (x1 - x0, y1 - y0);
-        let nb = lw * lh;
         let (tw, th) = (lw.div_ceil(8), lh.div_ceil(8));
         let mut tile = [Vec::with_capacity(tw * th), Vec::with_capacity(tw * th)];
         for ty in 0..th {
@@ -341,10 +340,15 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
             Chan { w: tw, h: th, data: t0 },
             Chan { w: tw, h: th, data: t1 },
             Chan { w: count, h: 2, data: qdata },
-            Chan { w: lw, h: lh, data: vec![tuning.epf_sharpness as i32; nb] },
         ];
         let mut meta_tokens = Vec::new();
-        modular::encode_channels(&meta, 1 + 2 * n_lf as u32 + lg as u32, &tree, &mut meta_tokens);
+        let stream = 1 + 2 * n_lf as u32 + lg as u32;
+        modular::encode_channels(&meta, stream, &tree, &mut meta_tokens);
+        // the fourth channel is the filter sharpness, the same for every block: its tokens are written
+        // directly instead of building a plane of the one value (the tree gives channel 3 the gradient leaf)
+        let (pred, id) = tree.leaf_of(stream, 3);
+        debug_assert_eq!(pred, modular::PRED_GRADIENT);
+        modular::encode_constant(lw, lh, tuning.epf_sharpness as i32, id, &mut meta_tokens);
         (dc_tokens, meta_tokens, count)
     });
 
