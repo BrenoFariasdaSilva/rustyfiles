@@ -130,14 +130,14 @@ pub fn to_xyb(rgba: &[u8], w: usize, h: usize, pw: usize, ph: usize, threads: us
             .map(|((a, b), c)| [a, b, c])
             .collect();
         crate::par::par_chunks(chunks, threads, |i, chunk| {
-            let (y0, y1) = (i * BAND, ((i + 1) * BAND).min(h));
+            let (y0, y1) = (i * BAND, ((i + 1) * BAND).min(h).min(ph));
             let n = (y1 - y0) * pw;
             let [a, b, c] = chunk;
             convert_rows(rgba, w, pw, y0, y1, [&mut a[..n], &mut b[..n], &mut c[..n]]);
         });
     }
     for p in planes.iter_mut() {
-        for y in h..ph {
+        for y in if h == 0 { ph..ph } else { h..ph } {
             p.copy_within((h - 1) * pw..h * pw, y * pw);
         }
     }
