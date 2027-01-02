@@ -87,6 +87,7 @@ impl Viewer for ImageViewer {
         self.view = Some(cx.new(|cx| ImageView::new(path, dims, raw, active, cx)));
         let (w, h) = dims.map_or((800.0, 600.0), |(w, h)| (w as f32, h as f32));
         let title = match dims {
+            _ if rf_win::design::only_small_picture(&f.head) => format!("{name} ({})", t!("yalnızca dosyadaki küçük resim")),
             // (a design file's picture is its preview, not the design's size)
             _ if rf_win::design::is_design_ext(&f.ext) => name,
             Some((w, h)) => format!("{w}×{h}: {name}"),

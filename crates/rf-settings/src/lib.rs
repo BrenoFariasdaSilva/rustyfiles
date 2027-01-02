@@ -1700,6 +1700,10 @@ pub struct Settings {
     pub window: Option<[f32; 5]>,
     /// Display UUID and the normal window's origin relative to that display.
     pub window_display: Option<(String, [f32; 2])>,
+    /// The size of a window that was opened for an archive, once the user resized one (logical px). Apart from `window`: such a window is
+    /// often made small, to drag files out of it, and folder windows must not open that small after it (issue 8608).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_window_size: Option<[f32; 2]>,
 
     // ---- General
     pub date_format: DatePref,
@@ -2251,7 +2255,7 @@ pub struct Settings {
     /// With two files selected (or one in each pane of a split tab) the preview pane offers to show their diff (issue 1915). Off:
     /// the bar would come up for any two files, most of which are not two versions of one file.
     pub preview_compare: bool,
-    /// While browsing JPEGs and PNGs in the preview pane, prepare the adjacent picture in the browsing direction (PR 6369).
+    /// While browsing pictures in the preview pane, prepare the adjacent picture in the browsing direction (PR 6369).
     pub preview_prefetch_jpeg: bool,
     /// The preview pane draws PDF files itself, with the pages of DirectLook, instead of through the preview handler of the installed
     /// PDF program (issue 5047: Adobe's takes a while for every file). Off: that handler may have a search and a toolbar of its own.
@@ -3363,6 +3367,7 @@ impl Default for Settings {
             dialog_windows_off: Vec::new(),
             window: None,
             window_display: None,
+            archive_window_size: None,
             date_format: DatePref::Application,
             startup: StartupPref::Continue,
             startup_pages: Vec::new(),
@@ -4416,8 +4421,23 @@ impl Settings {
     /// Only `dismissed_update` and the update channel, for the first thing `main` does (`installer::startup`): it needs those two, and
     /// reading them through [`Settings::load_readonly`] cost a full parse of the file before the second launch even forwarded.
     pub fn update_choices_only() -> (Option<String>, UpdateChannel) {
-        let read = || -> Option<toml::Table> { toml::from_str(rf_core::read_config(&path()?).ok()?.trim_start_matches('\u{feff}')).ok() };
-        Self::update_choices(&read().unwrap_or_default())
+        let read = || Self::update_choices_text(rf_core::read_config(&path()?).ok()?.trim_start_matches('\u{feff}'));
+        read().unwrap_or_default()
+    }
+
+    /// The two choices in a settings file's text, without building a value for every other key in it:
+    /// only these three are taken out of the parse, the rest is read past. A file that is not TOML at
+    /// all gives the defaults, as the whole-table read did.
+    fn update_choices_text(text: &str) -> Option<(Option<String>, UpdateChannel)> {
+        #[derive(Deserialize, Default)]
+        struct Choices {
+            dismissed_update: Option<toml::Value>,
+            beta_updates: Option<toml::Value>,
+            update_channel: Option<toml::Value>,
+        }
+        let choices: Choices = toml::from_str(text).ok()?;
+        let channel = choices.beta_updates.or(choices.update_channel).and_then(|v| v.try_into().ok());
+        Some((choices.dismissed_update.as_ref().and_then(|v| v.as_str()).map(str::to_string), channel.unwrap_or_default()))
     }
 
     /// The two in the settings file's table, under either name the channel has had.
@@ -4664,9 +4684,34 @@ impl Settings {
                 }
             }
         }
-        for (k, v) in table {
-            rescue(&mut base, vec![k], v);
+        // The fields are tried in halves first: a half that reads as a whole is kept as a whole, and only a
+        // half that does not is taken apart, down to the one field `rescue` handles (nested tables included).
+        // One bad value among hundreds then costs a handful of whole-table tries instead of one per field,
+        // and the result is the field-by-field one: each half is tried against the base the halves before
+        // it left, so a value that only fails beside an earlier one is still the one dropped.
+        fn rescue_all(base: &mut toml::Table, fields: Vec<(String, toml::Value)>) {
+            if fields.len() <= 1 {
+                for (k, v) in fields {
+                    rescue(base, vec![k], v);
+                }
+                return;
+            }
+            let mut trial = base.clone();
+            for (k, v) in &fields {
+                set_at(&mut trial, std::slice::from_ref(k), v.clone());
+            }
+            if Settings::deserialize(toml::Value::Table(trial)).is_ok() {
+                for (k, v) in fields {
+                    set_at(base, std::slice::from_ref(&k), v);
+                }
+                return;
+            }
+            let mut fields = fields;
+            let right = fields.split_off(fields.len() / 2);
+            rescue_all(base, fields);
+            rescue_all(base, right);
         }
+        rescue_all(&mut base, table.into_iter().collect());
         let mut s = Settings::deserialize(toml::Value::Table(base)).unwrap_or_default();
         s.parts_unnamed_in_old_file = unnamed;
         Ok(s)
@@ -4940,6 +4985,20 @@ mod locked_file_tests {
 }
 
 #[cfg(test)]
+mod update_choices_tests {
+    use super::{Settings, UpdateChannel};
+
+    #[test]
+    fn only_the_two_choices_are_taken_from_the_file() {
+        let text = "dismissed_update = \"1.2.3\"\nbeta_updates = true\nsidebar_width = 311.0\n[session]\ntabs = [\"a\", \"b\"]\n";
+        assert_eq!(Settings::update_choices_text(text), Some((Some("1.2.3".into()), UpdateChannel::Canary)));
+        assert_eq!(Settings::update_choices_text("update_channel = \"nightly\"\ndismissed_update = 3\n"), Some((None, UpdateChannel::Nightly)));
+        assert_eq!(Settings::update_choices_text("beta_updates = 3\nupdate_channel = \"nightly\"\n"), Some((None, UpdateChannel::Stable)));
+        assert_eq!(Settings::update_choices_text("dismissed_update = \"1.2.3\"\nbroken = [\n"), None);
+    }
+}
+
+#[cfg(test)]
 mod thumbnail_tests {
     use super::Settings;
 
@@ -4954,6 +5013,24 @@ mod thumbnail_tests {
         assert!(!s.thumbnails_for(true) && !s.thumbnails_for(false));
         s.hide_folder_thumbnails = false;
         assert!(!s.thumbnails_for(true) && !s.thumbnails_for(false));
+    }
+}
+
+#[cfg(test)]
+mod rescue_tests {
+    use super::Settings;
+
+    #[test]
+    fn one_bad_value_among_many_keeps_the_rest_and_its_nested_neighbours() {
+        let mut text = String::from("sidebar_width = 311.0\nlayout_direction = \"sideways\"\n");
+        for i in 0..200 {
+            text.push_str(&format!("unknown_{i} = {i}\n"));
+        }
+        text.push_str("[columns]\nmodified = true\nsize = \"wide\"\n");
+        let s = Settings::parse_lenient(&text).unwrap();
+        assert_eq!(s.sidebar_width, 311.0);
+        assert_eq!(s.layout_direction, super::LayoutDirection::Auto);
+        assert!(s.columns.modified, "the valid neighbour of a bad nested value is kept");
     }
 }
 

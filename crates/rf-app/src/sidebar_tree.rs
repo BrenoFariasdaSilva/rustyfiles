@@ -184,7 +184,6 @@ enum Msg {
 }
 
 /// What is the same for every row of one frame.
-#[derive(Clone, Copy)]
 struct Frame {
     /// The row that stands for the open folder, and whether it is the folder's own row.
     mark: Option<(usize, bool)>,
@@ -192,6 +191,14 @@ struct Frame {
     now: u64,
     /// How far the tree is moved to the left in this frame (see `sideways_goal`).
     aside: f32,
+    /// What every row asks the same way, read once a frame instead of once a row: the theme's folder
+    /// picture, the icon theme, Windows' icons, the icon size, the plain folder picture and the eject switch.
+    folder_icon: Option<std::path::PathBuf>,
+    freedesktop: bool,
+    windows_icons: bool,
+    icon_px: f32,
+    plain_folder: Option<std::sync::Arc<gpui::RenderImage>>,
+    eject_button: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -332,6 +339,8 @@ pub struct Holder {
     sub: Option<gpui::Subscription>,
     /// The pinned folders' own trees (`sidebar_pins_tree`), by the folder's key.
     pins: HashMap<String, (Entity<SidebarTree>, gpui::Subscription)>,
+    /// The pinned folders the trees were last made for, so an unchanged list is not re-normalised every frame.
+    pins_seen: Vec<PathBuf>,
     /// Which tree the open folder is shown in, as one folder can be in several (a pinned Documents that lies in a pinned OneDrive).
     held: Option<Held>,
     /// The folder last clicked in a tree.
@@ -737,9 +746,9 @@ impl SidebarTree {
         let follow = s.sidebar_tree_follow && !shown_elsewhere;
         let mut changed = self.model.set_filter(filter);
         let close = follow && self.closes_others(cx);
-        let key = (cur.map(Path::to_path_buf), follow, close);
-        if self.followed.as_ref() != Some(&key) {
-            self.followed = Some(key);
+        let same = self.followed.as_ref().is_some_and(|(at, f, c)| at.as_deref() == cur && *f == follow && *c == close);
+        if !same {
+            self.followed = Some((cur.map(Path::to_path_buf), follow, close));
             let reqs = self.model.follow(cur, self.now(), follow);
             self.start_loads(reqs, cx);
             self.closing = None;
@@ -1110,12 +1119,12 @@ impl SidebarTree {
         {
             cx.stop_propagation();
             let now = self.now();
-            let items: Vec<(NodeId, String)> = self
+            let items: Vec<(NodeId, &str)> = self
                 .model
                 .rows()
                 .iter()
                 .filter(|r| r.kind == rf_core::navtree::RowKind::Node && (self.pin.is_none() || r.depth > 0))
-                .map(|r| (r.id, self.model.info(r, now).label.to_string()))
+                .map(|r| (r.id, self.model.info(r, now).label))
                 .collect();
             let cursor = self.model.cursor_row().and_then(|i| self.model.rows().get(i)).map(|r| r.id);
             if let Some(id) = self.typed.key(ch, now, &items, cursor.as_ref()) {
@@ -1372,7 +1381,7 @@ impl SidebarTree {
     }
 
     fn render_row(&self, ix: usize, row: Row, frame: &Frame, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let Frame { mark, focused, now, aside } = *frame;
+        let Frame { mark, focused, now, aside, .. } = *frame;
         let mut info = self.model.info(&row, now);
         let is_open = info.selected;
         // (one selected row in the whole sidebar: see `shown_elsewhere`)
@@ -1408,16 +1417,16 @@ impl SidebarTree {
         let covers = !selected && mark == Some((ix, false));
         let cursor = info.cursor && focused;
         let (expanded, can_expand, root, hidden, slow) = (info.expanded, info.can_expand, info.root, info.hidden, info.slow);
-        let freedesktop = matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop);
+        let freedesktop = frame.freedesktop;
         let req_px = crate::image_cache::ICON_PX;
         let (dir, name) = (info.path.parent().unwrap_or_else(|| std::path::Path::new("")), info.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         let e = rf_core::Entry::new(&name, rf_core::EntryKind::Dir, 0, 0, 0, 0x10 | 0x1);
         // The theme's picture comes first, before a pack and a folder's own icon, as it does in the file list.
-        let theme_file = theme_picture(crate::themes::folder_icon_file(false), root);
+        let theme_file = theme_picture(frame.folder_icon.clone(), root);
         let themed = theme_file.is_some();
         // Pack lookup (including `desktop.ini`) runs on a worker. The shell call stays the native path when no pack is active.
         let folder_picture = if let Some(file) = theme_file {
-            let px = crate::image_cache::ui_px(crate::workspace::sidebar_icon_px(cx.global::<crate::settings::Settings>()) as u32);
+            let px = crate::image_cache::ui_px(frame.icon_px as u32);
             self.images.update(cx, |c, cx| c.theme_icon(file, px, cx))
         } else if freedesktop {
             let mut names: Vec<&'static str> = match root {
@@ -1438,9 +1447,9 @@ impl SidebarTree {
             None
         };
         let tag_dot = info.path.parent().and_then(|_| crate::tags::first_color(info.path, cx));
-        let windows_icons = windows_icons(cx);
-        let icon_px = crate::workspace::sidebar_icon_px(cx.global::<crate::settings::Settings>());
-        let plain_folder = (folder_picture.is_none() && root.is_none()).then(|| self.plain_folder(cx)).flatten();
+        let windows_icons = frame.windows_icons;
+        let icon_px = frame.icon_px;
+        let plain_folder = (folder_picture.is_none() && root.is_none()).then(|| frame.plain_folder.clone()).flatten();
         // (a hidden folder's is as faint as its outline would be)
         let faint = hidden && (themed || plain_folder.is_some());
         let root_drive_icon = (windows_icons
@@ -1476,7 +1485,7 @@ impl SidebarTree {
         let (drop_bg, drop_border) = (p.selection, p.accent);
         let full_name = deep.then(|| SharedString::from(crate::rtl::display_text(&info.label)));
         // a USB stick's or a disc's root: "Güvenle çıkar" at the row's end, as in Explorer's navigation pane
-        let eject_letter = (cx.global::<crate::settings::Settings>().sidebar_eject_button && matches!(root, Some(RootKind::Fixed | RootKind::Removable | RootKind::Optical | RootKind::External)))
+        let eject_letter = (frame.eject_button && matches!(root, Some(RootKind::Fixed | RootKind::Removable | RootKind::Optical | RootKind::External)))
             .then(|| crate::places::eject_letter(&self.places.read(cx).drives, &info.path))
             .flatten();
         let eject_hover = p.pressed;
@@ -1686,7 +1695,18 @@ impl Render for SidebarTree {
         }
         let (mark, focused) = (self.model.marked_row().filter(|_| !self.shown_elsewhere), self.focus.is_focused(window));
         let aside = self.sideways(mark, focused, window);
-        let frame = Frame { mark, focused, now, aside };
+        let frame = Frame {
+            mark,
+            focused,
+            now,
+            aside,
+            folder_icon: crate::themes::folder_icon_file(false),
+            freedesktop: matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop),
+            windows_icons: windows_icons(cx),
+            icon_px: crate::workspace::sidebar_icon_px(cx.global::<crate::settings::Settings>()),
+            plain_folder: self.plain_folder(cx),
+            eject_button: cx.global::<crate::settings::Settings>().sidebar_eject_button,
+        };
         let rows: Vec<AnyElement> = (first..last)
             .map(|ix| {
                 let row = self.model.rows()[ix];
@@ -1883,19 +1903,29 @@ impl Workspace {
     fn ensure_pin_trees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !cx.global::<crate::settings::Settings>().sidebar_pins_tree {
             self.side_tree.pins.clear();
+            self.side_tree.pins_seen.clear();
             return;
         }
-        // (a cloud account's folder and a server's address are no folders the tree can list)
-        let pins: Vec<PathBuf> =
-            self.places.read(cx).pinned.iter().map(|f| f.path.clone()).filter(|p| !rf_core::hyperdrive::is_cloud(p) && !p.starts_with("smb:")).collect();
-        let want: HashMap<String, PathBuf> = pins.into_iter().map(|p| (norm(&p), p)).collect();
-        self.side_tree.pins.retain(|k, _| want.contains_key(k));
         let in_dialog = self.picker.is_some();
         for (view, _) in self.side_tree.pins.values() {
             if view.read(cx).in_dialog != in_dialog {
                 view.update(cx, |t, _| t.in_dialog = in_dialog);
             }
         }
+        // (a cloud account's folder and a server's address are no folders the tree can list)
+        let unchanged = {
+            let pinned = &self.places.read(cx).pinned;
+            let mut at = pinned.iter().map(|f| &f.path).filter(|p| !rf_core::hyperdrive::is_cloud(p) && !p.starts_with("smb:"));
+            self.side_tree.pins_seen.iter().all(|seen| at.next() == Some(seen)) && at.next().is_none()
+        };
+        if unchanged {
+            return;
+        }
+        let pins: Vec<PathBuf> =
+            self.places.read(cx).pinned.iter().map(|f| f.path.clone()).filter(|p| !rf_core::hyperdrive::is_cloud(p) && !p.starts_with("smb:")).collect();
+        self.side_tree.pins_seen = pins.clone();
+        let want: HashMap<String, PathBuf> = pins.into_iter().map(|p| (norm(&p), p)).collect();
+        self.side_tree.pins.retain(|k, _| want.contains_key(k));
         for (key, path) in want {
             if self.side_tree.pins.contains_key(&key) {
                 continue;

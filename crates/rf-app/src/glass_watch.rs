@@ -199,7 +199,8 @@ impl PopupGlass {
     /// follows them. (A panel that grows out of an island cuts its own, `grow_host.rs`. Menus, tips and the panels of others keep theirs.)
     pub fn start_island_panel(hwnd: isize, dark: bool) -> PopupGlass {
         let radius = rf_win::dock::layout::panel_radius();
-        if hwnd != 0 && radius != rf_win::dock::layout::PANEL_RADIUS {
+        // (the ordinary roundness is asked for too: with a solid Dock no glass asks for it, and the panels were square, issue 9391)
+        if hwnd != 0 {
             rf_win::window::set_corners_near(hwnd, radius);
         }
         Self::start_dock_panel(hwnd, dark)

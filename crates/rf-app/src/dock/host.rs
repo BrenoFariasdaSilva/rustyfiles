@@ -3310,21 +3310,25 @@ fn autohide_step(cx: &mut App) -> bool {
             let kept = (busy && d.id == active) || wanting || searching;
             let band = band_thickness_for(unit, side_unit, edge.is_vertical(), false);
             let near = over_band(layout::edge_axes(rect, edge), (px, py), band);
-            cover_areas.push(match &d.geo {
-                Some(g) if for_windows && cover_matters(d.tucked, near, kept) => [g.islands.left, g.islands.middle, g.islands.right][g.merged as usize..].to_vec(),
-                _ => Vec::new(),
-            });
+            if for_windows {
+                cover_areas.push(match &d.geo {
+                    Some(g) if cover_matters(d.tucked, near, kept) => [g.islands.left, g.islands.middle, g.islands.right][g.merged as usize..].to_vec(),
+                    _ => Vec::new(),
+                });
+            }
             (d.id, rect, band, !for_windows, kept)
         })
         .collect();
-    let windows = rf_win::dock::covered::windows_over(&cover_areas);
+    // (with hiding not only for windows, no window is looked for and every dock counts as covered below)
+    let windows = if for_windows { rf_win::dock::covered::windows_over(&cover_areas) } else { Vec::new() };
     // Each dock answers for its own monitor: with hiding only for windows a window over one dock
     // tucks that dock alone and the dock on the next monitor stays up while nothing covers it
     // (issue 4667). Without that setting every dock already counts as covered above.
     let now = Instant::now();
     let mut changed = Vec::new();
     let Some(h) = host_mut(cx) else { return false };
-    for ((id, r, band, always, kept), window) in looks.into_iter().zip(windows) {
+    for (ix, (id, r, band, always, kept)) in looks.into_iter().enumerate() {
+        let window = windows.get(ix).copied().unwrap_or(false);
         let covered = always || window;
         let Some(d) = h.docks.iter_mut().find(|d| d.id == id) else { continue };
         let r = layout::edge_axes(r, edge);

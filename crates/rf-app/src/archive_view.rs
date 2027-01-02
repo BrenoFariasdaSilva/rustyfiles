@@ -5,7 +5,7 @@
 //!
 //! Every function here touches the disk: call them off the UI thread.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -773,27 +773,51 @@ fn listing_until(archive: &Path, stop: &dyn Fn() -> bool) -> anyhow::Result<List
 /// B.zip itself such as extracting it tried to open `A.zip\B.zip` as a file and failed.
 static NESTED_COPIES: Mutex<Option<HashMap<(PathBuf, i64, PathBuf), PathBuf>>> = Mutex::new(None);
 
-/// Whether `inner` is a file member of `archive` told by its listing. A folder inside the
-/// archive that is merely named like an archive is not one: it has no file entry of its own.
-fn is_file_member(archive: &Path, inner: &Path) -> bool {
-    let want = inner.to_string_lossy().replace('\\', "/");
-    let want = want.trim_matches('/');
-    listing(archive).is_ok_and(|es| es.iter().any(|e| !e.is_dir && e.path.replace('\\', "/").trim_matches('/') == want))
+/// A member path with backslashes as slashes and no slash at either end, borrowed when it
+/// already reads that way: most members do, so comparing one allocates nothing.
+fn slashed_trimmed(path: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = path.trim_matches(|c| c == '/' || c == '\\');
+    if trimmed.contains('\\') { std::borrow::Cow::Owned(trimmed.replace('\\', "/")) } else { std::borrow::Cow::Borrowed(trimmed) }
 }
 
 /// The first part of `inner` that is an archive file member of `archive` with what is left
 /// after it. `B.zip\sub` in A.zip gives B.zip and sub. None when no part of `inner` is one.
+/// A folder inside the archive that is merely named like an archive is not one: it has no
+/// file entry of its own. The listing is read once, however deep the place is.
 fn nested_at(archive: &Path, inner: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut candidates: Vec<(PathBuf, PathBuf, String)> = Vec::new();
     let mut prefix = PathBuf::new();
     let mut rest = inner.components();
     for comp in inner.components() {
         rest.next();
         prefix.push(comp.as_os_str());
-        if is_browsable_by_name(&prefix) && is_file_member(archive, &prefix) {
-            return Some((prefix, rest.collect()));
+        if is_browsable_by_name(&prefix) {
+            let want = prefix.to_string_lossy().replace('\\', "/");
+            candidates.push((prefix.clone(), rest.clone().collect(), want.trim_matches('/').to_string()));
         }
     }
-    None
+    if candidates.is_empty() {
+        return None;
+    }
+    let entries = listing(archive).ok()?;
+    let mut found = vec![false; candidates.len()];
+    for e in entries.iter() {
+        if e.is_dir {
+            continue;
+        }
+        let path = slashed_trimmed(&e.path);
+        for (i, (_, _, want)) in candidates.iter().enumerate() {
+            if !found[i] && path.as_ref() == want.as_str() {
+                found[i] = true;
+            }
+        }
+        if found[0] {
+            break;
+        }
+    }
+    let at = found.iter().position(|f| *f)?;
+    let (member, rest, _) = candidates.into_iter().nth(at)?;
+    Some((member, rest))
 }
 
 /// Whether `place` inside `archive` lies inside an archive that is a member of `archive`.
@@ -813,18 +837,55 @@ fn taken_out(dir: &Path, inner: &Path) -> Option<PathBuf> {
 /// `con.txt` to `con_.txt`), and both its selection and the copy looked for afterwards go by that name. When another member is
 /// written under the same name, `inner` is left as listed, so that the other one's file is never handed over for it.
 fn written_inside(archive: &Path, inner: &Path) -> PathBuf {
-    let listed = inner.to_string_lossy().replace('\\', "/");
-    let listed = listed.trim_matches('/');
-    let Some(written) = rf_archive::written_as(listed).filter(|w| w != Path::new(listed)) else { return inner.to_path_buf() };
+    written_insides(archive, &[inner]).into_iter().next().unwrap_or_else(|| inner.to_path_buf())
+}
+
+/// [`written_inside`] for a batch taken out together: the listing is scanned once for the
+/// whole batch, and each member's path is rewritten once, not once per inner path.
+fn written_insides(archive: &Path, inners: &[&Path]) -> Vec<PathBuf> {
+    struct Ask {
+        listed: String,
+        written: Option<PathBuf>,
+        taken: String,
+        another: bool,
+    }
     let slashed = |p: &Path| p.to_string_lossy().replace('\\', "/");
     let under = |path: &str, dir: &str| path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-    let taken = slashed(&written);
-    let another = |e: &rf_archive::ArchiveEntry| {
-        let path = e.path.replace('\\', "/");
-        let path = path.trim_matches('/');
-        !under(path, listed) && rf_archive::written_as(path).is_some_and(|w| under(&slashed(&w), &taken))
-    };
-    if listing(archive).is_ok_and(|es| es.iter().any(another)) { inner.to_path_buf() } else { written }
+    let mut asks: Vec<Ask> = inners
+        .iter()
+        .map(|inner| {
+            let listed = inner.to_string_lossy().replace('\\', "/");
+            let listed = listed.trim_matches('/').to_string();
+            let written = rf_archive::written_as(&listed).filter(|w| w != Path::new(&listed));
+            let taken = written.as_ref().map(|w| slashed(w)).unwrap_or_default();
+            Ask { listed, written, taken, another: false }
+        })
+        .collect();
+    if asks.iter().any(|a| a.written.is_some())
+        && let Ok(entries) = listing(archive)
+    {
+        for e in entries.iter() {
+            if asks.iter().all(|a| a.written.is_none() || a.another) {
+                break;
+            }
+            let path = slashed_trimmed(&e.path);
+            let Some(w) = rf_archive::written_as(&path) else { continue };
+            let written = slashed(&w);
+            for ask in asks.iter_mut() {
+                if ask.written.is_some() && !ask.another && !under(&path, &ask.listed) && under(&written, &ask.taken) {
+                    ask.another = true;
+                }
+            }
+        }
+    }
+    inners
+        .iter()
+        .zip(asks)
+        .map(|(inner, ask)| match ask.written {
+            Some(written) if !ask.another => written,
+            _ => inner.to_path_buf(),
+        })
+        .collect()
 }
 
 /// The real file a nested archive member was taken out to. It is kept while the outer
@@ -1071,9 +1132,10 @@ fn copy_stamp(root: &Path) -> Option<Vec<(PathBuf, i64, u64)>> {
 /// Remembers that `copies` were extracted from `members` (in order) for a drag out of an archive.
 pub(crate) fn note_dragged(members: &[PathBuf], copies: &[PathBuf]) {
     let mut archives: Vec<(PathBuf, i64, u64)> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     for m in members {
         if let Some((archive, _)) = split(m)
-            && !archives.iter().any(|(a, _, _)| *a == archive)
+            && seen.insert(archive.clone())
         {
             let (changed, size) = archive_stamp(&archive);
             archives.push((archive, changed, size));
@@ -1090,12 +1152,26 @@ pub(crate) fn note_dragged(members: &[PathBuf], copies: &[PathBuf]) {
 pub(crate) fn dragged_members(sources: &[PathBuf]) -> Option<Vec<PathBuf>> {
     let d = DRAGGED.lock().ok()?;
     let pairs = &d.as_ref()?.pairs;
-    sources.iter().map(|s| pairs.iter().find(|(copy, _)| copy == s).map(|(_, m)| m.clone())).collect()
+    if sources.len() <= 32 {
+        return sources.iter().map(|s| pairs.iter().find(|(copy, _)| copy == s).map(|(_, m)| m.clone())).collect();
+    }
+    let mut by_copy: HashMap<&Path, &PathBuf> = HashMap::with_capacity(pairs.len());
+    for (copy, member) in pairs {
+        by_copy.entry(copy.as_path()).or_insert(member);
+    }
+    sources.iter().map(|s| by_copy.get(s.as_path()).map(|m| (*m).clone())).collect()
 }
 
 /// The copies in `pairs` (copy, member) for `items`, in the items' order; None when an item is not among the members. Pure.
 fn copies_for(pairs: &[(PathBuf, PathBuf)], items: &[PathBuf]) -> Option<Vec<PathBuf>> {
-    items.iter().map(|i| pairs.iter().find(|(_, m)| m == i).map(|(copy, _)| copy.clone())).collect()
+    if items.len() <= 32 {
+        return items.iter().map(|i| pairs.iter().find(|(_, m)| m == i).map(|(copy, _)| copy.clone())).collect();
+    }
+    let mut by_member: HashMap<&Path, &PathBuf> = HashMap::with_capacity(pairs.len());
+    for (copy, member) in pairs {
+        by_member.entry(member.as_path()).or_insert(copy);
+    }
+    items.iter().map(|i| by_member.get(i.as_path()).map(|c| (*c).clone())).collect()
 }
 
 /// The copies of the last drag out of an archive, for dragging the same members again (issue 7116): a drag that was let go
@@ -1109,11 +1185,16 @@ pub(crate) fn dragged_copies(items: &[PathBuf]) -> Option<Vec<PathBuf>> {
         return None;
     }
     let copies = copies_for(&d.pairs, items)?;
+    let mut first_at: HashMap<&Path, usize> = HashMap::new();
+    if copies.len() > 32 {
+        first_at.reserve(d.pairs.len());
+        for (i, (copy, _)) in d.pairs.iter().enumerate() {
+            first_at.entry(copy.as_path()).or_insert(i);
+        }
+    }
     let unchanged = copies.iter().all(|c| {
-        d.pairs
-            .iter()
-            .position(|(copy, _)| copy == c)
-            .and_then(|i| d.stamps.get(i))
+        let at = if copies.len() > 32 { first_at.get(c.as_path()).copied() } else { d.pairs.iter().position(|(copy, _)| copy == c) };
+        at.and_then(|i| d.stamps.get(i))
             .and_then(|stamp| stamp.as_ref())
             .is_some_and(|stamp| copy_stamp(c).as_ref() == Some(stamp))
     });
@@ -1318,7 +1399,7 @@ fn extract_items_with(
         let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = base_dir.map_or_else(temp_root, Path::to_path_buf).join(format!("{stem}-{stamp:x}{n}"));
         let mut opts = options(&archive);
-        let written: Vec<PathBuf> = inners.iter().map(|p| written_inside(&archive, p)).collect();
+        let written: Vec<PathBuf> = written_insides(&archive, &inners.iter().map(|p| p.as_path()).collect::<Vec<_>>());
         opts.only = written.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
         opts.only_case_sensitive = true;
         opts.max_bytes = max_bytes;
@@ -1551,10 +1632,21 @@ fn remove_copies(dir: &Path) -> bool {
     gone
 }
 
+/// How many bytes `dir` was made with, from what was written down beside it, plus our
+/// own marks in it. `None`: nothing readable was written down. For a folder the clean
+/// may delete this is never less than it holds now: a file saved or added since makes
+/// [`keeps`] leave the folder alone and out of the counted total, and a file that is
+/// gone only makes the folder smaller than this.
+fn as_made_bytes(dir: &Path) -> Option<u64> {
+    let made = as_made(dir).ok()??;
+    let marks: u64 = [CUT_WAITS, ON_CLIPBOARD].iter().filter_map(|mark| std::fs::metadata(dir.join(mark)).ok()).map(|m| m.len()).sum();
+    Some(made.values().map(|state| state.0).fold(marks, u64::saturating_add))
+}
+
 fn clean_temp_in(root: &Path, max_bytes: u64) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     let old = std::time::Duration::from_secs(2 * 24 * 3600);
-    let mut folders: Vec<(std::time::SystemTime, PathBuf, u64)> = Vec::new();
+    let mut folders: Vec<(std::time::SystemTime, PathBuf, u64, bool)> = Vec::new();
     for e in rd.flatten() {
         let Ok(m) = e.metadata() else { continue };
         if !m.is_dir() {
@@ -1570,16 +1662,31 @@ fn clean_temp_in(root: &Path, max_bytes: u64) {
                 remove_copies(&e.path());
             }
         } else if !e.path().join(CUT_WAITS).exists() && !on_clipboard(&e.path()) {
-            folders.push((made, e.path(), folder_bytes(&e.path())));
+            // walking every young folder to total it, a minute apart, is the cost of a
+            // clean that usually deletes nothing: what was written down answers first
+            match as_made_bytes(&e.path()) {
+                Some(bytes) => folders.push((made, e.path(), bytes, true)),
+                None => folders.push((made, e.path(), folder_bytes(&e.path()), false)),
+            }
         }
     }
     folders.sort_by_key(|f| f.0);
-    let sum = |folders: &[(std::time::SystemTime, PathBuf, u64)]| folders.iter().map(|f| f.2).fold(0, u64::saturating_add);
+    let sum = |folders: &[(std::time::SystemTime, PathBuf, u64, bool)]| folders.iter().map(|f| f.2).fold(0, u64::saturating_add);
+    if sum(&folders) <= max_bytes {
+        // the folders that may be deleted hold no more than this between them (see
+        // `as_made_bytes`), so the old walk would have deleted nothing either
+        return;
+    }
+    // over the limit on paper: the exact sizes, as before, before anything is deleted
+    for folder in folders.iter_mut().filter(|f| f.3) {
+        folder.2 = folder_bytes(&folder.1);
+        folder.3 = false;
+    }
     if sum(&folders) > max_bytes {
-        folders.retain(|(_, path, _)| !keeps(path));
+        folders.retain(|(_, path, _, _)| !keeps(path));
     }
     let mut total = sum(&folders);
-    for (_, path, bytes) in folders {
+    for (_, path, bytes, _) in folders {
         if total <= max_bytes {
             break;
         }

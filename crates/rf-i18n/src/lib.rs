@@ -442,13 +442,14 @@ fn unpack(code: &str, packed: &[u8]) -> LocaleTable {
         return LocaleTable::empty();
     }
     let (ids, _) = LOCALE_DATA[..LOCALE_IDS * 4].as_chunks::<4>();
-    if text.split('\0').count() != ids.len() {
+    let parts: Vec<&str> = text.split('\0').collect();
+    if parts.len() != ids.len() {
         log::warn!("i18n: {code} has another number of texts than ids");
         return LocaleTable::empty();
     }
     let mut entries = Vec::with_capacity(ids.len());
     let mut off = 0usize;
-    for (id, one) in ids.iter().zip(text.split('\0')) {
+    for (id, one) in ids.iter().zip(parts) {
         if one != "\u{1}" {
             let Ok(len) = u16::try_from(one.len()) else {
                 log::warn!("i18n: {code} has a text that is too long");
@@ -611,10 +612,42 @@ fn template(key: &str) -> Option<&'static str> {
 
 /// Percentage in the UI language's order: Turkish "%53", English "53%", French "53 %".
 pub fn pct(v: f32) -> String {
-    let v = format!("{v:.0}");
+    use std::fmt::Write as _;
     match active() {
-        Lang::Tr | Lang::System => format!("%{v}"),
-        _ => template("@percent").unwrap_or("{v}%").replace("{v}", &v),
+        Lang::Tr | Lang::System => {
+            let mut out = String::with_capacity(8);
+            let _ = write!(out, "%{v:.0}");
+            out
+        }
+        _ => {
+            let template = template("@percent").unwrap_or("{v}%");
+            match template.find("{v}") {
+                Some(at) => {
+                    let mut out = String::with_capacity(template.len() + 8);
+                    out.push_str(&template[..at]);
+                    let _ = write!(out, "{v:.0}");
+                    out.push_str(&template[at + 3..]);
+                    out
+                }
+                None => template.to_string(),
+            }
+        }
+    }
+}
+
+/// A counted text with its number written straight in, instead of formatting the
+/// number into its own string and then replacing the marker with it.
+fn fill_count(template: &str, n: usize) -> String {
+    use std::fmt::Write as _;
+    match template.find("{n}") {
+        Some(at) => {
+            let mut out = String::with_capacity(template.len() + 10);
+            out.push_str(&template[..at]);
+            let _ = write!(out, "{n}");
+            out.push_str(&template[at + 3..]);
+            out
+        }
+        None => template.to_string(),
     }
 }
 
@@ -656,10 +689,10 @@ fn counted_template(code: &str, n: usize, keys: [&str; 3], template: impl Fn(&st
 
 fn counted(n: usize, tr: &str, keys: [&str; 3], en_one: &str, en_other: &str) -> String {
     match active() {
-        Lang::Tr | Lang::System => tr.replace("{n}", &n.to_string()),
+        Lang::Tr | Lang::System => fill_count(tr, n),
         lang => {
             let fallback = if n == 1 { en_one } else { en_other };
-            counted_template(lang.code(), n, keys, template).unwrap_or(fallback).replace("{n}", &n.to_string())
+            fill_count(counted_template(lang.code(), n, keys, template).unwrap_or(fallback), n)
         }
     }
 }

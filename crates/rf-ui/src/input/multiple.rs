@@ -54,7 +54,7 @@ impl Value {
             from = r.end;
         }
         result.push_str(&self.text[from..]);
-        self.text = result.into();
+        self.set_text(result.into());
         self.head = head;
         self.anchor = head;
         self.set_extra(extra);

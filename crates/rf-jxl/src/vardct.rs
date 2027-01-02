@@ -256,16 +256,18 @@ fn dequant_value(q: i32, c: usize) -> f32 {
 pub fn analyze(planes: &[Vec<f32>; 3], bw: usize, bh: usize, threads: usize) -> Vec<[[f32; 64]; 3]> {
     let t = tables();
     let stride = bw * 8;
-    let rows = crate::par::par_map(bh, threads, |by| {
-        let mut row = vec![[[0f32; 64]; 3]; bw];
-        for (bx, blk) in row.iter_mut().enumerate() {
-            for c in 0..3 {
-                dct8x8(&t.dct, &planes[c][by * 8 * stride + bx * 8..], stride, &mut blk[c]);
+    let mut out = vec![[[0f32; 64]; 3]; bw * bh];
+    if bw > 0 {
+        let chunks: Vec<&mut [[[f32; 64]; 3]]> = out.chunks_mut(bw).collect();
+        crate::par::par_chunks(chunks, threads, |by, row| {
+            for (bx, blk) in row.iter_mut().enumerate() {
+                for c in 0..3 {
+                    dct8x8(&t.dct, &planes[c][by * 8 * stride + bx * 8..], stride, &mut blk[c]);
+                }
             }
-        }
-        row
-    });
-    rows.into_iter().flatten().collect()
+        });
+    }
+    out
 }
 
 /// Sums over a block's high frequencies of Y*Y, Y*X and Y*B (eight at a time, so the additions do not wait for each
@@ -450,7 +452,7 @@ pub fn quantize(
         [qy, qx, qb]
     };
     // a rough price in bits of coded coefficients
-    let price = |v: i16| if v == 0 { 0.0 } else { 6.0 + 2.0 * (v.unsigned_abs() as f32).log2().floor() };
+    let price = |v: i16| if v == 0 { 0.0 } else { 6.0 + 2.0 * (15 - v.unsigned_abs().leading_zeros()) as f32 };
 
     // Two rows of blocks at a time, so that a 16x16 block can be chosen over four 8x8 ones.
     let pairs = crate::par::par_map(bh.div_ceil(2), threads, |pr| {
@@ -664,7 +666,7 @@ pub fn group_tokens(b: &Blocks, gx: usize, gy: usize, out: &mut Vec<Token>) {
                     (&b.ac[bi][c], &t.order8, 1, 0)
                 };
                 let n = order.len();
-                let nz = order[first..].iter().filter(|&&k| co[k as usize] != 0).count();
+                let nz = co.iter().filter(|&&v| v != 0).count();
                 out.push(Token { ctx: (nonzero_bucket(predicted) * NUM_BLOCK_CONTEXTS + block_ctx) as u32, val: nz as u32 });
                 let covered = 1 << (log_blocks / 2);
                 let stored = nz.div_ceil(1 << log_blocks) as u8;

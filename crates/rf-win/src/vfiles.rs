@@ -203,18 +203,18 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
     // a file in it)
     let mut reserved = HashSet::new();
     let mut written = HashSet::new();
-    let parents: HashSet<String> = items
-        .iter()
-        .filter_map(|i| safe_rel(&i.name))
-        .inspect(|rel| {
-            if clash == Clash::Replace {
-                reserved.insert(rel.to_string_lossy().to_lowercase());
-            }
-        })
-        .flat_map(|rel| rel.ancestors().skip(1).map(|p| p.to_string_lossy().to_lowercase()).collect::<Vec<_>>())
-        .collect();
+    // each name is made safe once and kept for the loop below, not worked out again per item
+    let rels: Vec<Option<PathBuf>> = items.iter().map(|i| safe_rel(&i.name)).collect();
+    let mut parents: HashSet<String> = HashSet::new();
+    for rel in rels.iter().flatten() {
+        if clash == Clash::Replace {
+            reserved.insert(rel.to_string_lossy().to_lowercase());
+        }
+        parents.extend(rel.ancestors().skip(1).map(|p| p.to_string_lossy().to_lowercase()));
+    }
     for (index, item) in items.iter().enumerate() {
-        let Some(rel) = safe_rel(&item.name) else { continue };
+        let Some(rel) = &rels[index] else { continue };
+        let rel = rel.clone();
         let key = rel.to_string_lossy().to_lowercase();
         let is_dir = item.is_dir || parents.contains(&key);
         let mut parts: Vec<String> = rel.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -232,17 +232,18 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
             replace = false;
         }
         let first = parts[0].clone();
+        let first_lower = first.to_lowercase();
         let folder = is_dir || parts.len() > 1;
-        let known = if folder { folders.get(&first.to_lowercase()).cloned() } else { None };
+        let known = if folder { folders.get(&first_lower).cloned() } else { None };
         let name = known.unwrap_or_else(|| {
-            let there = !used.contains(&first.to_lowercase()) && taken(&dest.join(&first));
+            let there = !used.contains(&first_lower) && taken(&dest.join(&first));
             let name = match clash {
                 Clash::Skip if there => None,
                 Clash::Replace => Some(first.clone()),
                 _ => Some(free_name(&first, folder, |n| !used.contains(&n.to_lowercase()) && !taken(&dest.join(n)))),
             };
             if folder {
-                folders.insert(first.to_lowercase(), name.clone());
+                folders.insert(first_lower.clone(), name.clone());
             }
             if let Some(n) = &name
                 && used.insert(n.to_lowercase())
@@ -373,6 +374,12 @@ fn ask(data: &IDataObject, format: u16, index: i32, tymed: u32) -> windows::core
     unsafe { data.GetData(&f) }.map(Medium)
 }
 
+/// A file the source says has `size` bytes of which not one came is not pasted: it read as a finished, empty file, and took the place
+/// of the one it was to replace. (Only that much: some sources give a size that is only about right, an Outlook mail's for one.)
+fn nothing_came(size: Option<u64>, came: u64) -> Option<String> {
+    size.filter(|&s| s > 0 && came == 0).map(|s| format!("the source gave none of its {s} bytes"))
+}
+
 /// The bytes of a global block, at most `limit` of them (a block is as long as it was allocated, which can be more than was put
 /// into it).
 unsafe fn global_bytes(h: HGLOBAL, limit: Option<u64>) -> Vec<u8> {
@@ -389,8 +396,43 @@ unsafe fn global_bytes(h: HGLOBAL, limit: Option<u64>) -> Vec<u8> {
     }
 }
 
+/// Writes a global block into `file` from the locked block itself, in bounded pieces so progress and cancel are
+/// heard during a large one: the whole block was copied into a new allocation first. `Ok(false)`: cancelled.
+unsafe fn global_write(h: HGLOBAL, limit: Option<u64>, file: &mut std::fs::File, wrote: &mut dyn FnMut(u64), cancel: &AtomicBool) -> anyhow::Result<bool> {
+    unsafe {
+        let len = GlobalSize(h);
+        let len = limit.map_or(len, |l| len.min(usize::try_from(l).unwrap_or(usize::MAX)));
+        let p = GlobalLock(h) as *const u8;
+        if p.is_null() {
+            return Ok(true);
+        }
+        let bytes = std::slice::from_raw_parts(p, len);
+        let mut done = 0usize;
+        let mut result = Ok(true);
+        while done < len {
+            if cancel.load(Ordering::Relaxed) {
+                result = Ok(false);
+                break;
+            }
+            let n = (len - done).min(1 << 20);
+            match file.write_all(&bytes[done..done + n]) {
+                Ok(()) => {
+                    wrote(n as u64);
+                    done += n;
+                }
+                Err(e) => {
+                    result = Err(e.into());
+                    break;
+                }
+            }
+        }
+        let _ = GlobalUnlock(h);
+        result
+    }
+}
+
 /// Pours the contents of item `index` into `file`. `Ok(false)`: cancelled part way.
-fn pour(data: &IDataObject, contents: u16, p: &Planned, file: &mut std::fs::File, wrote: &mut dyn FnMut(u64), cancel: &AtomicBool) -> anyhow::Result<bool> {
+fn pour(data: &IDataObject, contents: u16, p: &Planned, file: &mut std::fs::File, buf: &mut Vec<u8>, wrote: &mut dyn FnMut(u64), cancel: &AtomicBool) -> anyhow::Result<bool> {
     let medium = ask(data, contents, p.index as i32, (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0 | TYMED_ISTORAGE.0) as u32).context("the source did not hand the file over")?;
     if medium.0.tymed == TYMED_ISTREAM.0 as u32 {
         // SAFETY: the medium says its union holds a stream
@@ -399,26 +441,31 @@ fn pour(data: &IDataObject, contents: u16, p: &Planned, file: &mut std::fs::File
         unsafe {
             let _ = stream.Seek(0, STREAM_SEEK_SET, None);
         }
-        let mut buf = vec![0u8; 1 << 20];
+        // One buffer for the whole drop, filled through its spare capacity: no 1 MiB allocation and zeroing per file,
+        // however small the file. Only the bytes the source reports are written.
+        if buf.capacity() < (1 << 20) {
+            buf.reserve((1 << 20) - buf.len());
+        }
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(false);
             }
+            buf.clear();
             let mut got = 0u32;
-            unsafe { stream.Read(buf.as_mut_ptr() as *mut c_void, buf.len() as u32, Some(&mut got)) }.ok().context("reading from the source")?;
+            // SAFETY: the spare capacity is at least 1 MiB the source may write; the length is set only to the count it reports.
+            unsafe { stream.Read(buf.spare_capacity_mut().as_mut_ptr() as *mut c_void, (1 << 20) as u32, Some(&mut got)) }.ok().context("reading from the source")?;
             if got == 0 {
                 return Ok(true);
             }
-            file.write_all(&buf[..got as usize])?;
+            // SAFETY: the source wrote `got` bytes into the spare capacity (never more than it was offered).
+            unsafe { buf.set_len((got as usize).min(1 << 20)) };
+            file.write_all(buf)?;
             wrote(u64::from(got));
         }
     }
     if medium.0.tymed == TYMED_HGLOBAL.0 as u32 {
         // SAFETY: the medium says its union holds a global block
-        let bytes = unsafe { global_bytes(medium.0.u.hGlobal, p.size) };
-        file.write_all(&bytes)?;
-        wrote(bytes.len() as u64);
-        return Ok(true);
+        return unsafe { global_write(medium.0.u.hGlobal, p.size, file, wrote, cancel) };
     }
     if medium.0.tymed == TYMED_ISTORAGE.0 as u32 {
         // SAFETY: the medium says its union holds a storage
@@ -467,6 +514,7 @@ pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &
     let total: u64 = planned.iter().filter(|p| !p.is_dir).filter_map(|p| p.size).sum();
     let files = planned.iter().filter(|p| !p.is_dir).count();
     let mut out = Pasted { arrived, ..Default::default() };
+    let mut buf: Vec<u8> = Vec::new();
     let (mut done, mut finished) = (0u64, 0usize);
     let fail = |out: &mut Pasted, p: &Planned, why: String| {
         out.failed += 1;
@@ -499,10 +547,14 @@ pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &
             }
         };
         let before = done;
-        let poured = pour(data, contents, p, &mut file, &mut |n| {
+        let poured = pour(data, contents, p, &mut file, &mut buf, &mut |n| {
             done += n;
             progress(Progress { bytes: (done, total), files: (finished, files), current: None });
         }, cancel);
+        let poured = match poured {
+            Ok(true) => nothing_came(p.size, done - before).map_or(Ok(true), |why| Err(anyhow::anyhow!(why))),
+            other => other,
+        };
         match poured {
             Ok(true) => {
                 if let Some(t) = p.modified.and_then(system_time) {
@@ -694,10 +746,29 @@ fn stream_once(
         }
     }
     if medium.0.tymed == TYMED_HGLOBAL.0 as u32 {
-        // SAFETY: the medium says its union holds a global block
-        let bytes = unsafe { global_bytes(medium.0.u.hGlobal, p.size) };
-        if !bytes.is_empty() && !stop.load(Ordering::Acquire) {
-            let _ = tx.send(StreamEvent::Chunk(bytes));
+        // SAFETY: the medium says its union holds a global block; it is sent in bounded chunks from the
+        // locked block, not copied whole into one allocation first
+        unsafe {
+            let h = medium.0.u.hGlobal;
+            let len = GlobalSize(h);
+            let len = p.size.map_or(len, |l| len.min(usize::try_from(l).unwrap_or(usize::MAX)));
+            let ptr = GlobalLock(h) as *const u8;
+            if !ptr.is_null() {
+                let bytes = std::slice::from_raw_parts(ptr, len);
+                for part in bytes.chunks(STREAM_CHUNK) {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut buf = take_chunk_buf(free_rx);
+                    buf.clear();
+                    buf.extend_from_slice(part);
+                    *sent = true;
+                    if tx.send(StreamEvent::Chunk(buf)).is_err() {
+                        break;
+                    }
+                }
+                let _ = GlobalUnlock(h);
+            }
         }
         return Ok(());
     }
@@ -927,6 +998,12 @@ where
             }
             Some(StreamEvent::EndFile) => {
                 if let Some(a) = active.take() {
+                    if let Some(why) = nothing_came(planned[a.idx].size, done - a.before) {
+                        drop(a.file);
+                        let _ = std::fs::remove_file(&a.path);
+                        fail(&mut out, &planned[a.idx], why);
+                        continue;
+                    }
                     if let Some(t) = a.modified.and_then(system_time) {
                         let _ = a.file.set_modified(t);
                     }

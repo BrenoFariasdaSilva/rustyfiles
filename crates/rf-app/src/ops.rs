@@ -516,19 +516,22 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         };
         let mut n = 2;
         let mut dest_name = name.clone();
-        // One disk check per file stays, for a name that appeared since the listing was read: if it
-        // is taken after all, the search moves to the next number instead of replacing it.
-        while taken.contains(&name_key(&dest_name)) || std::fs::symlink_metadata(exact(&dest)).is_ok() {
-            taken.insert(name_key(&dest_name));
-            dest_name = format!("{stem} ({n}){ext}");
-            dest = dir.join(&dest_name);
-            n += 1;
+        // A name that appeared since the listing was read: the move itself refuses it (asking first left a moment in which
+        // another program's new file was replaced), and the search goes on to the next number.
+        loop {
+            while !taken.insert(name_key(&dest_name)) {
+                dest_name = format!("{stem} ({n}){ext}");
+                dest = dir.join(&dest_name);
+                n += 1;
+            }
+            if stopped() {
+                return Ok(false);
+            }
+            match fileops::rename_no_replace(f, &dest) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                r => break r?,
+            }
         }
-        taken.insert(name_key(&dest_name));
-        if stopped() {
-            return Ok(false);
-        }
-        std::fs::rename(exact(f), exact(&dest))?;
         rec.moves.push((f.clone(), dest));
     }
     // deepest first: a folder is empty once its children are gone

@@ -2658,6 +2658,20 @@ fn restored_place(name: Option<&str>, old_index: Option<usize>, entries: &[Entry
         .or_else(|| old_index.filter(|_| !visible.is_empty()).map(|i| i.min(visible.len() - 1)))
 }
 
+/// The new index of the old entry `ei` (`remap`: see `swap_in`), `None` when it is gone.
+pub(crate) fn moved_entry(ei: u32, remap: &[u32]) -> Option<u32> {
+    remap.get(ei as usize).copied().filter(|&j| j != u32::MAX)
+}
+
+/// [`restored_place`] for a list whose names are not unique (the results of a search, a tag, a library): the item is followed by its
+/// old entry index.
+fn followed_place(old_entry: Option<u32>, old_index: Option<usize>, remap: &[u32], visible: &[u32]) -> Option<usize> {
+    old_entry
+        .and_then(|ei| moved_entry(ei, remap))
+        .and_then(|j| visible.iter().position(|&i| i == j))
+        .or_else(|| old_index.filter(|_| !visible.is_empty()).map(|i| i.min(visible.len() - 1)))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum FilterEnter {
     SelectFirst,
@@ -3227,6 +3241,16 @@ pub struct FolderView {
     selection_summary_cache: SelectionSummaryCache,
     /// How many of `visible` are folders, for the listing, the view and the length it was counted at (see `kind_counts`).
     folder_count_cache: std::cell::Cell<Option<((u64, u64, usize), usize)>>,
+}
+
+/// A closing tab (or window) stops measuring its folders, as going to another folder does: the walks run on shared threads that keep
+/// reading the disk until told to stop, and the app can stay in the tray.
+impl Drop for FolderView {
+    fn drop(&mut self) {
+        for (b, _) in &self.size_batches {
+            b.cancel();
+        }
+    }
 }
 
 /// Cached selection aggregate `(count, total_size, has_dir)` keyed by `(selection_gen, entries_gen)`.
@@ -5309,8 +5333,14 @@ impl FolderView {
                 }
                 let mut entries = Vec::with_capacity(v.entries.len());
                 let mut parents = Vec::with_capacity(v.parents.len());
+                // (where each old result went: two results of different folders can have the same name, so the selection has to
+                // follow the places; by name it took in the other file too, and Delete then took both)
+                let mut remap = Vec::with_capacity(v.entries.len());
                 for (e, dir) in v.entries.iter().zip(&v.parents) {
-                    if !gone.contains(&(dir.clone(), e.name.clone())) {
+                    if gone.contains(&(dir.clone(), e.name.clone())) {
+                        remap.push(u32::MAX);
+                    } else {
+                        remap.push(entries.len() as u32);
                         entries.push(e.clone());
                         parents.push(dir.clone());
                     }
@@ -5319,7 +5349,8 @@ impl FolderView {
                     return;
                 }
                 v.parents = parents;
-                v.swap_in(entries, None, None, None, cx);
+                let kept = entries.len();
+                v.swap_in(entries, None, None, Some((&remap, kept)), cx);
             });
         })
         .detach();
@@ -6730,6 +6761,10 @@ impl FolderView {
         let cursor_name = self.cursor.and_then(|c| self.visible.get(c)).map(|&i| self.entries[i as usize].name.clone());
         let anchor_name = self.anchor.and_then(|a| self.visible.get(a)).map(|&i| self.entries[i as usize].name.clone());
         let renaming_name = self.renaming.as_ref().map(|(i, _)| self.entries[*i as usize].name.clone());
+        // (results of several folders: a name does not say which of them it is, the old index does)
+        let places = patched.map(|(remap, _)| remap).filter(|_| !self.parents.is_empty());
+        let old_entry = |row: Option<usize>| row.and_then(|r| self.visible.get(r)).copied();
+        let (cursor_entry, anchor_entry) = (old_entry(self.cursor), old_entry(self.anchor));
         // (a grouping by a property keeps each file's group by name until the groups are made again)
         self.props_before_swap();
         // (a patched order needs no carried ranks: it is installed as it is)
@@ -6774,8 +6809,13 @@ impl FolderView {
         self.bump_selection();
         self.focus_walk = false;
         // the cursor's file renamed or deleted in the background: keep the pre-swap place, not the stale-index remap from `install_view` (issue 3659)
-        self.cursor = restored_place(cursor_name.as_deref(), old_cursor, &self.entries, &self.visible);
-        self.anchor = restored_place(anchor_name.as_deref(), old_anchor, &self.entries, &self.visible);
+        (self.cursor, self.anchor) = match places {
+            Some(remap) => (followed_place(cursor_entry, old_cursor, remap, &self.visible), followed_place(anchor_entry, old_anchor, remap, &self.visible)),
+            None => (
+                restored_place(cursor_name.as_deref(), old_cursor, &self.entries, &self.visible),
+                restored_place(anchor_name.as_deref(), old_anchor, &self.entries, &self.visible),
+            ),
+        };
         self.reveal_after_sort = reveal;
         self.reveal_sorted();
         if trace_live() {
@@ -6790,10 +6830,14 @@ impl FolderView {
             );
         }
         if let Some(n) = renaming_name {
-            match self.entries.iter().position(|e| e.name == n) {
+            let now = match places {
+                Some(remap) => self.renaming.as_ref().and_then(|(i, _)| moved_entry(*i, remap)),
+                None => self.entries.iter().position(|e| e.name == n).map(|i| i as u32),
+            };
+            match now {
                 Some(i) => {
                     if let Some(r) = self.renaming.as_mut() {
-                        r.0 = i as u32
+                        r.0 = i
                     }
                 }
                 None => {
@@ -6802,7 +6846,7 @@ impl FolderView {
                 }
             }
         }
-        self.rebind_multi_after_swap();
+        self.rebind_multi_after_swap(places);
         self.apply_reselect(cx);
         // a sort or grouping by a property column is made again for the new entries
         self.props_entries_changed(cx);
@@ -11071,7 +11115,7 @@ impl FolderView {
         };
         let in_shell = matches!(self.location(), Location::Shell { .. });
         if !ch.is_empty()
-            && let Some(search) = typing_starts_search(to_search, to_filter, self.location().path().is_some(), in_shell, self.picking)
+            && let Some(search) = typing_starts_search(to_search, to_filter, self.location().path().is_some(), in_shell)
         {
             cx.emit(if search { FolderEvent::StartSearch(ch.to_string()) } else { FolderEvent::StartFilter(ch.to_string()) });
             return true;
@@ -11123,6 +11167,48 @@ impl FolderView {
             return vec![p];
         }
         self.acted_on().into_iter().filter_map(|i| self.path_of(i)).collect()
+    }
+
+    /// Whether every item of [`Self::selection_paths`] can be turned in place and none
+    /// is inside an archive, answered from the rows: the command bar asks it on every
+    /// frame while a rotate button is on it, for up to 200 selected pictures.
+    pub(crate) fn selection_rotatable(&self) -> bool {
+        let by_path = |p: &Path| rf_win::rotate::can_rotate(p) && !crate::archive_view::is_browsable_path_by_name(p);
+        if matches!(self.location(), Location::Home) && !self.recent_selected.is_empty() {
+            return self.recent_selected.iter().all(|p| by_path(p));
+        }
+        if let Some(p) = self.home_target() {
+            return by_path(&p);
+        }
+        // a picture's own name is never an archive's, so only its folder can be inside one;
+        // the folders are asked once each, not once per picture in them
+        let mut folders: Vec<(&Path, bool)> = Vec::new();
+        self.acted_on().into_iter().all(|ei| {
+            if matches!(self.location(), Location::Shell { .. }) {
+                return self.shell_items.get(ei as usize).and_then(|c| c.fs_path.as_deref()).is_none_or(by_path);
+            }
+            #[cfg(target_os = "linux")]
+            if self.location().path().is_some_and(|p| rf_win::network::server_root(p).is_some()) {
+                return true;
+            }
+            let (Some(entry), Some(dir)) = (self.entries.get(ei as usize), self.parent_of(ei)) else { return true };
+            if self.renamed.as_ref().is_some_and(|(old, _)| old == &entry.name) {
+                return self.path_of(ei).is_none_or(|p| by_path(&p));
+            }
+            let name: &std::ffi::OsStr = entry.real_name.as_deref().map_or_else(|| std::ffi::OsStr::new(&*entry.name), |real| real.as_os_str());
+            if !rf_win::rotate::can_rotate_name(name) {
+                return false;
+            }
+            let inside = match folders.iter().find(|(folder, _)| *folder == dir) {
+                Some((_, inside)) => *inside,
+                None => {
+                    let inside = crate::archive_view::is_browsable_path_by_name(dir);
+                    folders.push((dir, inside));
+                    inside
+                }
+            };
+            !inside
+        })
     }
 
     #[cfg(windows)]
@@ -17031,13 +17117,12 @@ mod tile_tests {
         assert_eq!(up_reselect_name(&storage, &Location::Home, Some("Internal shared storage")), None);
 
         // Both typing modes ("search box" and "filter bar") open the filter strip in shell folders
-        assert_eq!(typing_starts_search(true, false, true, false, false), Some(true));
-        assert_eq!(typing_starts_search(false, true, true, false, false), Some(false));
-        assert_eq!(typing_starts_search(true, false, false, true, false), Some(false));
-        assert_eq!(typing_starts_search(false, true, false, true, false), Some(false));
-        assert_eq!(typing_starts_search(false, false, false, true, false), None);
-        assert_eq!(typing_starts_search(true, true, false, true, true), None);
-        assert_eq!(typing_starts_search(true, true, false, false, false), None);
+        assert_eq!(typing_starts_search(true, false, true, false), Some(true));
+        assert_eq!(typing_starts_search(false, true, true, false), Some(false));
+        assert_eq!(typing_starts_search(true, false, false, true), Some(false));
+        assert_eq!(typing_starts_search(false, true, false, true), Some(false));
+        assert_eq!(typing_starts_search(false, false, false, true), None);
+        assert_eq!(typing_starts_search(true, true, false, false), None);
 
         let mtp_item = ShellChild { name: "IMG_1.jpg".into(), parsing: "::{x}\\1".into(), is_folder: false, fs_path: None, size: Some(1), modified_ms: Some(1), created_ms: None };
         for (path, drive) in [("C:\\", true), ("d:", true), (r"C:\Users", false), (r"\\server\share", false), ("", false)] {
@@ -17108,9 +17193,10 @@ fn up_reselect_name(cur: &Location, parent: &Location, shell_title: Option<&str>
 
 /// Where typing in the file list sends its first character (`Some(true)` = search box, `Some(false)` = filter strip, `None` =
 /// typeahead selection). A shell folder such as a connected phone has no recursive path search, so both typing modes open the
-/// filter strip there instead of falling back to typeahead (issue 1084).
-fn typing_starts_search(to_search: bool, to_filter: bool, has_path: bool, in_shell: bool, picking: bool) -> Option<bool> {
-    if picking || (!to_search && !to_filter) || (!has_path && !in_shell) {
+/// filter strip there instead of falling back to typeahead (issue 1084). An Open/Save dialog follows the setting as a window does
+/// (it selected the first match whatever the setting said).
+fn typing_starts_search(to_search: bool, to_filter: bool, has_path: bool, in_shell: bool) -> Option<bool> {
+    if (!to_search && !to_filter) || (!has_path && !in_shell) {
         return None;
     }
     Some(to_search && !in_shell)
@@ -19591,6 +19677,17 @@ mod extend_selection_tests {
         // Empty new list or absent prior cursor yields None.
         assert_eq!(restored_place(Some("a.txt"), Some(0), &patch.fresh, &[]), None);
         assert_eq!(restored_place(None, None, &patch.fresh, &new_visible), None);
+    }
+
+    /// Results of a search: `A\\report.pdf`, `C\\old.txt`, `B\\report.pdf`. The middle one is deleted by another program.
+    #[test]
+    fn a_result_that_goes_does_not_move_the_cursor_to_another_folders_file_of_the_same_name() {
+        let (remap, visible) = ([0, u32::MAX, 1], [0u32, 1]);
+        assert_eq!(super::moved_entry(2, &remap), Some(1));
+        assert_eq!(super::moved_entry(1, &remap), None);
+        assert_eq!(super::followed_place(Some(2), Some(2), &remap, &visible), Some(1), "B's report, not A's");
+        assert_eq!(super::followed_place(Some(1), Some(1), &remap, &visible), Some(1), "gone: the row stays");
+        assert_eq!(super::followed_place(Some(1), Some(1), &remap, &[]), None);
     }
 
     #[test]
@@ -22286,7 +22383,7 @@ fn prefetchable_picture(e: &Entry) -> bool {
 /// The pictures the pane can make ready before they are selected.
 #[cfg(windows)]
 pub(crate) fn is_photo(ext: &str) -> bool {
-    ["jpg", "jpeg", "png"].iter().any(|e| ext.eq_ignore_ascii_case(e))
+    ["jpg", "jpeg", "png", "webp", "heic", "heif", "hif", "avif", "jxl"].iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 #[cfg(all(test, windows))]
@@ -22301,6 +22398,10 @@ mod adjacent_tests {
         assert!(!prefetchable_picture(&file("a.jpg", 1, 0x0040_0000)));
         assert!(prefetchable_picture(&file("a.PNG", 64 << 20, 0)));
         assert!(!prefetchable_picture(&file("a.png", (64 << 20) + 1, 0)));
+        for name in ["a.webp", "a.HEIC", "a.heif", "a.hif", "a.avif", "a.jxl"] {
+            assert!(prefetchable_picture(&file(name, 32 << 20, 0)), "{name}");
+            assert!(!prefetchable_picture(&file(name, (32 << 20) + 1, 0)), "{name}");
+        }
         assert!(!prefetchable_picture(&file("a.psd", 1, 0)));
         assert!(!prefetchable_picture(&file("a.jpg", 0, 0)));
     }

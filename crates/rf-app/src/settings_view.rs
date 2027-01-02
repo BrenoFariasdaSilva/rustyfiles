@@ -6106,8 +6106,8 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push((ag(AppearanceGroup::Preview), card(
         p,
         L::Images,
-        t!("Sonraki JPEG veya PNG resmini önceden yükle"),
-        Some(t!("Önizleme panelinde fotoğraflara göz atarken ilerlediğiniz yöndeki komşu JPEG'i veya PNG'yi önceden hazırlar")),
+        t!("Sonraki resmi önceden yükle"),
+        Some(t!("Önizleme panelinde resimlere göz atarken ilerlediğiniz yöndeki komşu resmi önceden hazırlar (JPEG, PNG, WebP, HEIC, AVIF, JPEG XL)")),
         sw("preview-prefetch-jpeg", p, s.preview_prefetch_jpeg, |s, v| s.preview_prefetch_jpeg = v),
     )));
     v.push((ag(AppearanceGroup::Preview), card(
@@ -6780,7 +6780,7 @@ fn sort_font_names(names: Vec<String>) -> Vec<String> {
             !trimmed.is_empty() && !trimmed.starts_with('.') && !trimmed.starts_with('@')
         })
         .collect();
-    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    out.sort_by_cached_key(|a| (a.to_lowercase(), a.clone()));
     out.dedup();
     out
 }

@@ -322,7 +322,6 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
         let mut dc_tokens = Vec::new();
         modular::encode_channels(&vardct::dc_channels(&blocks, x0, y0, x1, y1), 1 + lg as u32, &tree, &mut dc_tokens);
         let (lw, lh) = (x1 - x0, y1 - y0);
-        let nb = lw * lh;
         let (tw, th) = (lw.div_ceil(8), lh.div_ceil(8));
         let mut tile = [Vec::with_capacity(tw * th), Vec::with_capacity(tw * th)];
         for ty in 0..th {
@@ -341,10 +340,15 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
             Chan { w: tw, h: th, data: t0 },
             Chan { w: tw, h: th, data: t1 },
             Chan { w: count, h: 2, data: qdata },
-            Chan { w: lw, h: lh, data: vec![tuning.epf_sharpness as i32; nb] },
         ];
         let mut meta_tokens = Vec::new();
-        modular::encode_channels(&meta, 1 + 2 * n_lf as u32 + lg as u32, &tree, &mut meta_tokens);
+        let stream = 1 + 2 * n_lf as u32 + lg as u32;
+        modular::encode_channels(&meta, stream, &tree, &mut meta_tokens);
+        // the fourth channel is the filter sharpness, the same for every block: its tokens are written
+        // directly instead of building a plane of the one value (the tree gives channel 3 the gradient leaf)
+        let (pred, id) = tree.leaf_of(stream, 3);
+        debug_assert_eq!(pred, modular::PRED_GRADIENT);
+        modular::encode_constant(lw, lh, tuning.epf_sharpness as i32, id, &mut meta_tokens);
         (dc_tokens, meta_tokens, count)
     });
 
@@ -353,20 +357,15 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
     let mut alpha_groups: Vec<Vec<ans::Token>> = Vec::new();
     if has_alpha {
         if n_groups == 1 {
-            let alpha: Vec<i32> = rgba.chunks_exact(4).take(w * h).map(|p| p[3] as i32).collect();
             let (pred, id) = tree.leaf_of(0, 0);
-            modular::encode_gradient(&Chan { w, h, data: alpha }, pred, id, &mut alpha_global);
+            modular::encode_alpha_gradient(rgba, w, 0, 0, w, h, pred, id, &mut alpha_global);
         } else {
             alpha_groups = par::par_map(n_groups, threads, |g| {
                 let (x0, y0) = (g % gw * GROUP, g / gw * GROUP);
                 let (x1, y1) = ((x0 + GROUP).min(w), (y0 + GROUP).min(h));
-                let mut data = Vec::with_capacity((x1 - x0) * (y1 - y0));
-                for y in y0..y1 {
-                    data.extend(rgba[(y * w + x0) * 4..(y * w + x1) * 4].chunks_exact(4).map(|p| p[3] as i32));
-                }
                 let (pred, id) = tree.leaf_of(3 * n_lf as u32 + 18 + g as u32, 0);
                 let mut t = Vec::new();
-                modular::encode_gradient(&Chan { w: x1 - x0, h: y1 - y0, data }, pred, id, &mut t);
+                modular::encode_alpha_gradient(rgba, w, x0, y0, x1 - x0, y1 - y0, pred, id, &mut t);
                 t
             });
         }
