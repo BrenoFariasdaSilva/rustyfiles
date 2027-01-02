@@ -342,7 +342,7 @@ fn numbered_groups(replace: &str, groups: usize) -> String {
     out
 }
 
-fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Result<regex::Regex, RenameError>>) -> Result<String, RenameError> {
+fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Result<regex::Regex, RenameError>>, numbered: Option<&str>) -> Result<String, RenameError> {
     let (stem, ext) = split_ext(&item.name, item.is_dir);
     let (target, tail): (&str, &str) = if spec.include_ext { (&item.name, "") } else { (stem, ext) };
     let body = match &spec.mode {
@@ -350,7 +350,7 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
             if let Some(re) = re {
                 let re = re.as_ref().map_err(Clone::clone)?;
                 if *regex {
-                    re.replace_all(target, numbered_groups(replace, re.captures_len()).as_str()).into_owned()
+                    re.replace_all(target, numbered.unwrap_or(replace)).into_owned()
                 } else {
                     re.replace_all(target, regex::NoExpand(replace.as_str())).into_owned()
                 }
@@ -394,11 +394,17 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
 /// Computes new names. The result has the same length/order as `items`; an unchanged name is `Ok(old)`.
 pub fn compute(items: &[RenameItem], spec: &RenameSpec) -> Vec<Result<String, RenameError>> {
     let re = find_regex(spec);
+    // The replacement text with its group numbers written out depends only on the replacement
+    // and the capture count, so it is worked out once here, not once per item per keystroke.
+    let numbered = match (&spec.mode, &re) {
+        (Mode::FindReplace { replace, regex: true, .. }, Some(Ok(re))) => Some(numbered_groups(replace, re.captures_len())),
+        _ => None,
+    };
     let mut out: Vec<Result<String, RenameError>> = items
         .iter()
         .enumerate()
         .map(|(i, it)| {
-            let n = transform(it, i, spec, re.as_ref())?;
+            let n = transform(it, i, spec, re.as_ref(), numbered.as_deref())?;
             // (a name that stays needs no permission: "2026-12-27 12:30.png" is an ordinary one on Linux, and one such file among the
             // selected ones stopped the whole rename)
             if n != it.name {
