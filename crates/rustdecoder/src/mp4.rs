@@ -305,8 +305,8 @@ impl Track {
                 in_file(r, s.offset, size)?;
                 let mut raw = Vec::with_capacity(size as usize);
                 r.seek(SeekFrom::Start(s.offset))?;
-                r.by_ref().take(size).read_to_end(&mut raw)?;
-                if raw.len() as u64 != size { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
+                r.by_ref().take(size as u64).read_to_end(&mut raw)?;
+                if raw.len() as u64 != size as u64 { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
                 buf.clear();
                 crate::nal::annexb_to_length_prefixed(&raw, a.hevc, buf);
                 return Ok(());
