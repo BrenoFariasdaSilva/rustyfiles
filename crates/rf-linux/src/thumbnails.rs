@@ -119,13 +119,20 @@ fn cache_file(root: &Path, path: &Path, size: u32) -> Option<(PathBuf, String)> 
     Some((root.join(dir).join(format!("{}.png", md5_hex(&uri))), uri))
 }
 
+/// The cache file's name for `path`, the same in every size folder.
+fn cache_name(path: &Path) -> Option<String> {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
+    Some(format!("{}.png", md5_hex(&uri_of(&abs))))
+}
+
 /// A cached thumbnail that is still the file's (its Thumb::MTime is the file's modification time).
 fn read_cached(root: &Path, path: &Path, size: u32) -> Option<image::RgbaImage> {
     let want = mtime_secs(path)?;
     // a bigger bucket serves a smaller size too (scaled down)
     let (_, px) = bucket(size);
-    for s in [px, 256, 512, 1024].into_iter().filter(|s| *s >= px) {
-        let (file, _) = cache_file(root, path, s)?;
+    let name = cache_name(path)?;
+    for s in [128, 256, 512, 1024].into_iter().filter(|s| *s >= px) {
+        let file = root.join(bucket(s).0).join(&name);
         let Ok(f) = std::fs::File::open(&file) else { continue };
         let decoder = png::Decoder::new(std::io::BufReader::new(f));
         let Ok(mut reader) = decoder.read_info() else { continue };
