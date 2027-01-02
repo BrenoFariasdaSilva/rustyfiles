@@ -138,21 +138,28 @@ enum AddonSort {
 /// (or that is not on GitHub) after those that have them, in the list's order.
 fn sorted_addons(list: &[AddonInfo], mut shown: Vec<usize>, sort: AddonSort, stats: &HashMap<String, addons::Stats>) -> Vec<usize> {
     let number = |i: &usize, pick: fn(&addons::Stats) -> u64| std::cmp::Reverse(stats.get(&list[*i].id).map(pick));
+    // (cached keys: each name is folded, and each number looked up, once instead of per comparison)
     match sort {
         AddonSort::List => {}
-        AddonSort::Downloads => shown.sort_by_key(|i| number(i, |s| s.downloads)),
-        AddonSort::Stars => shown.sort_by_key(|i| number(i, |s| s.stars)),
-        AddonSort::Name => shown.sort_by_key(|&i| rf_core::entry::fold_case(&list[i].name)),
+        AddonSort::Downloads => shown.sort_by_cached_key(|i| number(i, |s| s.downloads)),
+        AddonSort::Stars => shown.sort_by_cached_key(|i| number(i, |s| s.stars)),
+        AddonSort::Name => shown.sort_by_cached_key(|&i| rf_core::entry::fold_case(&list[i].name)),
     }
     shown
 }
 
 /// `shown` (indexes into the list, in the chosen order) with the installed add-ons first, each part in the order it had. The list
 /// grows with every add-on that joins it, and the ones you have, whose settings and updates you come for, were spread through it.
-fn addons_installed_first(list: &[AddonInfo], mut shown: Vec<usize>, installed: &std::collections::HashSet<String>) -> Vec<usize> {
-    // (sort_by_key is stable: within each part the chosen order stays)
-    shown.sort_by_key(|&i| !installed.contains(&list[i].id));
-    shown
+fn addons_installed_first(list: &[AddonInfo], shown: Vec<usize>, installed: &std::collections::HashSet<String>) -> Vec<usize> {
+    // One pass into the two parts, each keeping the chosen order: the same order the stable sort gave,
+    // with one installed check per add-on instead of one per comparison.
+    let mut first = Vec::new();
+    let mut rest = Vec::with_capacity(shown.len());
+    for i in shown {
+        if installed.contains(&list[i].id) { first.push(i) } else { rest.push(i) }
+    }
+    first.extend(rest);
+    first
 }
 
 /// Which add-ons come first is taken again from what is known to be installed now (see `State::addon_first`).
