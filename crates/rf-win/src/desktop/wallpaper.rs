@@ -165,11 +165,36 @@ pub fn read_com(registry: std::sync::Arc<dyn RegRead + Send + Sync>) -> anyhow::
         })?
 }
 
+/// `GetWallpaper` names the original picture, and Explorer goes on showing its own copy (`TranscodedWallpaper`, the registry's
+/// `WallPaper`) when that file was moved or deleted. Only the colour was left to our desktop then: a black screen beside Explorer
+/// that came back as soon as rustyfiles was closed (Discord, 2027-01-02). `copy` is that value; it is one picture, so it stands in
+/// only where every monitor shows the same one. Returns the picture that is gone when the copy took its place.
+fn use_windows_copy(w: &mut Wallpaper, copy: Option<&Path>, there: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let copy = copy.filter(|c| rf_core::desktop::wallpaper::is_transcoded_copy(c))?;
+    let shown = w.monitors.iter().find_map(|m| m.picture.clone())?;
+    let same = w.monitors.iter().all(|m| m.picture.as_ref().is_none_or(|p| *p == shown));
+    if !same || there(&shown) || !there(copy) {
+        return None;
+    }
+    for m in &mut w.monitors {
+        if m.picture.is_some() {
+            m.picture = Some(copy.to_path_buf());
+        }
+    }
+    Some(shown)
+}
+
 /// The wallpaper: COM when it answers, the registry otherwise. `monitors` are `(device key, rect)` of the connected monitors, used by the
 /// registry fallback (see [`super::monitors`]).
 pub fn current(registry: std::sync::Arc<dyn RegRead + Send + Sync>, monitors: &[(String, Rect)]) -> Wallpaper {
     match read_com(registry.clone()) {
-        Ok(w) if !w.monitors.is_empty() => w,
+        Ok(mut w) if !w.monitors.is_empty() => {
+            let copy = read_registry(registry.as_ref(), monitors).monitors.into_iter().find_map(|m| m.picture);
+            if let Some(gone) = use_windows_copy(&mut w, copy.as_deref(), &|p| p.is_file()) {
+                log::warn!("wallpaper: {} is gone, Windows' own copy of it is shown, as Explorer does", gone.display());
+            }
+            w
+        }
         Ok(_) => read_registry(registry.as_ref(), monitors),
         Err(e) => {
             log::debug!("IDesktopWallpaper did not answer ({e:#}); reading the registry");
@@ -266,6 +291,34 @@ mod tests {
         assert_eq!(w.background, Rgb(195, 0, 82));
         assert_eq!(w.kind, BackgroundKind::Picture);
         assert!(w.slideshow.is_some_and(|s| s.enabled && !s.running));
+    }
+
+    #[test]
+    fn a_picture_that_is_gone_gives_way_to_windows_own_copy() {
+        let (pic, other, copy) = (Path::new(r"D:\a.png"), Path::new(r"D:\b.png"), Path::new(r"C:\Themes\TranscodedWallpaper"));
+        let read = |second: &'static str| {
+            let api = Fake {
+                pics: vec![("M1", Rect::new(0, 0, 10, 10), Ok(r"D:\a.png")), ("M2", Rect::new(10, 0, 20, 10), Ok(second))],
+                position: Ok(4),
+                color: Ok(0),
+                slideshow: Err(()),
+            };
+            read_from_api(&api, &reg()).unwrap()
+        };
+        let shown = |w: &Wallpaper| w.monitors.iter().map(|m| m.picture.clone()).collect::<Vec<_>>();
+        let mut w = read(r"D:\a.png");
+        assert_eq!(use_windows_copy(&mut w, Some(copy), &|_| true), None, "the original is there");
+        assert_eq!(use_windows_copy(&mut w, Some(copy), &|_| false), None, "the copy is gone too");
+        assert_eq!(use_windows_copy(&mut w, Some(other), &|p| p != pic), None, "another picture is no copy of it");
+        assert_eq!(use_windows_copy(&mut w, None, &|p| p != pic), None);
+        assert_eq!(shown(&w), [Some(pic.to_path_buf()), Some(pic.to_path_buf())]);
+        assert_eq!(use_windows_copy(&mut w, Some(copy), &|p| p != pic).as_deref(), Some(pic));
+        assert_eq!(shown(&w), [Some(copy.to_path_buf()), Some(copy.to_path_buf())]);
+        let mut colour = read("");
+        assert!(use_windows_copy(&mut colour, Some(copy), &|p| p != pic).is_some());
+        assert_eq!(shown(&colour), [Some(copy.to_path_buf()), None], "a monitor without a picture stays so");
+        let mut two = read(r"D:\b.png");
+        assert_eq!(use_windows_copy(&mut two, Some(copy), &|p| p != pic), None, "two pictures: whose copy it is cannot be told");
     }
 
     #[test]
