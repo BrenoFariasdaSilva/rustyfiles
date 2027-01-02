@@ -343,9 +343,16 @@ pub fn rules_of_folder(file: &RulesFile, dir: &Path) -> Vec<Rule> {
     file.rules.iter().filter(|r| r.enabled && norm(&r.folder) == d).cloned().collect()
 }
 
+/// Does the folder have an enabled rule? The menu only needs the yes or no, so this stops at the
+/// first match instead of cloning every matching rule the way [`rules_of_folder`] does.
+fn any_rules_for(file: &RulesFile, dir: &Path) -> bool {
+    let d = norm(dir);
+    file.rules.iter().any(|r| r.enabled && norm(&r.folder) == d)
+}
+
 /// Does the folder have rules? (The folder background menu offers "Klasörü düzenle" if so.)
 pub fn has_rules_for(dir: &Path, cx: &mut App) -> bool {
-    !rules_of_folder(&state(cx).file, dir).is_empty()
+    any_rules_for(&state(cx).file, dir)
 }
 
 // ---------------------------------------------------------------- the screens
