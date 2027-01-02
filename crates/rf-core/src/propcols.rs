@@ -335,14 +335,27 @@ pub fn group_keys(cells: &[PropCell], kind: PropKind, month_name: &dyn Fn(u32) -
     let none = (u32::MAX, UNSPECIFIED.to_string());
     if kind == PropKind::DateTime {
         use chrono::{Datelike, TimeZone};
+        // Thousands of files share a month, and its label was formatted again for each of
+        // them: the labels are kept by year and month, the last one first, since files
+        // often arrive sorted by date.
+        let mut labels: std::collections::HashMap<(u32, u32), (u32, String)> = std::collections::HashMap::new();
+        let mut last: Option<((u32, u32), (u32, String))> = None;
         return cells
             .iter()
             .map(|c| match &c.value {
                 // Only 0 is "no time": a negative one is a real date before 1970 (issue 2615).
                 PropValue::Int(ms) if *ms != 0 => match chrono::Local.timestamp_millis_opt(*ms).single() {
                     Some(t) => {
-                        let (y, m) = (t.year().clamp(0, 9999) as u32, t.month());
-                        ((10_000 - y) * 12 + (12 - m), format!("{} {y}", month_name(m)))
+                        let key = (t.year().clamp(0, 9999) as u32, t.month());
+                        if let Some((k, v)) = &last {
+                            if *k == key {
+                                return v.clone();
+                            }
+                        }
+                        let (y, m) = key;
+                        let label = labels.entry(key).or_insert_with(|| ((10_000 - y) * 12 + (12 - m), format!("{} {y}", month_name(m)))).clone();
+                        last = Some((key, label.clone()));
+                        label
                     }
                     None => none.clone(),
                 },
