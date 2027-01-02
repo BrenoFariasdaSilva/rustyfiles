@@ -449,7 +449,7 @@ fn with_folded(s: &str, test: impl FnOnce(&str) -> bool) -> bool {
 /// (`ς`) as `σ`: a name in capitals ends in `Σ`, which lowercases to `σ`, while the same word
 /// typed in small letters ends in `ς`, so the two never met.
 pub fn fold_case(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     fold_case_into(s, &mut out);
     out
 }
@@ -509,7 +509,7 @@ pub fn fold_search(s: &str) -> String {
 /// walks past (measured on 200,000 names, plain ASCII: 205 ns a name before the searches shared one folding, 255 ns through a
 /// text first, 28 ns this way; names with Turkish letters: 335, 590 and 470 ns).
 pub fn fold_search_chars(s: &str) -> Vec<char> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(s.len());
     fold_search_chars_into(s, &mut out);
     out
 }
