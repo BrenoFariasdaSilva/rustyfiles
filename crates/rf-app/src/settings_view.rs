@@ -3555,6 +3555,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Kapalıyken çift tık sekmeyi yalnızca öne getirir. Sabitlenmiş sekmeler kapanmaz.")),
         sw("tab-dblclick-close", p, s.double_click_closes_tab, |s, v| s.double_click_closes_tab = v),
     ));
+    v.push(card(
+        p,
+        L::Plus,
+        t!("Sekme çubuğunda orta tıkla yeni sekme aç"),
+        Some(t!("Sekme çubuğunun boş alanına veya + düğmesine orta tıklamak yeni bir sekme açar.")),
+        sw("tab-midclick-open", p, s.middle_click_opens_tab, |s, v| s.middle_click_opens_tab = v),
+    ));
     v.push(key_card(
         p,
         s,

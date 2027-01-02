@@ -1145,6 +1145,13 @@ show_hidden = true").unwrap();
     }
 
     #[test]
+    fn a_middle_click_on_the_tab_bar_does_not_open_a_tab_until_asked() {
+        assert!(!Settings::default().middle_click_opens_tab, "off by default as a new setting");
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.middle_click_opens_tab);
+    }
+
+    #[test]
     fn archives_open_here_unless_the_user_chose_otherwise() {
         assert_eq!(Settings::default().archives_open_in, ArchiveOpen::Here, "a settings file written before the other pane existed opens archives as it did");
         // every choice survives the file, and the new one reads back from a name an older build never wrote

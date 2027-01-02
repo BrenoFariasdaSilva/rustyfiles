@@ -1714,6 +1714,8 @@ pub struct Settings {
     pub tab_title_centered: bool,
     /// A double click on a tab closes it (issue 2906). Off: the second click only brings the tab forward, as before.
     pub double_click_closes_tab: bool,
+    /// A middle click on the empty part of the tab bar (or the "+" button) opens a new tab, as in Firefox. Off by default.
+    pub middle_click_opens_tab: bool,
     /// A tab that was not in front for this many hours closes by itself (issue 4045); a pinned one never does. 0, never, by default.
     pub close_unused_tabs_hours: u32,
     /// With the window maximized, the room above the tabs belongs to them: the pointer thrown to the top of the screen lands on a tab
@@ -3329,6 +3331,7 @@ impl Default for Settings {
             tab_close_buttons: true,
             tab_title_centered: false,
             double_click_closes_tab: false,
+            middle_click_opens_tab: false,
             close_unused_tabs_hours: 0,
             tabs_reach_top: true,
             tab_wheel_switch: false,

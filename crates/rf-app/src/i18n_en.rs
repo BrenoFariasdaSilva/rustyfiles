@@ -3117,6 +3117,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Sekmenin simgesi ve adı ortada", "Center the icon and name on tabs"),
     ("Kapalıyken solda dururlar. Dikey sekmelerde her zaman soldadırlar.", "Off, they stand at the left. In vertical tabs they are always at the left."),
     ("Sekmeye çift tıklayınca kapat", "Double click closes a tab"),
+    ("Sekme çubuğunda orta tıkla yeni sekme aç", "Middle click on tab bar opens a new tab"),
+    ("Sekme çubuğunun boş alanına veya + düğmesine orta tıklamak yeni bir sekme açar.", "Middle clicking the empty part of the tab bar or the + button opens a new tab."),
     ("Kullanılmayan sekmeleri kapat", "Close unused tabs"),
     ("Bu kadar süre öne gelmeyen sekme kendiliğinden kapanır; Ctrl+Shift+T geri açar. Sabitlenmiş sekmeler kapanmaz.", "A tab that was not in front for this long closes by itself; Ctrl+Shift+T opens it again. Pinned tabs stay."),
     ("Kapalıyken çift tık sekmeyi yalnızca öne getirir. Sabitlenmiş sekmeler kapanmaz.", "Off: a double click only brings the tab forward. A pinned tab never closes this way."),
