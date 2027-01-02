@@ -376,13 +376,14 @@ fn unpack(code: &str, packed: &[u8]) -> LocaleTable {
         return LocaleTable::empty();
     }
     let (ids, _) = LOCALE_DATA[..LOCALE_IDS * 4].as_chunks::<4>();
-    if text.split('\0').count() != ids.len() {
+    let parts: Vec<&str> = text.split('\0').collect();
+    if parts.len() != ids.len() {
         log::warn!("i18n: {code} has another number of texts than ids");
         return LocaleTable::empty();
     }
     let mut entries = Vec::with_capacity(ids.len());
     let mut off = 0usize;
-    for (id, one) in ids.iter().zip(text.split('\0')) {
+    for (id, one) in ids.iter().zip(parts) {
         if one != "\u{1}" {
             let Ok(len) = u16::try_from(one.len()) else {
                 log::warn!("i18n: {code} has a text that is too long");
