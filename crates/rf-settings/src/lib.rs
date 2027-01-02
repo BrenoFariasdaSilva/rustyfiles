@@ -4596,9 +4596,34 @@ impl Settings {
                 }
             }
         }
-        for (k, v) in table {
-            rescue(&mut base, vec![k], v);
+        // The fields are tried in halves first: a half that reads as a whole is kept as a whole, and only a
+        // half that does not is taken apart, down to the one field `rescue` handles (nested tables included).
+        // One bad value among hundreds then costs a handful of whole-table tries instead of one per field,
+        // and the result is the field-by-field one: each half is tried against the base the halves before
+        // it left, so a value that only fails beside an earlier one is still the one dropped.
+        fn rescue_all(base: &mut toml::Table, fields: Vec<(String, toml::Value)>) {
+            if fields.len() <= 1 {
+                for (k, v) in fields {
+                    rescue(base, vec![k], v);
+                }
+                return;
+            }
+            let mut trial = base.clone();
+            for (k, v) in &fields {
+                set_at(&mut trial, std::slice::from_ref(k), v.clone());
+            }
+            if Settings::deserialize(toml::Value::Table(trial)).is_ok() {
+                for (k, v) in fields {
+                    set_at(base, std::slice::from_ref(&k), v);
+                }
+                return;
+            }
+            let mut fields = fields;
+            let right = fields.split_off(fields.len() / 2);
+            rescue_all(base, fields);
+            rescue_all(base, right);
         }
+        rescue_all(&mut base, table.into_iter().collect());
         let mut s = Settings::deserialize(toml::Value::Table(base)).unwrap_or_default();
         s.parts_unnamed_in_old_file = unnamed;
         Ok(s)
@@ -4846,6 +4871,24 @@ mod thumbnail_tests {
         assert!(!s.thumbnails_for(true) && !s.thumbnails_for(false));
         s.hide_folder_thumbnails = false;
         assert!(!s.thumbnails_for(true) && !s.thumbnails_for(false));
+    }
+}
+
+#[cfg(test)]
+mod rescue_tests {
+    use super::Settings;
+
+    #[test]
+    fn one_bad_value_among_many_keeps_the_rest_and_its_nested_neighbours() {
+        let mut text = String::from("sidebar_width = 311.0\nlayout_direction = \"sideways\"\n");
+        for i in 0..200 {
+            text.push_str(&format!("unknown_{i} = {i}\n"));
+        }
+        text.push_str("[columns]\nmodified = true\nsize = \"wide\"\n");
+        let s = Settings::parse_lenient(&text).unwrap();
+        assert_eq!(s.sidebar_width, 311.0);
+        assert_eq!(s.layout_direction, super::LayoutDirection::Auto);
+        assert!(s.columns.modified, "the valid neighbour of a bad nested value is kept");
     }
 }
 
