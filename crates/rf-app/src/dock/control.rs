@@ -300,6 +300,8 @@ pub struct Keys {
     pub app_menu: bool,
     /// The rows hidden from that menu.
     pub app_menu_hidden: Vec<String>,
+    /// The rows hidden from the empty glass's menu.
+    pub menu_hidden: Vec<String>,
     /// A middle click on a running app's icon closes it instead of starting another instance: read from the file when the click
     /// comes.
     pub middle_click_close: bool,
@@ -512,6 +514,7 @@ impl Keys {
             hyperisland: s.dock_hyperisland,
             app_menu: s.dock_app_menu,
             app_menu_hidden: s.dock_app_menu_hidden.clone(),
+            menu_hidden: s.dock_menu_hidden.clone(),
             middle_click_close: s.dock_middle_click_close,
             click_next_window: s.dock_click_next_window,
             gap_menu: s.dock_gap_menu,
@@ -1000,6 +1003,7 @@ mod tests {
             |s| s.dock_middle_click_close = true,
             |s| s.dock_click_next_window = true,
             |s| s.dock_gap_menu = true,
+            |s| s.dock_menu_hidden = vec!["lock".into()],
             |s| s.dock_gap_click_at_once = true,
             |s| s.dock_hide_volume_popup = true,
             |s| s.dock_preview_controls = true,

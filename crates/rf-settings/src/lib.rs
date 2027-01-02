@@ -2905,6 +2905,9 @@ pub struct Settings {
     /// menu, the one of the empty glass (off). Off: the click goes to what is behind the dock, the desktop's menu on the bare desktop.
     /// On, that room takes every other click too.
     pub dock_gap_menu: bool,
+    /// The rows of the empty glass's menu the user hid (Settings > Dock; discussion 8425): names of `dock::island_menu::Choice`. Empty:
+    /// every row is shown.
+    pub dock_menu_hidden: Vec<String>,
     /// A click in the gap between two of the dock's icons goes to the nearer icon at once (off). Off: it waits a moment for the second
     /// click of a double click, which shows the desktop there. On, that double click is only on the glass round the icons.
     pub dock_gap_click_at_once: bool,
@@ -3821,6 +3824,7 @@ impl Default for Settings {
             dock_app_menu: true,
             dock_app_menu_hidden: Vec::new(),
             dock_gap_menu: false,
+            dock_menu_hidden: Vec::new(),
             dock_gap_click_at_once: false,
             dock_thin_when_maximized: true,
             dock_keep_thin_on_hover: false,

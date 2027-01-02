@@ -427,6 +427,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("shell_taskbar_fully_hidden", Some(Dock), Child),
     p("dock_minimize_flight", Some(Dock), Child),
     p("dock_gap_menu", Some(Dock), Top),
+    p("dock_menu_hidden", Some(Dock), Top),
     p("dock_gap_click_at_once", Some(Dock), Top),
     // 1.3 dock/look
     p("dock_backdrop_always", Some(DockLook), Top),
@@ -1731,6 +1732,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("dock_weather_location", "Konumumu kullan", Shown::Switch),
     ("dock_weather_fahrenheit", "Fahrenheit kullan", Shown::Switch),
     ("dock_app_menu_hidden", "Sağ tık menüsünde gösterilenler", Shown::Name),
+    ("dock_menu_hidden", "Dock'un kendi menüsünde gösterilenler", Shown::Name),
     ("dock_status_order", "Ağ, ses, pil ve dil simgeleri", Shown::Name),
     ("dock_status_hidden", "Ağ, ses, pil ve dil simgeleri", Shown::Name),
     ("dock_cc_hidden", "Denetim merkezinde gösterilenler", Shown::Name),
@@ -2243,7 +2245,7 @@ pub(crate) mod tests {
         "seasonal_snow_smooth", "open_rules", "space_quicklook", "space_seer", "quick_search_keys", "quick_search_preview_keys",
         "quick_search_bar_moved", "index_drives", "index_clouds", "index_excluded", "index_let_in", "usb_stop_hotkey_keys",
         "beta_updates", "dismissed_update", "terminal_path", "terminal_profile", "git_path", "dock_app_menu_hidden", "dock_status_order", "dock_status_hidden",
-        "dock_cc_hidden",
+        "dock_cc_hidden", "dock_menu_hidden",
     ];
 
     /// Issue 6082: a setting with a row on a page has a title, so the Changed list shows it as a row with a reset of its own and
