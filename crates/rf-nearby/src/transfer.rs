@@ -419,11 +419,15 @@ async fn receive(
     let resume = Arc::new(resume);
     let is_file: Arc<Vec<bool>> = Arc::new(items.iter().map(|i| i.is_file()).collect());
     let room = Arc::new(tokio::sync::Semaphore::new(RECEIVING));
+    // (the file indexes a stream has claimed: a second stream for one index is refused before it opens the staging
+    // file, instead of both writing it and the transfer failing at the end with the resume state damaged)
+    let claimed = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     let mut tasks = Vec::new();
     for _ in 0..files {
         let place = room.clone().acquire_owned().await?;
         let mut stream = conn.accept_uni().await?;
         let is_file = is_file.clone();
+        let claimed = claimed.clone();
         let (stages, sizes, resume, done) = (stages.clone(), sizes.clone(), resume.clone(), done.clone());
         tasks.push(tokio::spawn(async move {
             let _place = place;
@@ -434,6 +438,7 @@ async fn receive(
             // (a stream may start no later than what this side said it already has: a later start made the file that long
             // without its bytes being sent, and the sender can hash zeros as easily as anything; reported privately)
             anyhow::ensure!(header.offset <= resume[index] && header.offset <= sizes[index], "offset past what was asked for");
+            anyhow::ensure!(claim(&claimed, index), "duplicate file index {index}");
             if let Some(dir) = stage.parent() {
                 tokio::fs::create_dir_all(dir).await?;
             }
@@ -759,6 +764,11 @@ pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashS
     true
 }
 
+/// Claims file `index` for one stream. False when another stream already has it.
+fn claim(claimed: &std::sync::Mutex<std::collections::HashSet<usize>>, index: usize) -> bool {
+    claimed.lock().is_ok_and(|mut set| set.insert(index))
+}
+
 /// Where an item is written while it arrives: a top-level file as `<name>.ferrying`, and everything of a top-level folder under
 /// `<folder>.ferrying/`. A broken transfer so leaves nothing that looks finished, and sending the same things again finds the parts
 /// at the same place (the real name is still free) and goes on from there.
@@ -1073,6 +1083,14 @@ mod tests {
         let (items, sources) = collect(&["a/docs", "b/docs", "c/Docs"].map(|p| dir.path().join(p))).unwrap();
         assert_eq!(items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["docs/1.txt", "docs (2)/2.txt", "Docs (3)/3.txt"]);
         assert_eq!(sources[1], Some(dir.path().join("b/docs/2.txt")));
+    }
+
+    #[test]
+    fn a_second_stream_for_one_file_is_refused_before_it_writes() {
+        let claimed = std::sync::Mutex::new(std::collections::HashSet::new());
+        assert!(claim(&claimed, 3), "the first stream for a file goes on");
+        assert!(!claim(&claimed, 3), "a second stream for the same file is refused");
+        assert!(claim(&claimed, 4), "another file is not refused");
     }
 
     #[test]
