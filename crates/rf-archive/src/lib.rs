@@ -2337,9 +2337,14 @@ fn extract_7z(
     ex.finish()
 }
 
-/// A name of a tar as its hard links are matched to it: `./a` is `a`.
-fn tar_name(name: &str) -> String {
-    name.split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/")
+/// A name of a tar as its hard links are matched to it: `./a` is `a`. A name with no empty or dot
+/// part is already that, so it is borrowed instead of made again for every file of a big tar.
+fn tar_name(name: &str) -> Cow<'_, str> {
+    if name.split('/').all(|c| !c.is_empty() && c != ".") {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/"))
+    }
 }
 
 /// Gives the second names of files (`same`, in the order of the list) the size of their file: the tar has it only there. One that
@@ -2348,30 +2353,41 @@ fn size_second_names(out: &mut [(usize, ArchiveEntry)], same: Vec<(usize, Vec<u8
     if same.is_empty() {
         return;
     }
+    // Only a file a second name leads to needs its size kept: one hard link in a big tar used
+    // to keep a size, under a fresh copy of the name, for every file in it.
+    let same: Vec<(usize, String)> = same.into_iter().map(|(i, to)| (i, tar_name(&names.known(&to)).into_owned())).collect();
+    let wanted: HashSet<&str> = same.iter().map(|(_, to)| to.as_str()).collect();
     let mut sizes: HashMap<String, u64> = HashMap::new();
-    let mut same = same.into_iter().peekable();
+    let mut at = 0;
     let mut early = Vec::new();
     for (i, e) in out.iter_mut() {
-        if let Some((_, to)) = same.next_if(|s| s.0 == *i) {
-            let to = tar_name(&names.known(&to));
-            match sizes.get(&to) {
+        if same.get(at).is_some_and(|s| s.0 == *i) {
+            let to = &same[at].1;
+            at += 1;
+            match sizes.get(to.as_str()) {
                 Some(&size) => e.size = size,
                 None => {
-                    early.push((*i, to));
+                    early.push((*i, to.clone()));
                     continue;
                 }
             }
         } else if e.is_dir || e.is_link {
             continue;
         }
-        sizes.insert(tar_name(&e.path), e.size);
+        let name = tar_name(&e.path);
+        if wanted.contains(name.as_ref()) {
+            sizes.insert(name.into_owned(), e.size);
+        }
     }
     for (i, to) in early {
         let e = &mut out[i].1;
         match sizes.get(&to) {
             Some(&size) => {
                 e.size = size;
-                sizes.insert(tar_name(&e.path), size);
+                let name = tar_name(&e.path);
+                if wanted.contains(name.as_ref()) {
+                    sizes.insert(name.into_owned(), size);
+                }
             }
             None => e.is_link = true,
         }
@@ -6130,6 +6146,11 @@ mod tests {
         raw[at + 148..at + 156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
         fs::write(&old, raw).unwrap();
         assert_eq!(of(&old)[2], ("second".into(), 2, false));
+
+        // no second names: the sizes are the ones in the tar, as they were
+        let plain = tar("plain.tar", &[(b"./p/one", "=content"), (b"p/two", "=zz")]);
+        assert_eq!(of(&plain), [("p/one".into(), 7, false), ("p/two".into(), 2, false)]);
+        let _ = fs::remove_dir_all(plain.parent().unwrap());
         let _ = fs::remove_dir_all(d);
         let _ = fs::remove_dir_all(old.parent().unwrap());
     }
