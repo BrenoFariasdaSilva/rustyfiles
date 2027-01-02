@@ -29,14 +29,30 @@ fn measure(p: &Path, t: &mut Totals) {
     let Ok(md) = std::fs::symlink_metadata(p) else { return };
     if md.is_dir() {
         t.items += 1;
-        if let Ok(rd) = std::fs::read_dir(p) {
-            for e in rd.flatten() {
-                measure(&e.path(), t);
-            }
-        }
+        measure_dir(p, t);
     } else {
         t.items += 1;
         t.bytes += md.len();
+    }
+}
+
+/// The entries of one folder, counted from the directory entries themselves: only a
+/// subfolder needs its path built, to read it in turn. A link counts as a file with
+/// the link's own size, as before.
+fn measure_dir(p: &Path, t: &mut Totals) {
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                t.items += 1;
+                measure_dir(&e.path(), t);
+            } else {
+                t.items += 1;
+                if let Ok(md) = e.metadata() {
+                    t.bytes += md.len();
+                }
+            }
+        }
     }
 }
 
