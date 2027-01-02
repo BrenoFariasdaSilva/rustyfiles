@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -44,7 +45,8 @@ enum OwnAppIcon {
 
 #[derive(Default)]
 struct Index {
-    shortcuts: Vec<StartMenuShortcut>,
+    /// The icon each program's own shortcut decides, by program key, settled when the index is built.
+    icons: HashMap<String, Option<LinkIcon>>,
     /// The shortcuts whose AppUserModelID is a plain UUID (a site of a Firefox-based browser), each with that id in lower case and
     /// its own path.
     by_id: Vec<(String, PathBuf, StartMenuShortcut)>,
@@ -153,7 +155,7 @@ pub fn start_menu_icon(program: &Path) -> Option<IconSource> {
             ix.building = false;
         }
     }
-    own_icon(&ix.shortcuts, program).map(|icon| icon_source(&icon))
+    ix.icons.get(&key).cloned().flatten().map(|icon| icon_source(&icon))
 }
 
 /// The Start menu shortcut that carries the AppUserModelID `id` (a plain UUID, lower case) and its path, out of the index: nothing
@@ -180,9 +182,12 @@ fn looks_again(missed: &mut Vec<String>, building: bool, id: &str) -> bool {
 
 /// The program's file name without `.exe`, lower case: what its own shortcut is called.
 fn program_stem(program: &Path) -> String {
-    let key = program_key(program);
-    let file = key.rsplit('\\').next().unwrap_or(&key);
-    file.strip_suffix(".exe").unwrap_or(file).to_string()
+    stem_of_key(&program_key(program)).to_string()
+}
+
+fn stem_of_key(key: &str) -> &str {
+    let file = key.rsplit('\\').next().unwrap_or(key);
+    file.strip_suffix(".exe").unwrap_or(file)
 }
 
 /// The icon the shortcut that stands for `program` was given, out of `shortcuts`.
@@ -202,6 +207,29 @@ pub fn own_icon(shortcuts: &[StartMenuShortcut], program: &Path) -> Option<LinkI
         [one] => one.icon.clone(),
         _ => None,
     }
+}
+
+/// What [`own_icon`] decides for every program the shortcuts start, by program key: the deciding-shortcut rule depends
+/// only on the key, so it is settled once when the index is built instead of filtering every shortcut per dock refresh. Pure.
+fn resolved_icons(shortcuts: &[StartMenuShortcut]) -> HashMap<String, Option<LinkIcon>> {
+    let mut by_key: HashMap<String, Vec<&StartMenuShortcut>> = HashMap::new();
+    for shortcut in shortcuts.iter().filter(|s| !s.has_arguments) {
+        by_key.entry(program_key(&shortcut.target)).or_default().push(shortcut);
+    }
+    by_key
+        .into_iter()
+        .map(|(key, mut own)| {
+            if own.len() > 1 {
+                let stem = stem_of_key(&key);
+                own.retain(|s| s.name.to_lowercase() == stem);
+            }
+            let icon = match own.as_slice() {
+                [one] => one.icon.clone(),
+                _ => None,
+            };
+            (key, icon)
+        })
+        .collect()
 }
 
 fn rebuild(force: bool) {
@@ -229,7 +257,7 @@ fn rebuild(force: bool) {
         collect(root, SEARCH_DEPTH, &mut found, &mut by_id);
     }
     if let Ok(mut ix) = index().lock() {
-        ix.shortcuts = found;
+        ix.icons = resolved_icons(&found);
         ix.by_id = by_id;
         ix.fingerprint = fingerprint;
         ix.built_at = Some(Instant::now());
@@ -387,6 +415,39 @@ mod tests {
         std::fs::remove_file(dir.join("sub").join("b.LNK")).unwrap();
         assert_eq!(print(&dir).len(), 1, "a removed shortcut is seen");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_resolved_map_decides_what_the_scan_decided() {
+        let icon = |n: &str| Some(LinkIcon { file: PathBuf::from(format!(r"C:\icons\{n}.ico")), index: 0 });
+        let shortcut = |target: &str, name: &str, icon: Option<LinkIcon>, has_arguments: bool| StartMenuShortcut {
+            target: PathBuf::from(target),
+            name: name.into(),
+            icon,
+            has_arguments,
+        };
+        let shortcuts = [
+            shortcut(r"C:\Apps\Player\player.exe", "Player", icon("player"), false),
+            shortcut(r"C:\Program Files\Mozilla Firefox\firefox.exe", "Firefox", icon("firefox"), false),
+            shortcut(r"C:\Program Files\Mozilla Firefox\firefox.exe", "D2L", icon("d2l"), false),
+            shortcut(r"C:\Apps\Site\site.exe", "Site", icon("site"), true),
+            shortcut(r"C:\Apps\Twin\twin.exe", "One", icon("one"), false),
+            shortcut(r"c:/apps/twin/TWIN.EXE", "Two", icon("two"), false),
+            shortcut(r"C:\Apps\Plain\plain.exe", "Plain", None, false),
+        ];
+        let resolved = resolved_icons(&shortcuts);
+        for program in [
+            r"C:\Apps\Player\player.exe",
+            r"c:/apps/player/PLAYER.EXE\",
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            r"C:\Apps\Site\site.exe",
+            r"C:\Apps\Twin\twin.exe",
+            r"C:\Apps\Plain\plain.exe",
+            r"C:\Apps\Missing\missing.exe",
+        ] {
+            let program = Path::new(program);
+            assert_eq!(resolved.get(&program_key(program)).cloned().flatten(), own_icon(&shortcuts, program), "{program:?}");
+        }
     }
 
     #[test]
