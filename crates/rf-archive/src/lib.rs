@@ -1370,6 +1370,11 @@ struct Extractor<'a> {
     collision: collision::CollisionFilter,
     /// Big files go past the file cache (see `direct`).
     direct: bool,
+    /// Folders this extraction already made: the next file in one does not ask the system to make it again
+    /// (the parallel writer remembers them the same way, see `parwrite`).
+    made: HashSet<PathBuf>,
+    /// The folder made last. Files usually come folder by folder, so this answers without hashing the path.
+    made_last: Option<PathBuf>,
 }
 
 impl<'a> Extractor<'a> {
@@ -1399,7 +1404,37 @@ impl<'a> Extractor<'a> {
             links: links::Links::default(),
             collision: collision::CollisionFilter::default(),
             direct: direct::wanted(dest),
+            made: HashSet::new(),
+            made_last: None,
         }
+    }
+
+    /// Makes `dir` and the folders above it, with the quarantine mark on the new ones, unless this
+    /// extraction already made it (`force` makes it anyway). Answers whether the call was skipped, so a
+    /// file that then cannot be made (its folder was deleted under it) can ask again for real.
+    fn make_dir(&mut self, dir: &Path, force: bool) -> Result<bool> {
+        if !force && (self.made_last.as_deref() == Some(dir) || self.made.contains(dir)) {
+            if self.made_last.as_deref() != Some(dir) {
+                self.made_last = Some(dir.to_path_buf());
+            }
+            return Ok(true);
+        }
+        quarantine::create_dir_all(&self.mark, dir).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &dir.display().to_string()))?;
+        // the folders above it were made or found by that call too, down to the destination
+        self.made.insert(dir.to_path_buf());
+        let mut up = dir.parent();
+        while let Some(p) = up {
+            if !p.starts_with(self.dest) {
+                break;
+            }
+            self.made.insert(p.to_path_buf());
+            if p == self.dest {
+                break;
+            }
+            up = p.parent();
+        }
+        self.made_last = Some(dir.to_path_buf());
+        Ok(false)
     }
 
     /// `rel` with every folder that a link already holds in the destination made under a free name instead: see [`unlinked`].
@@ -1437,7 +1472,8 @@ impl<'a> Extractor<'a> {
         let target = self.dest.join(self.unlinked(rel, true)?);
         // (a folder that is there already keeps its permissions and its date; Windows sets neither, so it does not look at every folder)
         let new = cfg!(not(windows)) && (mode.is_some() || mtime.is_some()) && fs::symlink_metadata(&target).is_err();
-        quarantine::create_dir_all(&self.mark, &target).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &target.display().to_string()))?;
+        // (a folder found missing above is made even if this extraction made it before: it was deleted since)
+        self.make_dir(&target, new)?;
         if new && let Ok(made) = File::open(&target) {
             links::set_mode(&made, mode);
             self.links.folder(target, mtime);
@@ -1513,9 +1549,10 @@ impl<'a> Extractor<'a> {
         }
         let at = self.dest.join(self.unlinked(rel, false)?);
         let (wanted, over) = self.only.settle(rel, at);
-        if let Some(parent) = wanted.parent() {
-            quarantine::create_dir_all(&self.mark, parent).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))?;
-        }
+        let mut folder_skipped = match wanted.parent() {
+            Some(parent) => self.make_dir(parent, false)?,
+            None => false,
+        };
         // Never overwrite: pick a free name; create_new closes the race window.
         let yields_name = self.collision.file_yields_name(rel);
         let next_free = |p: &Path| if yields_name { numbered_path(p, true) } else { unique_path(p, true) };
@@ -1530,6 +1567,15 @@ impl<'a> Extractor<'a> {
                         return Err(e).with_context(|| crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string()));
                     }
                     target = next;
+                }
+                // The folder was not asked about above, because this extraction made it before. If it is
+                // gone now (deleted, or a file put in its place), make it for real once and try again:
+                // that is what asking before every file did, and its error is the one reported.
+                Err(_) if folder_skipped => {
+                    folder_skipped = false;
+                    if let Some(parent) = wanted.parent() {
+                        self.make_dir(parent, true)?;
+                    }
                 }
                 Err(e) => return Err(e).with_context(|| crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string())),
             }
@@ -3401,6 +3447,59 @@ mod tests {
         walk(d, d, &mut out);
         out.sort();
         out
+    }
+
+    #[test]
+    fn extracting_makes_each_folder_once_however_many_files_it_holds() {
+        fn put(ex: &mut Extractor, rel: &str, data: &[u8]) {
+            let (mut data, len) = (data, data.len() as u64);
+            ex.file(Path::new(rel), rel, &mut data, len, None, None, None).unwrap();
+        }
+        let dest = tmp("made-folders");
+        fs::create_dir_all(&dest).unwrap();
+        let (mut progress, cancelled) = (|_| {}, || false);
+        let mut ex = Extractor::new(&dest, 0, None, &mut progress, &cancelled);
+        // a folder is asked about once; the folders above it are remembered with it
+        assert!(!ex.make_dir(&dest.join("a/b"), false).unwrap(), "the first ask makes the folder");
+        assert!(ex.make_dir(&dest.join("a/b"), false).unwrap(), "the second ask is answered from memory");
+        assert!(ex.make_dir(&dest.join("a"), false).unwrap(), "a folder above a made one is remembered too");
+        assert!(ex.make_dir(&dest, false).unwrap(), "the destination is remembered too");
+        for i in 0..50 {
+            put(&mut ex, &format!("a/f{i}.txt"), format!("file {i}").as_bytes());
+        }
+        ex.dir(Path::new("a/b/c"), "a/b/c", None, None, None).unwrap();
+        put(&mut ex, "a/b/c/deep.txt", b"deep");
+        put(&mut ex, "top.txt", b"top");
+        assert_eq!(ex.made.len(), 4, "the destination, a, a/b and a/b/c, and nothing else: {:?}", ex.made);
+        assert_eq!(fs::read(dest.join("a/f49.txt")).unwrap(), b"file 49");
+        assert_eq!(fs::read(dest.join("a/b/c/deep.txt")).unwrap(), b"deep");
+        assert_eq!(fs::read(dest.join("top.txt")).unwrap(), b"top");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn a_folder_deleted_mid_extract_is_made_again_for_the_next_file() {
+        fn put(ex: &mut Extractor, rel: &str, data: &[u8]) -> Result<()> {
+            let (mut data, len) = (data, data.len() as u64);
+            ex.file(Path::new(rel), rel, &mut data, len, None, None, None)
+        }
+        let dest = tmp("folder-deleted");
+        fs::create_dir_all(&dest).unwrap();
+        let (mut progress, cancelled) = (|_| {}, || false);
+        let mut ex = Extractor::new(&dest, 0, None, &mut progress, &cancelled);
+        put(&mut ex, "a/one.txt", b"one").unwrap();
+        // another program deletes the folder the extraction already made: the next file makes it again,
+        // the way asking before every file did
+        fs::remove_dir_all(dest.join("a")).unwrap();
+        put(&mut ex, "a/two.txt", b"two").unwrap();
+        assert_eq!(fs::read(dest.join("a/two.txt")).unwrap(), b"two");
+        assert!(!dest.join("a/one.txt").exists(), "the deleted file stays deleted");
+        // a file put where the folder was: the folder error, not the file error
+        fs::remove_dir_all(dest.join("a")).unwrap();
+        fs::write(dest.join("a"), b"x").unwrap();
+        let err = put(&mut ex, "a/three.txt", b"three").unwrap_err();
+        assert!(format!("{err:#}").contains("Klasör oluşturulamadı"), "{err:#}");
+        let _ = fs::remove_dir_all(&dest);
     }
 
     fn junction(link: &Path, target: &Path) -> bool {
