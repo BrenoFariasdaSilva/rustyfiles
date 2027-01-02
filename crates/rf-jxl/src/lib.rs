@@ -119,16 +119,16 @@ impl Tuning {
             "strength" => self.strength = v,
             "dc" => self.dc_mult = v,
             "round" => self.round_threshold = v,
-            "epf" => self.epf_iters = v as u32,
+            "epf" => self.epf_iters = (v as u32).min(3),
             "gab" => self.gaborish = v > 0.0,
-            "sharp" => self.epf_sharpness = v as u8,
+            "sharp" => self.epf_sharpness = (v as u8).min(7),
             "verbose" => self.verbose = v > 0.0,
             "eq" => self.epf_sigma[0] = v,
             "e0" => self.epf_sigma[1] = v,
             "e2" => self.epf_sigma[2] = v,
             "eb" => self.epf_sigma[3] = v,
-            "xqm" => self.x_qm_scale = v as u32,
-            "bqm" => self.b_qm_scale = v as u32,
+            "xqm" => self.x_qm_scale = (v as u32).min(7),
+            "bqm" => self.b_qm_scale = (v as u32).min(7),
             "cfl" => self.cfl = v > 0.0,
             "tiles" => self.cfl_tiles = v > 0.0,
             "threads" => self.threads = v as usize,
@@ -141,14 +141,14 @@ impl Tuning {
             "dcy" => self.dc_scale[1] = v,
             "dcb" => self.dc_scale[2] = v,
             k if k.len() == 3 && k.starts_with('w') => {
-                // wy2 = 0.2: the band step 2 of Y moved by 0.2
-                let c = match &k[1..2] {
-                    "x" => 0,
-                    "y" => 1,
-                    "b" => 2,
+                // wy2 = 0.2: the band step 2 of Y moved by 0.2 (by bytes: a three-byte key like "w\u{e9}" is no setting, not a panic)
+                let c = match k.as_bytes()[1] {
+                    b'x' => 0,
+                    b'y' => 1,
+                    b'b' => 2,
                     _ => return false,
                 };
-                let i: usize = k[2..3].parse().unwrap_or(9);
+                let i: usize = (k.as_bytes()[2] as char).to_digit(10).map_or(9, |d| d as usize);
                 if i > 5 {
                     return false;
                 }
@@ -202,6 +202,10 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
     if rgba.len() < needed {
         return Err(Error::BufferTooShort { needed, got: rgba.len() });
     }
+    // the header holds these in two and three bits, and the sharpness table in three: a value past that was
+    // written cut down while the picture was made with the whole of it, which no decoder could read back
+    let clamped = Tuning { epf_iters: tuning.epf_iters.min(3), epf_sharpness: tuning.epf_sharpness.min(7), x_qm_scale: tuning.x_qm_scale.min(7), b_qm_scale: tuning.b_qm_scale.min(7), ..tuning.clone() };
+    let tuning = &clamped;
     let threads = par::thread_count(tuning.threads, w * h);
     let started = std::time::Instant::now();
     let lap =|what: &str| {
@@ -660,5 +664,40 @@ fn put_quant_lf(bw: &mut BitWriter, v: u32) {
             bw.put(3, 2);
             bw.put((v - 1) as u64, 16);
         }
+    }
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+
+    #[test]
+    fn a_setting_name_that_is_not_ascii_is_no_setting_not_a_panic() {
+        let mut t = Tuning::from_quality(90.0);
+        assert!(!t.set("w\u{e9}", 1.0));
+        assert!(t.set("wy2", 0.2));
+        assert_eq!(t.band_delta[1][2], 0.2);
+    }
+
+    #[test]
+    fn values_past_their_bits_are_held_to_what_the_header_can_say() {
+        let mut t = Tuning::from_quality(90.0);
+        assert!(t.set("epf", 9.0) && t.epf_iters == 3);
+        assert!(t.set("sharp", 99.0) && t.epf_sharpness == 7);
+        assert!(t.set("xqm", 9.0) && t.x_qm_scale == 7);
+        assert!(t.set("bqm", 9.0) && t.b_qm_scale == 7);
+        // set by hand, past the bits: the same file as the largest value the header can say
+        let px = vec![200u8, 100, 50, 255].repeat(64 * 64);
+        let mut over = Tuning::from_quality(90.0);
+        over.epf_iters = 9;
+        over.epf_sharpness = 99;
+        over.x_qm_scale = 9;
+        over.b_qm_scale = 12;
+        let mut at = Tuning::from_quality(90.0);
+        at.epf_iters = 3;
+        at.epf_sharpness = 7;
+        at.x_qm_scale = 7;
+        at.b_qm_scale = 7;
+        assert_eq!(encode_tuned(64, 64, &px, false, &over).unwrap(), encode_tuned(64, 64, &px, false, &at).unwrap());
     }
 }
