@@ -225,8 +225,15 @@ const RESERVED: [&str; 32] = [
 
 /// Whether Windows keeps this name for a device (CON, NUL, COM1, `COM¹`...), whatever comes after its first dot.
 pub fn is_device_name(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
-    RESERVED.contains(&base.as_str())
+    let base = name.split('.').next().unwrap_or("").trim_end();
+    // Nearly every name is longer than any reserved name or starts with the wrong letters, and
+    // uppercasing it into a new string to find that out was an allocation per validated name.
+    // A name that is not ASCII keeps the old way: "conın$" uppercases to a reserved name.
+    if base.is_ascii() {
+        (3..=7).contains(&base.len()) && RESERVED.iter().any(|r| base.eq_ignore_ascii_case(r))
+    } else {
+        RESERVED.contains(&base.to_uppercase().as_str())
+    }
 }
 
 /// Validates a single file name against Windows rules.
@@ -938,7 +945,7 @@ mod tests {
     /// the way archive extraction already treats them; near names stay allowed.
     #[test]
     fn reserved_device_names_beyond_the_usual_list_are_refused() {
-        for name in ["CONIN$", "conout$.txt", "COM0", "lpt0.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹"] {
+        for name in ["CONIN$", "conout$.txt", "COM0", "lpt0.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹", "conın$.txt"] {
             assert_eq!(validate(name), Err(RenameError::Reserved), "{name}");
         }
         for name in ["COM10", "CONSOLE", "COM¹0"] {
