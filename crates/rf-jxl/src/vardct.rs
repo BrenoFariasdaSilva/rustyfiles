@@ -450,7 +450,7 @@ pub fn quantize(
         [qy, qx, qb]
     };
     // a rough price in bits of coded coefficients
-    let price = |v: i16| if v == 0 { 0.0 } else { 6.0 + 2.0 * (v.unsigned_abs() as f32).log2().floor() };
+    let price = |v: i16| if v == 0 { 0.0 } else { 6.0 + 2.0 * (15 - v.unsigned_abs().leading_zeros()) as f32 };
 
     // Two rows of blocks at a time, so that a 16x16 block can be chosen over four 8x8 ones.
     let pairs = crate::par::par_map(bh.div_ceil(2), threads, |pr| {
