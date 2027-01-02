@@ -410,11 +410,6 @@ fn extend_keys_at_or_under<'a>(items: &'a BTreeMap<String, Tagged>, root: &str, 
     keys.extend(items.range(under.clone()..).take_while(|(k, _)| k.starts_with(&under)).map(|(k, _)| k));
 }
 
-/// Whether the key `k` is the key `root` or lies under it (both as [`key`] makes them).
-fn is_at_or_under(k: &str, root: &str) -> bool {
-    k == root || k.strip_prefix(root).is_some_and(|rest| root.ends_with('\\') || rest.starts_with('\\'))
-}
-
 /// Where tagged items went in a move: for each of `tagged`, its new path as the engine's (source, result) `pairs` tell it; an item
 /// no pair speaks of is left out.
 ///

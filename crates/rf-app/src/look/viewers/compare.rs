@@ -484,7 +484,7 @@ fn load_text(left: &Path, right: &Path, cancelled: &AtomicBool) -> Option<Loaded
     let diff = filediff::diff_lines(&l.all(), &r.all(), &|| cancelled.load(Ordering::Relaxed))?;
     let identical = diff.is_same() && same_bytes(left, right, cancelled).unwrap_or(false);
     let cols = widest_line(l.lines.iter().map(|r| &l.text[r.clone()]))
-        .max(widest_line(r.lines.iter().map(|r| &r.text[r.clone()])));
+        .max(widest_line(r.lines.iter().map(|line| &r.text[line.clone()])));
     Some(Loaded::Text(Box::new(Texts { left: l, right: r, diff, identical, cols })))
 }
 

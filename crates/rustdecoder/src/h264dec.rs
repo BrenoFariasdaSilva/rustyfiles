@@ -74,7 +74,7 @@ impl H264Decoder {
 
     /// [`Self::open`] with the file's index read already (`movie` read from `path`).
     pub fn open_movie(path: &Path, movie: &crate::mp4::Movie) -> Result<Self> {
-        let mut file = File::open(path)?;
+        let file = File::open(path)?;
         let track = movie.video().ok_or(Error::Invalid("no video track"))?.clone();
         let Codec::H264 { config } = &track.codec else { return Err(Error::Unsupported("not an H.264 track")) };
         let cfg = nal::avcc(config)?;

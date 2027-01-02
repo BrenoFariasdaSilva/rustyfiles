@@ -542,9 +542,10 @@ pub fn to_html(items: &[Bookmark]) -> String {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: GPUI's own `test` attribute would come with it and stand for the standard one)
+    use std::path::PathBuf;
     use std::sync::Arc;
 
-    use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, load, parse_html, save, to_html};
+    use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, attr, escape, followed, followed_apply, load, parse_html, save, to_html, unescape};
 
     const SAMPLE: &str = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
 <META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
@@ -730,8 +731,10 @@ mod tests {
         let web = Bookmark::Link { name: "a".into(), target: "https://example.com/a".into() };
         let group = |children| Bookmark::Folder { name: "a".into(), children };
         let mut items = vec![link("a", at("a")), link("Mine", at("b")), web.clone(), group(vec![link("in", at("a/in"))]), link("ab", at("ab"))];
-        assert!(!super::followed(&mut items, &[(at("x"), at("y"))]), "nothing of it is a bookmark");
-        assert!(super::followed(&mut items, &[(at("a"), at("b")), (at("b"), at("a"))]));
+        assert!(!followed(&items, &[(at("x"), at("y"))]), "nothing of it is a bookmark");
+        let swap = [(at("a"), at("b")), (at("b"), at("a"))];
+        assert!(followed(&items, &swap));
+        followed_apply(&mut items, &swap);
         assert_eq!(items, [link("b", at("b")), link("Mine", at("a")), web, group(vec![link("in", at("b/in"))]), link("ab", at("ab"))]);
     }
 

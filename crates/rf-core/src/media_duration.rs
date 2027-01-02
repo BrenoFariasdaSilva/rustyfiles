@@ -553,7 +553,7 @@ fn parse_matroska<R: Read + Seek>(r: &mut R, file_len: u64, duration_only: bool)
             }
             _ => {}
         }
-        if probe.duration_100ns.is_some() && (duration_only || probe.width.is_some()) && probe.height.is_some() && probe.frame_rate_milli.is_some() {
+        if probe.duration_100ns.is_some() && (duration_only || (probe.width.is_some() && probe.height.is_some() && probe.frame_rate_milli.is_some())) {
             break;
         }
         pos = elem_end;

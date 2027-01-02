@@ -114,10 +114,10 @@ pub fn head(url: &str, n: usize) -> Vec<u8> {
         return Vec::new();
     }
     let mut buf = Vec::with_capacity(n);
-    if io::Read::read_to_end(&mut resp.into_body().into_reader(), &mut buf).is_err() {
+    // (never more than was asked for, whatever the server sends)
+    if io::Read::read_to_end(&mut io::Read::take(resp.into_body().into_reader(), n as u64), &mut buf).is_err() {
         return Vec::new();
     }
-    buf.truncate(n);
     buf
 }
 

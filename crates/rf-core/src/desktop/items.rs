@@ -97,6 +97,7 @@ impl DesktopFile {
     pub fn from_entry(e: &Entry) -> Self {
         DesktopFile { name: e.name.to_string(), is_dir: e.is_dir(), size: e.size, modified_ms: e.modified_ms, attrs: e.attrs }
     }
+    #[cfg(test)]
     fn to_entry(&self) -> Entry {
         Entry::new(&self.name, if self.is_dir { EntryKind::Dir } else { EntryKind::File }, self.size, self.modified_ms, 0, self.attrs)
     }
@@ -119,6 +120,7 @@ impl Visibility {
     fn filter(&self) -> Filter {
         Filter { show_hidden: self.show_hidden, show_system: self.show_system, dot_hidden: self.dot_hidden, hide_names: self.hide_names.clone(), ..Default::default() }
     }
+    #[cfg(test)]
     fn accepts(&self, f: &DesktopFile) -> bool {
         self.filter().accepts_fields(&f.name, f.is_dir, f.attrs)
     }

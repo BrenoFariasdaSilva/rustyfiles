@@ -523,16 +523,18 @@ pub(crate) fn sort_by_names(names: &[&str], idx: &mut [u32]) {
     }
     let mut keys = NameKeys {
         weights: Vec::with_capacity(idx.len().saturating_mul(20)),
-        spans: vec![NO_KEY; names.len()],
+        spans: Spans::Sparse(Vec::new()),
         others: Vec::new(),
         collate: COLLATOR.get().copied(),
         turkish: turkish(),
     };
+    let mut spans = vec![NO_KEY; names.len()];
     for &i in idx.iter() {
         if let Some(name) = names.get(i as usize) {
-            keys.spans[i as usize] = keys.push_key(name);
+            spans[i as usize] = keys.push_key(name);
         }
     }
+    keys.spans = Spans::Dense(spans);
     idx.sort_by(|&a, &b| {
         let (Some((sa, ka)), Some((sb, kb))) = (keys.key(a), keys.key(b)) else {
             return natural_cmp(names[a as usize], names[b as usize]);

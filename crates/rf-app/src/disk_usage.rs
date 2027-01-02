@@ -657,13 +657,9 @@ impl Render for DiskUsageView {
         }
 
         // ---- list
-        // One set for the whole frame when many are picked, instead of a linear scan per row and per cell.
-        let selected_set: Option<std::collections::HashSet<u32>> =
-            (self.selected.len() > 32).then(|| self.selected.iter().copied().collect());
-        let is_selected = |id: u32| match &selected_set {
-            Some(set) => set.contains(&id),
-            None => self.selected.contains(&id),
-        };
+        // One set for the whole frame, instead of a linear scan per row and per cell.
+        let selected: std::collections::HashSet<u32> = self.selected.iter().copied().collect();
+        let is_selected = |id: u32| selected.contains(&id);
         let images = crate::look::LookManager::images(cx);
         let folder = t.path(cur);
         let mut list = v_flex().id("du-list").flex_1().min_h_0().overflow_y_scroll().p_1();
