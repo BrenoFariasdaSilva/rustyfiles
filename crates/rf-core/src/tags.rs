@@ -165,9 +165,24 @@ impl TagStore {
 
     /// Adds `id` to all paths, or removes it from all when every path already has it.
     pub fn toggle(&mut self, paths: &[PathBuf], id: u32) {
-        let all = !paths.is_empty() && paths.iter().all(|p| self.has(p, id));
-        for p in paths {
-            let k = key(p);
+        // The keys are worked out while asking whether every path has the tag, and kept for the change below: asking and then
+        // changing each made the key again, so a large selection paid the path normalisation twice. The asking still stops at the
+        // first path without the tag, and the rest are worked out in the change pass.
+        let mut keys = Vec::new();
+        let mut all = !paths.is_empty();
+        if all {
+            for p in paths {
+                let k = key(p);
+                let has = self.items.get(&k).is_some_and(|v| v.tags.contains(&id));
+                keys.push(k);
+                if !has {
+                    all = false;
+                    break;
+                }
+            }
+        }
+        for (p, k) in paths.iter().zip(keys.into_iter().map(Some).chain(std::iter::repeat_with(|| None))) {
+            let k = k.unwrap_or_else(|| key(p));
             let v = self.items.entry(k.clone()).or_insert_with(|| Tagged { path: p.clone(), tags: Vec::new() });
             if all {
                 v.tags.retain(|t| *t != id);
@@ -461,6 +476,22 @@ mod tests {
         s.toggle(&[odd.clone(), "/home/a.txt".into()], 1);
         let back: TagStore = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert!(back.has(&odd, 1) && back.has(Path::new("/home/a.txt"), 1));
+    }
+
+    #[test]
+    fn toggling_a_selection_with_a_repeat_and_a_gap() {
+        let p = |s: &str| PathBuf::from(s);
+        let mut t = TagStore::default();
+        // one path twice and one without the tag: the tag goes on all of them, once
+        t.toggle(&[p(r"C:\A\one.txt"), p(r"c:\a\ONE.txt"), p(r"C:\A\two.txt")], 5);
+        assert_eq!(t.tags_of(&p(r"C:\A\one.txt")), &[5]);
+        assert_eq!(t.tags_of(&p(r"C:\A\two.txt")), &[5]);
+        assert_eq!(t.items.len(), 2);
+        // every path has it (the repeat included): the tag comes off and the empty entries go
+        t.toggle(&[p(r"C:\A\one.txt"), p(r"C:\A\two.txt"), p(r"C:\A\one.txt")], 5);
+        assert!(t.items.is_empty());
+        t.toggle(&[], 5);
+        assert!(t.items.is_empty());
     }
 
     #[test]
