@@ -1688,6 +1688,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Tüm klasör boyutları için düğme", "Button to calculate all folder sizes"),
     ("Komut çubuğuna, listedeki tüm klasörlerin boyutunu hesaplayan bir düğme koyar. Boyutlar kendiliğinden hesaplanırken görünmez.", "Puts a button on the command bar that calculates the size of every folder listed. Not shown while sizes are calculated automatically."),
     ("Boyutu hesapla", "Calculate size"),
+    ("Seçili klasörlerin boyutunu hesapla", "Calculate size of selected folders"),
     ("Klasörlerde disk üzerindeki boyutu göster", "Show size on disk for folders"),
     ("Boyut sütunu klasörler için dosya boyutlarının toplamı yerine kümelere yuvarlanmış boyutu gösterir; sıralama da buna göre yapılır", "The Size column shows folders by the space they take on disk (rounded up to whole clusters) instead of the sum of their file sizes; sorting follows it"),
     ("Boyut sütununda klasörlerin toplam boyutu gösterilir", "The Size column shows the total size of folders"),

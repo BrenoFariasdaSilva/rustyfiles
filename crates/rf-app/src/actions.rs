@@ -23,6 +23,7 @@ gpui::actions!(
         SelectAll,
         SelectSameType,
         SelectSameStart,
+        CalculateFolderSizes,
         ExtendNext,
         ExtendPrev,
         ExtendFirst,
@@ -532,6 +533,7 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-n", NewWindow, None),
         KeyBinding::new("ctrl-shift-s", AddToShelf, f),
         KeyBinding::new("ctrl-space", ToggleSelection, f),
+        KeyBinding::new("ctrl-k", CalculateFolderSizes, f),
         // every group folded, or every group open again (issue 181)
         KeyBinding::new("ctrl-shift-g", ToggleAllGroups, f),
         KeyBinding::new("f11", ToggleFullscreen, None),

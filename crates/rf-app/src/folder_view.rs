@@ -11456,12 +11456,41 @@ impl FolderView {
     /// The command bar's button: every folder listed is measured, as its own "Calculate size" link would (again, when it had
     /// been).
     pub(crate) fn measure_all_folders(&mut self, cx: &mut Context<Self>) {
-        if self.location().path().is_some_and(rf_win::ftp::is_remote) {
+        let dirs = (0..self.entries.len()).filter(|&i| self.entries[i].is_dir()).filter_map(|i| self.path_of(i as u32)).collect();
+        self.measure_folders(dirs, cx);
+    }
+
+    /// Ctrl+K: the selected folders are measured, or every folder listed when nothing is selected.
+    fn measure_selected_folders(&mut self, cx: &mut Context<Self>) {
+        // (Home, the Recycle Bin and the like have no folders to measure here)
+        if !self.items_have_paths() {
             return;
         }
-        let dirs: Vec<PathBuf> = (0..self.entries.len()).filter(|&i| self.entries[i].is_dir()).filter_map(|i| self.path_of(i as u32)).collect();
+        if self.selected.is_empty() {
+            self.measure_all_folders(cx);
+        } else {
+            self.measure_folders(self.selected_folders(), cx);
+        }
+    }
+
+    /// The folders among the selected items, in the order of the listing.
+    fn selected_folders(&self) -> Vec<PathBuf> {
+        folders_among(&self.selected, &self.entries).into_iter().filter_map(|i| self.path_of(i)).collect()
+    }
+
+    /// Measures `dirs` as their "Calculate size" links would. Not in an archive or on a server, whose folders have no such link.
+    fn measure_folders(&mut self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if !self.location().path().is_none_or(crate::archive_view::folder_has_size) {
+            return;
+        }
+        // (a held Ctrl+K repeats: a folder still being walked is not walked once more beside that. The walk of a hover card does
+        // not count, it ends with the card)
+        let running: HashSet<PathBuf> = self.size_batches.iter().flat_map(|(_, dirs)| dirs).filter(|d| self.hover_walk.as_ref() != Some(*d)).cloned().collect();
         for dir in dirs {
-            self.measure_by_hand(dir, cx);
+            // (one that could not be read is tried again at once)
+            if !running.contains(&dir) || matches!(self.folder_sizes.get(&dir), Some(DirSize::Unknown)) {
+                self.measure_by_hand(dir, cx);
+            }
         }
     }
 
@@ -14134,7 +14163,8 @@ impl FolderView {
                     if show_size {
                     let cell = div().w(px(cw[3])).flex_shrink_0().px_2().flex().justify_end().whitespace_nowrap().overflow_hidden();
                     let cell = match calc_link {
-                        // "Boyutu hesapla": measures just this folder (doesn't select the row)
+                        // "Boyutu hesapla": measures this folder, and with it the other selected ones when it is selected (the
+                        // selection stays as it is)
                         Some(dir) => cell.child(
                             div()
                                 .id(("calc-size", vi))
@@ -14149,7 +14179,7 @@ impl FolderView {
                                     MouseButton::Left,
                                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
-                                        this.measure_by_hand(dir.clone(), cx);
+                                        this.measure_folders(folders_of_link(&dir, this.selected_folders()), cx);
                                     }),
                                 ),
                         ),
@@ -17092,6 +17122,18 @@ fn escape_clears_filter(selected: usize, query: &str) -> bool {
     selected == 0 && !query.is_empty()
 }
 
+/// The entry numbers of the selected folders, in the order of the listing.
+fn folders_among(selected: &HashSet<u32>, entries: &[Entry]) -> Vec<u32> {
+    let mut v: Vec<u32> = selected.iter().copied().filter(|&i| entries.get(i as usize).is_some_and(|e| e.is_dir())).collect();
+    v.sort_unstable();
+    v
+}
+
+/// What a click on the "Calculate size" link of `dir` measures: every selected folder when it is one of them, else it alone.
+fn folders_of_link(dir: &Path, selected: Vec<PathBuf>) -> Vec<PathBuf> {
+    if selected.iter().any(|d| d == dir) { selected } else { vec![dir.to_path_buf()] }
+}
+
 /// The entry numbers a command acts on, in the order the list shows them (`visible`): the marked ones, else (`cursor_acts`: Total
 /// Commander's keys, the list has the keyboard) the one under the cursor. Marked entries the list does not show (filtered out) come
 /// after, in the order they were read. Pure.
@@ -18516,6 +18558,7 @@ impl Render for FolderView {
             }))
             .on_action(cx.listener(|this, _: &SelectSameType, _, cx| this.select_same_type(cx)))
             .on_action(cx.listener(|this, _: &SelectSameStart, _, cx| this.select_same_start(cx)))
+            .on_action(cx.listener(|this, _: &CalculateFolderSizes, _, cx| this.measure_selected_folders(cx)))
             .on_action(cx.listener(|this, _: &ToggleAllGroups, _, cx| this.toggle_all_groups(cx)))
             .on_action(cx.listener(|this, _: &InvertSelection, _, cx| {
                 if matches!(this.location(), Location::RecycleBin) {
@@ -22172,13 +22215,26 @@ mod column_scroll_tests {
 #[cfg(test)]
 mod selection_summary_cache_tests {
     // (no `use super::*`: it brings gpui's own `test` attribute in and `#[test]` then recurses)
-    use super::SelectionSummaryCache;
+    use super::{SelectionSummaryCache, folders_among, folders_of_link};
     use rf_core::entry::{Entry, EntryKind};
     use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
 
     fn fake_entry(name: &str, size: u64, is_dir: bool) -> Entry {
         let kind = if is_dir { EntryKind::Dir } else { EntryKind::File };
         Entry::new(name, kind, size, 0, 0, 0)
+    }
+
+    #[test]
+    fn a_size_link_measures_the_selected_folders_only_when_it_is_one_of_them() {
+        let entries = [fake_entry("a", 0, true), fake_entry("b.txt", 5, false), fake_entry("c", 0, true), fake_entry("d", 0, true)];
+        // the files among the selected items are left out, the folders come in the listing's order
+        assert_eq!(folders_among(&HashSet::from([3, 1, 0]), &entries), [0, 3]);
+        assert!(folders_among(&HashSet::from([1]), &entries).is_empty());
+        let selected = vec![PathBuf::from("a"), PathBuf::from("d")];
+        assert_eq!(folders_of_link(Path::new("d"), selected.clone()), selected);
+        assert_eq!(folders_of_link(Path::new("c"), selected), [PathBuf::from("c")]);
+        assert_eq!(folders_of_link(Path::new("c"), Vec::new()), [PathBuf::from("c")]);
     }
 
     #[test]

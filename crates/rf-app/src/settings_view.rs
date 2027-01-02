@@ -8167,7 +8167,7 @@ fn shortcut_group(action: &str) -> Option<usize> {
         | "DeleteItems" | "DeletePermanently" | "RenameItem" | "DuplicateItems" | "Undo" | "CopyPath" | "CopyName" | "CopyNameWithoutExtension"
         | "OpenWith" | "Properties" | "AddToShelf" | "RotateRight" | "RotateLeft" | "Redo" | "CopyPathQuoted" | "OpenInDirectLook" => 6,
         "OpenTerminal" | "OpenTerminalAdmin" | "OpenInIde" | "EditFiles" | "OrganizeFolder" | "MapNetworkDrive" | "DisconnectNetworkDrive"
-        | "RestartApp" => 7,
+        | "RestartApp" | "CalculateFolderSizes" => 7,
         _ => return None,
     })
 }

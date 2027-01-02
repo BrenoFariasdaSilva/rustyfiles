@@ -158,6 +158,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Seçimi tersine çevir", "", L::ArrowLeftRight, InvertSelection),
         cmd!("Tüm grupları daralt / genişlet", "Ctrl+Shift+G", L::ChevronsDownUp, ToggleAllGroups),
         cmd!("Öğeyi seç/bırak", "Ctrl+Space", L::SquareCheck, ToggleSelection),
+        cmd!("Seçili klasörlerin boyutunu hesapla", "Ctrl+K", L::Ruler, CalculateFolderSizes),
         cmd!("Kopyala", "Ctrl+C", L::Copy, CopyItems),
         cmd!("Kes", "Ctrl+X", L::Scissors, CutItems),
         cmd!("Yapıştır", "Ctrl+V", L::ClipboardPaste, PasteItems),
