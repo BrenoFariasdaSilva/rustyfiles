@@ -3254,6 +3254,8 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
         OpPhase::Cancelled => (t!("İptal edildi").to_string(), p.text_secondary, L::CircleSlash),
         OpPhase::Failed(e) => (format!("{} {}", t!("Hata:"), crate::i18n::td(e)), p.danger, L::CircleAlert),
     };
+    let bar = running.then(|| crate::downloads_view::card_bar(op.id, p)).flatten();
+    let no_bar = running && bar.is_none();
     let icon_color = match &op.phase {
         OpPhase::Running => p.accent,
         OpPhase::Done if !op.nothing_done() => gpui::rgb(0x30D158).into(),
@@ -3304,8 +3306,8 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                     d.child(render_names(op, p))
                 })
                 .children(render_route(op, p))
-                .when_some(running.then(|| crate::downloads_view::card_bar(op.id, &p)).flatten(), |d, bar| d.child(bar))
-                .when(running && crate::downloads_view::card_bar(op.id, &p).is_none(), |d| {
+                .when_some(bar, |d, bar| d.child(bar))
+                .when(no_bar, |d| {
                     d.child(
                         div()
                             .h(px(3.))

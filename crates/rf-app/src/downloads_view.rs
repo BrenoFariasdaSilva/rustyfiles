@@ -474,8 +474,8 @@ pub fn map_bar(map: &str, total: u64, done: u64, p: &Palette) -> AnyElement {
     if map.is_empty() {
         return segment_bar(&[], total, done, p);
     }
-    let cells: Vec<f32> = map.bytes().map(|b| f32::from(b.saturating_sub(b'0').min(9)) / 9.0).collect();
-    let n = cells.len().min(MAP_CELLS).max(1);
+    let cells: Vec<f32> = map.bytes().take(MAP_CELLS).map(|b| f32::from(b.saturating_sub(b'0').min(9)) / 9.0).collect();
+    let n = cells.len().max(1);
     let mut row = h_flex().h(px(6.)).w_full().rounded_full().overflow_hidden().bg(p.divider);
     for f in cells.into_iter().take(n) {
         row = row.child(div().h_full().w(relative(1.0 / n as f32)).when(f > 0.0, |d| d.bg(ember().opacity(0.2 + 0.8 * f))));
