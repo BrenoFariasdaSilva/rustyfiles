@@ -67,9 +67,12 @@ impl Lock {
     }
 }
 
+type OpenWindow = (Vec<String>, Lock, AnyWindowHandle, WeakEntity<PropsView>);
+
 thread_local! {
-    /// The Properties windows that are open: the items each one shows (see [`same_items`]), how it is locked, its window.
-    static OPEN: std::cell::RefCell<Vec<(Vec<String>, Lock, AnyWindowHandle)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The Properties windows that are open: the items each one shows (see [`same_items`]), how it is locked, its window and what
+    /// is in it.
+    static OPEN: std::cell::RefCell<Vec<OpenWindow>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether the link to Windows' own property sheet is left out: inside an archive Windows has nothing to show, and Linux has no
@@ -87,10 +90,10 @@ fn same_items(paths: &[PathBuf]) -> Vec<String> {
 }
 
 /// The window that already shows exactly these items, if it is still open. Windows that were closed leave the list here.
-fn open_window_for(key: &[String], locked: Lock, cx: &mut App) -> Option<AnyWindowHandle> {
-    let all: Vec<(Vec<String>, Lock, AnyWindowHandle)> = OPEN.with(|o| std::mem::take(&mut *o.borrow_mut()));
-    let alive: Vec<_> = all.into_iter().filter(|(_, _, h)| h.update(cx, |_, _, _| ()).is_ok()).collect();
-    let found = alive.iter().find(|(k, l, _)| k.as_slice() == key && *l == locked).map(|(_, _, h)| *h);
+fn open_window_for(key: &[String], locked: Lock, cx: &mut App) -> Option<(AnyWindowHandle, WeakEntity<PropsView>)> {
+    let all: Vec<OpenWindow> = OPEN.with(|o| std::mem::take(&mut *o.borrow_mut()));
+    let alive: Vec<_> = all.into_iter().filter(|(_, _, h, _)| h.update(cx, |_, _, _| ()).is_ok()).collect();
+    let found = alive.iter().find(|(k, l, ..)| k.as_slice() == key && *l == locked).map(|(_, _, h, v)| (*h, v.clone()));
     OPEN.with(|o| *o.borrow_mut() = alive);
     found
 }
@@ -100,7 +103,7 @@ fn open_window_for(key: &[String], locked: Lock, cx: &mut App) -> Option<AnyWind
 #[cfg(target_os = "linux")]
 pub(crate) fn window_open(cx: &App) -> bool {
     let open = cx.windows();
-    OPEN.with(|o| o.borrow().iter().any(|(_, _, h)| open.iter().any(|w| w.window_id() == h.window_id())))
+    OPEN.with(|o| o.borrow().iter().any(|(_, _, h, _)| open.iter().any(|w| w.window_id() == h.window_id())))
 }
 
 /// Opens a Properties window for `paths`, on the display of the window in front. One window per item (or per set of items): asked
@@ -134,8 +137,9 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
         return;
     }
     let key = same_items(&paths);
-    if let Some(open) = open_window_for(&key, locked, cx) {
+    if let Some((open, view)) = open_window_for(&key, locked, cx) {
         if open.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            let _ = view.update(cx, |v, cx| v.measure_again(cx));
             return;
         }
     }
@@ -182,7 +186,7 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
             v
         })
     }) {
-        Ok((handle, _)) => OPEN.with(|o| o.borrow_mut().push((key, locked, handle))),
+        Ok((handle, view)) => OPEN.with(|o| o.borrow_mut().push((key, locked, handle, view.downgrade()))),
         Err(e) => log::error!("properties window: {e:#}"),
     }
 }
@@ -196,7 +200,7 @@ pub fn open_hashes(path: PathBuf, images: Entity<ImageCache>, cx: &mut App) {
 /// A Properties window renamed its item: it is that item's window from now on.
 fn items_changed(window: AnyWindowHandle, paths: &[PathBuf]) {
     OPEN.with(|o| {
-        if let Some(entry) = o.borrow_mut().iter_mut().find(|(_, _, h)| *h == window) {
+        if let Some(entry) = o.borrow_mut().iter_mut().find(|(_, _, h, _)| *h == window) {
             entry.0 = same_items(paths);
         }
     });
@@ -682,7 +686,6 @@ impl PropsView {
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cancel = self.cancel.clone();
         if let Some(path) = self.single().map(Path::to_path_buf) {
             let p = path.clone();
             let task = cx.background_spawn(async move { rf_win::fileinfo::keeping_access_time(&p, || load_one(&p)) });
@@ -789,79 +792,103 @@ impl PropsView {
                 })
                 .detach();
             }
-            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(Totals, [Option<bool>; 7], bool)>();
-            std::thread::Builder::new()
-                .name("rf-props".into())
-                .spawn(move || {
-                    let mut t = Totals::default();
-                    let mut acc = [None; 7];
-                    let mut first_file = true;
-                    let mut blocked = false;
-                    for (i, p) in paths.iter().enumerate() {
-                        if cancel.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let Ok(info) = rf_win::fileinfo::info_for_totals(p) else {
-                            t.partial = true;
-                            continue;
-                        };
-                        merge_attrs(&mut acc, info.attrs, i == 0);
-                        if info.is_dir {
-                            t.sel_dirs += 1;
-                            t.dirs += 1;
-                            if let Some((fs, partial)) = folder_totals(p, info.attrs, &|| cancel.load(Ordering::Relaxed)) {
-                                t.bytes += fs.bytes;
-                                t.on_disk += fs.allocated.unwrap_or(fs.bytes);
-                                t.allocation_missing |= cfg!(windows) && fs.allocated.is_none();
-                                t.partial |= partial;
-                                t.files += fs.files;
-                                t.dirs += fs.dirs;
-                            } else {
-                                t.partial = true;
-                            }
+            self.start_totals(true, cx);
+        }
+    }
+
+    /// Counts a selection of several items. `read_attrs`: the attribute boxes are set from it too.
+    fn start_totals(&mut self, read_attrs: bool, cx: &mut Context<Self>) {
+        let paths = self.paths.clone();
+        let cancel = self.cancel.clone();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<(Totals, [Option<bool>; 7], bool)>();
+        std::thread::Builder::new()
+            .name("rf-props".into())
+            .spawn(move || {
+                let mut t = Totals::default();
+                let mut acc = [None; 7];
+                let mut first_file = true;
+                let mut blocked = false;
+                for (i, p) in paths.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let Ok(info) = rf_win::fileinfo::info_for_totals(p) else {
+                        t.partial = true;
+                        continue;
+                    };
+                    merge_attrs(&mut acc, info.attrs, i == 0);
+                    if info.is_dir {
+                        t.sel_dirs += 1;
+                        t.dirs += 1;
+                        if let Some((fs, partial)) = folder_totals(p, info.attrs, &|| cancel.load(Ordering::Relaxed)) {
+                            t.bytes += fs.bytes;
+                            t.on_disk += fs.allocated.unwrap_or(fs.bytes);
+                            t.allocation_missing |= cfg!(windows) && fs.allocated.is_none();
+                            t.partial |= partial;
+                            t.files += fs.files;
+                            t.dirs += fs.dirs;
                         } else {
-                            t.files += 1;
-                            t.bytes += info.size;
-                            t.on_disk += info.size_on_disk.unwrap_or(info.size);
-                            let e = ext_of(p);
-                            t.same_ext = match &t.same_ext {
-                                _ if first_file => Some(Some(e)),
-                                Some(Some(x)) if *x == e => Some(Some(e)),
-                                _ => Some(None),
-                            };
-                            first_file = false;
-                            if !blocked && rf_win::fileinfo::zone_blocked(p) {
-                                blocked = true;
-                            }
+                            t.partial = true;
                         }
-                        let _ = tx.unbounded_send((t.clone(), acc, blocked));
+                    } else {
+                        t.files += 1;
+                        t.bytes += info.size;
+                        t.on_disk += info.size_on_disk.unwrap_or(info.size);
+                        let e = ext_of(p);
+                        t.same_ext = match &t.same_ext {
+                            _ if first_file => Some(Some(e)),
+                            Some(Some(x)) if *x == e => Some(Some(e)),
+                            _ => Some(None),
+                        };
+                        first_file = false;
+                        if !blocked && rf_win::fileinfo::zone_blocked(p) {
+                            blocked = true;
+                        }
                     }
-                    t.done = true;
-                    let _ = tx.unbounded_send((t, acc, blocked));
-                })
-                .ok();
-            cx.spawn(async move |this, cx| {
-                use futures::StreamExt;
-                let mut first = true;
-                while let Some((t, acc, blocked)) = rx.next().await {
-                    let done = t.done;
-                    let ok = this
-                        .update(cx, |v, cx| {
-                            v.totals = Some(t);
-                            v.blocked = blocked;
-                            if first || done {
-                                v.attrs = attrs_from(acc);
-                            }
-                            cx.notify();
-                        })
-                        .is_ok();
-                    first = false;
-                    if !ok {
-                        break;
-                    }
+                    let _ = tx.unbounded_send((t.clone(), acc, blocked));
                 }
+                t.done = true;
+                let _ = tx.unbounded_send((t, acc, blocked));
             })
-            .detach();
+            .ok();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            let mut first = true;
+            while let Some((t, acc, blocked)) = rx.next().await {
+                let done = t.done;
+                let ok = this
+                    .update(cx, |v, cx| {
+                        v.totals = Some(t);
+                        v.blocked = blocked;
+                        if read_attrs && (first || done) {
+                            v.attrs = attrs_from(acc);
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                first = false;
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The window was asked for again while it was open: its sizes are counted anew, as files may have come or gone since (#9365).
+    /// The attribute boxes and the other fields keep what was changed in them. A count that still runs goes on.
+    fn measure_again(&mut self, cx: &mut Context<Self>) {
+        if self.single().is_some() {
+            let running = matches!(self.folder, Some(None));
+            if let Some(Ok(i)) = self.info.as_ref().filter(|_| !running && self.drive.is_none()) {
+                if i.is_dir {
+                    let attrs = i.attrs;
+                    self.start_details(true, attrs, cx);
+                    cx.notify();
+                }
+            }
+        } else if self.totals.as_ref().is_some_and(|t| t.done) {
+            self.start_totals(false, cx);
         }
     }
 
